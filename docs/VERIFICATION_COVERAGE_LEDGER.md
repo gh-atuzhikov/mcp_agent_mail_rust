@@ -206,6 +206,17 @@ reset gates are unchanged. The unresolved writer-storm timeout retains its
 240-second watchdog; CI enables its existing phase trace to distinguish slow
 contention from a blocked phase, without changing the workload or retry policy.
 
+The shared-inbox 10,000-delivery gate now admits either `USING INDEX` or
+`USING COVERING INDEX` only for the queried receipt table's exact primary-key
+autoindex. The pinned FrankenSQLite 0.5.1 EQP formatter emits the covering form
+when its program needs no table lookup; the previous substring assertion
+rejected that form before inspecting bytecode. This correction admits covering
+seeks but still rejects the wrong index, a missing seek for any of the one-to-eight
+literal keys, `Rewind`/`Last` history walks, excess result rows, and extra historical
+message pages. The existing message-page index and no-sort assertions remain.
+Native execution through all those gates is still required; this source review
+does not establish a performance result.
+
 Legacy optional console/TUI, archive and API-parity shell adapters still contain
 startup fixtures that the hardened server rejects. Their non-strict adapter
 results or missing terminal-tool skips cannot qualify those live surfaces.

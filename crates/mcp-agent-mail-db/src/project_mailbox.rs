@@ -2898,8 +2898,22 @@ mod tests {
                         .map(|row| row.get_as::<String>(3).unwrap())
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let expected_index = if sql.contains("FROM project_mailbox_receipts WHERE") {
+                        "sqlite_autoindex_project_mailbox_receipts_1"
+                    } else {
+                        "sqlite_autoindex_message_recipients_1"
+                    };
+                    // Admit the covering spelling for this exact primary-key
+                    // index, not arbitrary index names or history scans. The
+                    // per-key opcode and bounded-page gates below still apply.
                     assert!(
-                        details.contains("USING INDEX sqlite_autoindex_"),
+                        details.lines().any(|line| {
+                            line.split_once(" USING INDEX ")
+                                .or_else(|| line.split_once(" USING COVERING INDEX "))
+                                .is_some_and(|(_, tail)| {
+                                    tail.split_whitespace().next() == Some(expected_index)
+                                })
+                        }),
                         "{details}: {sql}"
                     );
                     // The pinned EXPLAIN QUERY PLAN labels a covering IN
