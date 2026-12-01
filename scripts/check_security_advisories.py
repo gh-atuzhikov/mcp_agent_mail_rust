@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / ".slop/security"
 POLICY = ROOT / ".github/security-advisory-policy.json"
 REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+HOSTS = {"x86_64-unknown-linux-gnu": "linux", "aarch64-apple-darwin": "macos"}
 
 
 def require(condition, message):
@@ -43,16 +44,29 @@ def identity():
             "policy_sha256": digest(POLICY.read_bytes())}
 
 
-def check_graph(text, expected, root=ROOT):
+def graph_hash(text, root=ROOT):
+    require("\x1b" not in text, "colored graph is not deterministic evidence; use cargo --color never")
     rows = {re.sub(r" \(\*\)$", "", line.replace(str(root), "<workspace>"))
             for line in text.splitlines()}
-    actual = digest(("\n".join(sorted(rows)) + "\n").encode())
-    require(actual == expected, "normal/build graph or feature drift")
     contexts = [line.split("|", 1)[1].replace(" (*)", "").split(",")
                 for line in rows if line.startswith("faster-hex v0.10.1|")]
     require(contexts and all("alloc" in features for features in contexts),
             "heapless caller is not cfg-excluded in every context")
+    return digest(("\n".join(sorted(rows)) + "\n").encode())
+
+
+def check_graph(text, expected, root=ROOT):
+    require(isinstance(expected, str) and re.fullmatch(r"[0-9a-f]{64}", expected),
+            "native profile has no reviewed hash; collection is not qualification")
+    actual = graph_hash(text, root)
+    require(actual == expected, "normal/build graph or feature drift")
     return actual
+
+
+def native_host(compiler):
+    hosts = re.findall(r"^host: (\S+)$", compiler, re.M)
+    require(len(hosts) == 1 and hosts[0] in HOSTS, "unreviewed native compiler host")
+    return hosts[0]
 
 
 def check_sources(policy, metadata, packages):
@@ -70,7 +84,7 @@ def check_sources(policy, metadata, packages):
                     "reviewed caller/backend source drift: " + source["name"] + "/" + name)
 
 
-def inventory(policy, advisory_db):
+def advisory_sources(policy, advisory_db):
     receipt = identity()
     require(receipt["lock_sha256"] == policy["lock_sha256"], "lockfile drift")
     OUT.mkdir(parents=True, exist_ok=True)
@@ -78,20 +92,33 @@ def inventory(policy, advisory_db):
         require(digest((advisory_db / filename).read_bytes()) == expected,
                 "reviewed advisory content changed: " + filename)
     receipt["advisory_db_commit"] = command("git", "-C", str(advisory_db), "rev-parse", "HEAD").strip()
+    (OUT / "advisory.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+def inventory(policy):
+    receipt = identity()
+    require(receipt["lock_sha256"] == policy["lock_sha256"], "lockfile drift")
+    OUT.mkdir(parents=True, exist_ok=True)
+    receipt["compiler"] = command("rustc", "-Vv")
+    receipt["host"] = native_host(receipt["compiler"])
+    receipt["workspace"] = str(ROOT)
     metadata = json.loads(command("cargo", "metadata", "--locked", "--format-version", "1"))
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     check_sources(policy, metadata, packages)
     receipt["profiles"] = {}
-    for name, expected in policy["profiles"].items():
-        target = "x86_64-unknown-linux-gnu" if name.endswith("linux") else "aarch64-apple-darwin"
-        args = ["cargo", "tree", "--locked", "-p", "mcp-agent-mail", "--target", target,
+    for mode in ("default", "portable"):
+        name = mode + "-" + HOSTS[receipt["host"]]
+        args = ["cargo", "--color", "never", "tree", "--locked", "-p", "mcp-agent-mail", "--target", receipt["host"],
                 "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"]
         if name.startswith("portable"):
             args.extend(["--no-default-features", "--features", "portable"])
         tree = command(*args)
         (OUT / (name + "-tree.txt")).write_text(tree)
-        receipt["profiles"][name] = check_graph(tree, expected)
+        # Preserve both native graphs even when a policy hash needs review.
+        # Only qualify() compares reviewed hashes and can admit advisories.
+        receipt["profiles"][name] = graph_hash(tree)
     (OUT / "inventory.json").write_text(json.dumps(receipt, indent=2) + "\n")
+    print("Collected native profiles for " + receipt["host"] + "; qualification is a separate gate.")
 
 
 def check_backend(text):
@@ -145,15 +172,27 @@ def check_report(report, policy, packages):
 def qualify(policy):
     current = identity()
     require(current["lock_sha256"] == policy["lock_sha256"], "lockfile drift")
-    receipt = json.loads((OUT / "inventory.json").read_text())
+    advisory = json.loads((OUT / "advisory.json").read_text())
     backend = json.loads((OUT / "backend.json").read_text())
     for key, value in current.items():
-        require(receipt[key] == value and backend[key] == value, "evidence belongs to different source")
-    require(receipt["profiles"] == policy["profiles"], "inventory profile drift")
-    for profile, expected in policy["profiles"].items():
-        # Both jobs use GitHub's deterministic checkout layout on Ubuntu.
-        tree = (OUT / (profile + "-tree.txt")).read_text()
-        check_graph(tree, expected)
+        require(advisory[key] == value and backend[key] == value, "evidence belongs to different source")
+    profiles = set()
+    for host, suffix in HOSTS.items():
+        directory = OUT / ("native-" + suffix)
+        receipt = json.loads((directory / "inventory.json").read_text())
+        for key, value in current.items():
+            require(receipt[key] == value, "native inventory belongs to different source")
+        require(receipt["host"] == host == native_host(receipt["compiler"]), "native host drift")
+        expected_names = {"default-" + suffix, "portable-" + suffix}
+        require(set(receipt["profiles"]) == expected_names, "missing or unexpected native profile")
+        for name in expected_names:
+            expected = policy["profiles"][name]
+            require(expected["host"] == host == expected["target"], "cross-host graph cannot qualify native execution")
+            tree = (directory / (name + "-tree.txt")).read_text()
+            actual = check_graph(tree, expected["sha256"], receipt["workspace"])
+            require(actual == receipt["profiles"][name], "native graph receipt mismatch")
+            profiles.add(name)
+    require(profiles == set(policy["profiles"]), "unqualified profile in policy")
     for filename, expected in backend["cfg"].items():
         data = (OUT / filename).read_bytes()
         require(digest(data) == expected, "native backend evidence changed")
@@ -162,7 +201,7 @@ def qualify(policy):
     packages = tomllib.loads((ROOT / "Cargo.lock").read_text())["package"]
     require((OUT / "cargo-audit.exit").read_text().strip() == "1", "unexpected raw audit result")
     report = json.loads((OUT / "cargo-audit.json").read_text())
-    require(report["database"]["last-commit"] == receipt["advisory_db_commit"], "audit/inventory database mismatch")
+    require(report["database"]["last-commit"] == advisory["advisory_db_commit"], "audit/inventory database mismatch")
     check_report(report, policy, packages)
     print("Qualified policy passed for four reviewed normal/build profiles; raw audit still fails.")
     print("Admitted: 4 maintenance notices, 9 heapless prerequisites absent, 1 lru prerequisite absent, 1 serial-contained curve advisory.")
@@ -170,6 +209,17 @@ def qualify(policy):
 
 
 class NegativeGateTests(unittest.TestCase):
+    def test_colored_graph(self):
+        with self.assertRaises(ValueError):
+            graph_hash("faster-hex v0.10.1|alloc,std\x1b[0m\n")
+
+    def test_unexpected_host_and_unreviewed_profile(self):
+        self.assertEqual(native_host("rustc\nhost: x86_64-unknown-linux-gnu\n"), "x86_64-unknown-linux-gnu")
+        with self.assertRaises(ValueError):
+            native_host("rustc\nhost: x86_64-pc-windows-msvc\n")
+        with self.assertRaises(ValueError):
+            check_graph("faster-hex v0.10.1|alloc,std\n", None)
+
     def test_feature_drift(self):
         tree = "faster-hex v0.10.1|alloc,std\n"
         expected = digest(tree.encode())
@@ -209,7 +259,7 @@ class NegativeGateTests(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["inventory", "record-backend", "qualify", "self-test"])
+    parser.add_argument("mode", choices=["inventory", "advisory-sources", "record-backend", "qualify", "self-test"])
     parser.add_argument("--advisory-db", type=Path, default=OUT / "advisory-db")
     args = parser.parse_args()
     mode = args.mode
@@ -220,9 +270,11 @@ if __name__ == "__main__":
             record_backend()
         else:
             policy = json.loads(POLICY.read_text())
-            require(policy["schema"] == 1, "unknown policy schema")
+            require(policy["schema"] == 2, "unknown policy schema")
             if mode == "inventory":
-                inventory(policy, args.advisory_db)
+                inventory(policy)
+            elif mode == "advisory-sources":
+                advisory_sources(policy, args.advisory_db)
             else:
                 qualify(policy)
     except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as error:

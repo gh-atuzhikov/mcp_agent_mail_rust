@@ -1,11 +1,11 @@
 {
-  "schema": 1,
+  "schema": 2,
   "lock_sha256": "a4cfaa2033f2a1a897e6d4fd2ce1584a7fcd9b46051bc8b038e5a449a122a6d9",
   "profiles": {
-    "default-linux": "dd7ca95288c4c9777daf9ca7a42a4d2077772a97e67263a06693c45db1ce5d90",
-    "default-macos": "e4cb871cda1e41565203d5197e54e0bf9d9318922cd1197d0cecca61e43b9bd3",
-    "portable-linux": "6306144ea33cd0b88f1194e19ed53a245e0b9fdda2a724cfdb8c63b68c4b26aa",
-    "portable-macos": "eb22ed1af68c7bfee98dc00abef42e456061656ed824dac52e4820287f27c08c"
+    "default-linux": {"host": "x86_64-unknown-linux-gnu", "target": "x86_64-unknown-linux-gnu", "sha256": "3314bf6242ef3945af4cc14f8df52dbca0e748bea70d05386d41cc6192fa18cb"},
+    "default-macos": {"host": "aarch64-apple-darwin", "target": "aarch64-apple-darwin", "sha256": "e4cb871cda1e41565203d5197e54e0bf9d9318922cd1197d0cecca61e43b9bd3"},
+    "portable-linux": {"host": "x86_64-unknown-linux-gnu", "target": "x86_64-unknown-linux-gnu", "sha256": null},
+    "portable-macos": {"host": "aarch64-apple-darwin", "target": "aarch64-apple-darwin", "sha256": "eb22ed1af68c7bfee98dc00abef42e456061656ed824dac52e4820287f27c08c"}
   },
   "advisories": {
     "RUSTSEC-2026-0374": ["basic-toml", "0.1.10", "maintenance"],
@@ -45,6 +45,9 @@
     {"name": "tantivy", "version": "0.26.2", "checksum": "861facfabd71044968f364837f9a083b56464ba5a59079f88706ee5c451ca069", "files": {"src/store/reader.rs": "87f4e20e311f757757af74e4cc68770d87e293be9be1d751600738dcbc389c20"}},
     {"name": "faster-hex", "version": "0.10.1", "checksum": "04839bdf9d8c10f66806fad16b852fc72aab80873aebc3cb69d85b4fa41543ed", "files": {"src/encode.rs": "d73d4545a2fb2db2c9f04633e8781ac1b708b87e813aef2c027945409340c4d4", "Cargo.toml": "2475c448fa61ceaf1fbbc44d8a036b1258471cf775f3ef7b6f5ee9c8f38a5a7d"}},
     {"name": "gix-hash", "version": "0.28.1", "checksum": "b4802ffb87e051795822bfdaa8ab9075b23e316684f7054e6ce4a246b2b76f4e", "files": {"Cargo.toml": "3e06ea56ffd1204eff6dd9393198792726490f72eaaaf49c3f0c99f51d2289d9"}},
-    {"name": "curve25519-dalek", "version": "4.1.3", "checksum": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be", "files": {"build.rs": "c479ea95fa9cac8b3374564261c15cfcb110738ddcaa5e0852644b6083bd9189"}}
+    {"name": "curve25519-dalek", "version": "4.1.3", "checksum": "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be", "files": {"build.rs": "c479ea95fa9cac8b3374564261c15cfcb110738ddcaa5e0852644b6083bd9189", "Cargo.toml": "ef9a2ca89de6eb3e09adf27478df06d246f27ee025150241e847aff26d78129d"}},
+    {"name": "core_detect", "version": "1.0.0", "checksum": "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48", "files": {"Cargo.toml": "2d28bd95b602d0d4b1e7bd7937b3119712fe8b3679025be4030c4518b7b65f13"}},
+    {"name": "curve25519-dalek-derive", "version": "0.1.1", "checksum": "f46882e17999c6cc590af592290432be3bce0428cb0d5f8b6715e4dc7b383eb3", "files": {"Cargo.toml": "60d2093fbabea9e72ad1350ae4a616ae56b2592742a64d2bd679a749f7a6bb4d"}},
+    {"name": "encoding_rs", "version": "0.8.44", "checksum": "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5", "files": {"Cargo.toml": "7884e5c7a5176f260eb52df25608aa34083e61406abf0b8a5f78f400f9a98156"}}
   ]
 }

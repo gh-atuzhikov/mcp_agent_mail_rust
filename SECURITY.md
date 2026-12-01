@@ -217,6 +217,25 @@ Even removal of a known advisory requires an explicit policy update. These
 preconditions do not cover Windows, custom features, dev-only consumers, or
 operator overrides of compiler flags.
 
+Each native runner collects its own default and portable graphs using
+`cargo --color never tree`; a cross-target graph collected on another host
+cannot substitute for either native profile. Collection runs before compiler
+checks and preserves both graphs for review even when qualification remains
+blocked. It does not qualify advisories. The final job independently requires
+both native receipts, exact host/target identities, source witnesses and all
+four reviewed graph hashes. ANSI escape sequences are rejected as malformed
+evidence. The Linux portable hash is explicitly unreviewed (`null`) until its
+first real native artifact is inspected, and qualification must fail meanwhile.
+
+The first Linux run exposed host-build differences that the earlier macOS-host
+cross-target inventory missed: encoding_rs 0.8.44 selects core_detect 1.0.0 on
+x86/x86_64, and curve25519-dalek's target-specific dependency includes its
+0.1.1 derive macro. Six macOS Objective-C host-build dependencies disappear.
+These packages were already pinned by the same lockfile. Their registry
+checksums and the selecting manifests are now source witnesses too. The
+reviewed Linux default graph includes these rows; no host rows are discarded
+to force the two platforms to match.
+
 The reviewed dispositions are:
 
 - Four maintenance notices: basic-toml 0.1.10, chrono 0.4.45, paste 1.0.15 and
