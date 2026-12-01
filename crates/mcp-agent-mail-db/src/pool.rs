@@ -23727,7 +23727,9 @@ mod tests {
             }
         }
 
-        let root = tempfile::tempdir().unwrap();
+        // Snapshot allocation freezes the canonical root. Enumerate that same
+        // spelling so the parent's live lease is not counted as a child lease.
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let live = EphemeralSnapshotTempDir::new_in(KINDS[0], root.path()).unwrap();
         let mut child = ChildGuard(
             std::process::Command::new(std::env::current_exe().unwrap())
@@ -35159,7 +35161,10 @@ mod tests {
             "activation_failure",
             "opened_owner",
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            // This calls the inner promotion boundary directly; supply the
+            // canonical paths established by its public entrypoint.
+            let dir =
+                tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
             let primary = dir.path().join("handoff.sqlite3");
             let candidate = dir.path().join("candidate.sqlite3");
             let storage = dir.path().join("archive");
