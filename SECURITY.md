@@ -42,10 +42,32 @@ Set `PROJECT_ALLOWED_ROOTS` to existing absolute project directories in the
 process environment or operator configuration. An empty list grants no project
 authority; filesystem roots are rejected. Project-local `.env` files cannot
 expand these roots, change HTTP authority or disable messaging security defaults.
+MCP resource project lookups and project catalogs apply the same approved-root
+policy. Attachment sources inside the current project may use relative or
+absolute paths. An absolute source outside that project requires the operator's
+`ALLOW_ABSOLUTE_ATTACHMENT_PATHS=true` and must still resolve inside another
+approved root. A project-local `.env` cannot enable this option; relative path
+escapes and sources outside every approved root are refused.
+
+Approved roots constrain MCP project resolution and attachment filesystem
+admission. They do not create per-project mailbox access control: authenticated
+reader/writer roles and human mailbox views are instance-wide, and product
+aggregates can read existing mailbox records. Use separate instances and OS
+accounts when that separation is required.
+
 Session identity and fail-closed sending are enabled by default. Authenticate
 each HTTP request, initialize the MCP session, retain `Mcp-Session-Id`, and
 establish the agent identities that session may use. A name alone grants no
 ownership of an existing agent.
+
+Agent registration tokens authorize reconnecting; an established MCP session
+holds a separate ownership proof. Rotating or revoking a registration token does
+not revoke that existing proof. Active HTTP MCP sessions can refresh their
+24-hour idle timeout indefinitely, and stdio proofs last for the process.
+Compromise recovery must terminate affected sessions and rotate compromised
+credentials, keeping compromised clients disconnected throughout. Restarting
+the server clears HTTP session proofs; stopping the stdio process clears its
+proofs. Token rotation alone is insufficient.
 
 Canonical path checks constrain projects and attachment sources, but they do
 not eliminate races with a process that can replace directories or symlinks
@@ -94,6 +116,11 @@ including the PowerShell installer. Do not use upstream install commands or
 replace these binaries with upstream releases: upstream signatures authenticate
 upstream code, not this fork's security changes. An internal release/signing
 authority has not been established.
+
+Publishable share bundles clear registration tokens and rebuild the database.
+Private restoration archives intentionally retain credentials and remain
+sensitive backups, with Unix mode `0600`. Support-bundle redaction is best effort;
+it cannot prove arbitrary unlabeled secrets are absent from free text.
 
 The following describes inherited upstream release verification, not permission
 to install those binaries into the hardened fork deployment:
