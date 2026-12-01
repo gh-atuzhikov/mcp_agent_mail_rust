@@ -5962,7 +5962,7 @@ mod tests {
                     .unwrap()
             }
         });
-        assert!(repeated.is_empty());
+        assert_eq!(repeated, Vec::<String>::new());
     }
 
     #[test]

@@ -4924,7 +4924,7 @@ mod tests {
         assert!(config.contact_enforcement_enabled);
         assert!(config.messaging_fail_closed_send_profile);
         assert!(config.messaging_session_identity);
-        assert!(config.project_allowed_roots.is_empty());
+        assert_eq!(config.project_allowed_roots, Vec::<PathBuf>::new());
         assert!(!config.allow_absolute_attachment_paths);
         assert!(!config.allow_ephemeral_projects_in_default_storage);
     }
