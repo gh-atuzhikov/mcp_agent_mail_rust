@@ -1103,10 +1103,45 @@ mod tests {
     use fastmcp::McpContext;
     use mcp_agent_mail_core::config::with_process_env_overrides_for_test;
 
+    static PRODUCT_ACTOR_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Seeding pool without a retained writer lease, so ordinary tests also
     /// exercise archive snapshot fallback when the live mailbox is behind.
     fn seed_pool() -> mcp_agent_mail_db::DbPool {
         get_db_pool().expect("db pool").clone()
+    }
+
+    async fn register_product_actor(
+        ctx: &McpContext,
+        project: &mcp_agent_mail_db::ProjectRow,
+        name: &str,
+    ) -> mcp_agent_mail_db::AgentRow {
+        crate::register_agent(
+            ctx,
+            project.human_key.clone(),
+            "codex-cli".into(),
+            "test".into(),
+            Some(name.into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .await
+        .expect("register product inbox actor through the real ownership producer");
+        mcp_agent_mail_db::queries::get_agent(
+            ctx.cx(),
+            &seed_pool(),
+            project.id.expect("project id"),
+            name,
+        )
+        .await
+        .into_result()
+        .expect("registered product inbox actor")
     }
 
     async fn call_product_search_tool(
@@ -1167,14 +1202,18 @@ mod tests {
                 RuntimeBuilder::current_thread().build().expect("runtime").block_on(async {
                     let cx = Cx::current().expect("runtime context");
                     let pool = seed_pool();
+                    let alpha_key = crate::test_support::project_key("cursor-alpha");
+                    let beta_key = crate::test_support::project_key("cursor-beta");
+                    let outside_key = crate::test_support::project_key("cursor-outside");
                     let conn = pool.acquire(&cx).await.into_result().expect("corpus connection");
+                    conn.execute_raw("BEGIN IMMEDIATE").expect("begin product corpus");
+                    conn.execute_sync(
+                        "INSERT INTO projects (id,slug,human_key,created_at) VALUES
+                            (1,'cursor-alpha',?,1), (2,'cursor-beta',?,1), (3,'cursor-outside',?,1)",
+                        &[Value::Text(alpha_key.clone()), Value::Text(beta_key), Value::Text(outside_key)],
+                    ).expect("approved product project roots");
                     conn.execute_raw(
-                        "BEGIN IMMEDIATE;
-                         INSERT INTO projects (id,slug,human_key,created_at) VALUES
-                            (1,'cursor-alpha','/cursor-alpha',1),
-                            (2,'cursor-beta','/cursor-beta',1),
-                            (3,'cursor-outside','/cursor-outside',1);
-                         INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts) VALUES
+                        "INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts) VALUES
                             (1,1,'BlueLake','test','test',1,1),
                             (2,1,'RedFox','test','test',1,1),
                             (3,2,'BlueLake','test','test',1,1),
@@ -1304,7 +1343,7 @@ mod tests {
                     assert_eq!(first["result"][0]["id"], 7);
                     scoped["cursor"] = first["next_cursor"].clone();
                     scoped["project"] = serde_json::Value::Null;
-                    scoped["project_key_filter"] = "/cursor-alpha".into();
+                    scoped["project_key_filter"] = alpha_key.into();
                     scoped["limit"] = 2.into();
                     let next = call_product_search_tool(&ctx, scoped)
                         .await.expect("same resolved project through its path alias");
@@ -2224,6 +2263,7 @@ mod tests {
             &[
                 ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
                 ("STORAGE_ROOT", &storage_root.display().to_string()),
+                ("PROJECT_ALLOWED_ROOTS", &temp.path().display().to_string()),
                 ("WORKTREES_ENABLED", "1"),
             ],
             || {
@@ -2251,19 +2291,20 @@ mod tests {
                     assert_eq!(again.id, first.id, "a repeat call returns the product");
 
                     let pool = seed_pool();
-                    let project = |key: &'static str| {
+                    let project = |label: &'static str| {
                         let pool = pool.clone();
                         let cx = cx.clone();
                         async move {
-                            match mcp_agent_mail_db::queries::ensure_project(&cx, &pool, key).await
+                            let key = crate::test_support::project_key(label);
+                            match mcp_agent_mail_db::queries::ensure_project(&cx, &pool, &key).await
                             {
                                 Outcome::Ok(project) => project,
                                 other => panic!("ensure {key} failed: {other:?}"),
                             }
                         }
                     };
-                    let inside = project("/product-scope-inside").await;
-                    let outside = project("/product-scope-outside").await;
+                    let inside = project("product-scope-inside").await;
+                    let outside = project("product-scope-outside").await;
                     if let Outcome::Err(error) =
                         mcp_agent_mail_db::queries::link_product_to_projects(
                             &cx,
@@ -3188,29 +3229,25 @@ mod tests {
 
     #[test]
     fn fetch_inbox_product_skips_linked_projects_without_matching_agent() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let storage_root = temp.path().join("storage");
-        let db_path = temp.path().join("product-inbox-missing-agent.sqlite3");
-
-        with_process_env_overrides_for_test(
-            &[
-                ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
-                ("STORAGE_ROOT", &storage_root.display().to_string()),
-                ("WORKTREES_ENABLED", "1"),
-            ],
-            || {
+        crate::test_support::with_isolated_mailbox(
+            &PRODUCT_ACTOR_TEST_LOCK,
+            "product inbox missing agent",
+            &[("WORKTREES_ENABLED", "1")],
+            |_| {
                 Config::reset_cached();
                 let rt = RuntimeBuilder::current_thread()
                     .build()
                     .expect("build runtime");
                 rt.block_on(async {
                     let cx = Cx::current().expect("runtime installs product inbox context");
+                    let ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let pool = seed_pool();
 
                     let healthy_project = match mcp_agent_mail_db::queries::ensure_project(
                         &cx,
                         &pool,
-                        "/product-inbox-healthy",
+                        &crate::test_support::project_key("product-inbox-healthy"),
                     )
                     .await
                     {
@@ -3220,7 +3257,7 @@ mod tests {
                     let missing_agent_project = match mcp_agent_mail_db::queries::ensure_project(
                         &cx,
                         &pool,
-                        "/product-inbox-missing-agent",
+                        &crate::test_support::project_key("product-inbox-missing-agent"),
                     )
                     .await
                     {
@@ -3244,22 +3281,7 @@ mod tests {
                         Outcome::Ok(agent) => agent,
                         other => panic!("register sender failed: {other:?}"),
                     };
-                    let recipient = match mcp_agent_mail_db::queries::register_agent(
-                        &cx,
-                        &pool,
-                        healthy_project.id.unwrap_or(0),
-                        "RedPeak",
-                        "coder",
-                        "test",
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        Outcome::Ok(agent) => agent,
-                        other => panic!("register recipient failed: {other:?}"),
-                    };
+                    let recipient = register_product_actor(&ctx, &healthy_project, "RedPeak").await;
                     match mcp_agent_mail_db::queries::register_agent(
                         &cx,
                         &pool,
@@ -3322,7 +3344,6 @@ mod tests {
                         other => panic!("create healthy message failed: {other:?}"),
                     }
 
-                    let ctx = McpContext::new(cx.clone(), 1);
                     let response = fetch_inbox_product(
                         &ctx,
                         "prod-missing-agent".to_string(),
@@ -3359,29 +3380,24 @@ mod tests {
     fn fetch_inbox_product_reports_orphaned_linked_project() {
         use mcp_agent_mail_db::sqlmodel::Value;
 
-        let temp = tempfile::tempdir().expect("tempdir");
-        let storage_root = temp.path().join("storage");
-        let db_path = temp.path().join("product-inbox-orphaned-link.sqlite3");
-
-        with_process_env_overrides_for_test(
-            &[
-                ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
-                ("STORAGE_ROOT", &storage_root.display().to_string()),
-                ("WORKTREES_ENABLED", "1"),
-            ],
-            || {
+        crate::test_support::with_isolated_mailbox(
+            &PRODUCT_ACTOR_TEST_LOCK,
+            "product inbox orphaned project",
+            &[("WORKTREES_ENABLED", "1")],
+            |_| {
                 Config::reset_cached();
                 let rt = RuntimeBuilder::current_thread()
                     .build()
                     .expect("build runtime");
                 rt.block_on(async {
                     let cx = Cx::current().expect("runtime installs orphaned product inbox context");
+                    let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let pool = seed_pool();
 
                     let healthy_project = match mcp_agent_mail_db::queries::ensure_project(
                         &cx,
                         &pool,
-                        "/product-inbox-orphaned-healthy",
+                        &crate::test_support::project_key("product-inbox-orphaned-healthy"),
                     )
                     .await
                     {
@@ -3404,22 +3420,7 @@ mod tests {
                         Outcome::Ok(agent) => agent,
                         other => panic!("register sender failed: {other:?}"),
                     };
-                    let recipient = match mcp_agent_mail_db::queries::register_agent(
-                        &cx,
-                        &pool,
-                        healthy_project.id.unwrap_or(0),
-                        "RedPeak",
-                        "coder",
-                        "test",
-                        None,
-                        None,
-                        None,
-                    )
-                    .await
-                    {
-                        Outcome::Ok(agent) => agent,
-                        other => panic!("register recipient failed: {other:?}"),
-                    };
+                    let recipient = register_product_actor(&ctx, &healthy_project, "RedPeak").await;
                     let product = match mcp_agent_mail_db::queries::ensure_product(
                         &cx,
                         &pool,
@@ -3480,7 +3481,6 @@ mod tests {
                         other => panic!("create healthy message failed: {other:?}"),
                     }
 
-                    let ctx = McpContext::new(cx.clone(), 1);
                     let response = fetch_inbox_product(
                         &ctx,
                         "prod-inbox-orphaned-link".to_string(),
@@ -3848,6 +3848,7 @@ archive body
             &[
                 ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
                 ("STORAGE_ROOT", &storage_root.display().to_string()),
+                ("PROJECT_ALLOWED_ROOTS", &temp.path().display().to_string()),
                 ("WORKTREES_ENABLED", "1"),
             ],
             || {
@@ -3861,7 +3862,7 @@ archive body
                     let existing_project = match mcp_agent_mail_db::queries::ensure_project(
                         &cx,
                         &pool,
-                        "/data/projects/products-orphaned-existing",
+                        &crate::test_support::project_key("products-orphaned-existing"),
                     )
                     .await
                     {
@@ -3871,7 +3872,7 @@ archive body
                     let target_project = match mcp_agent_mail_db::queries::ensure_project(
                         &cx,
                         &pool,
-                        "/data/projects/products-orphaned-target",
+                        &crate::test_support::project_key("products-orphaned-target"),
                     )
                     .await
                     {

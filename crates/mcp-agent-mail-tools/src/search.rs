@@ -1857,11 +1857,20 @@ mod tests {
                         Outcome::Panicked(payload) => panic!("acquire corpus connection panicked: {}", payload.message()),
                     };
                     conn.execute_raw("BEGIN IMMEDIATE").expect("begin corpus");
-                    conn.execute_raw(
+                    conn.execute_sync(
                         "INSERT INTO projects (id,slug,human_key,created_at) VALUES
-                            (1,'kind-search','/tmp/kind-search',1),
-                            (2,'other-search','/tmp/other-search',1);
-                         INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts) VALUES
+                            (1,'kind-search',?,1), (2,'other-search',?,1)",
+                        &[
+                            mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                                crate::test_support::project_key("kind-search"),
+                            ),
+                            mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                                crate::test_support::project_key("other-search"),
+                            ),
+                        ],
+                    ).expect("approved project corpus");
+                    conn.execute_raw(
+                        "INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts) VALUES
                             (1,1,'BlueLake','test','test',1,1),
                             (2,1,'RedFox','test','test',1,1),
                             (3,1,'GreenHill','test','test',1,1),
