@@ -5807,6 +5807,7 @@ fn spawn_http_supervisor_task(
 }
 
 async fn spawn_http_server_instance(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: mcp_agent_mail_core::Config,
 ) -> std::io::Result<(mcp_agent_mail_core::Config, HttpServerInstance)> {
@@ -5838,7 +5839,7 @@ async fn spawn_http_server_instance(
         server_capabilities,
         config.clone(),
         Arc::clone(&request_diagnostics),
-        Some(runtime_handle.clone()),
+        Some((runtime_handle.clone(), cx.clone())),
     ));
     let _ = state.self_ref.set(Arc::downgrade(&state));
 
@@ -5981,6 +5982,7 @@ async fn stop_http_server_instance_with_timeouts(
 }
 
 async fn respawn_http_server_instance_with_retry<AbortFn, RetryFn>(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
     last_restart_sleep_ms: &mut u64,
@@ -5996,7 +5998,7 @@ where
         last_restart_sleep_ms,
         should_abort,
         on_retry_error,
-        |cfg| spawn_http_server_instance(runtime_handle, cfg),
+        |cfg| spawn_http_server_instance(cx, runtime_handle, cfg),
         |duration| sleep(wall_now(), duration),
     )
     .await
@@ -6080,7 +6082,7 @@ async fn run_http_server_supervisor(
 ) -> std::io::Result<()> {
     let readiness_started = Instant::now();
     let (updated_config, mut instance) =
-        spawn_http_server_instance(&runtime_handle, config.clone()).await?;
+        spawn_http_server_instance(cx, &runtime_handle, config.clone()).await?;
     config = updated_config;
 
     record_http_server_started(
@@ -6158,6 +6160,7 @@ async fn run_http_server_supervisor(
             let restart_host = config.http_host.clone();
             let restart_port = config.http_port;
             instance = respawn_http_server_instance_with_retry(
+                cx,
                 &runtime_handle,
                 &mut config,
                 &mut last_restart_sleep_ms,
@@ -6237,6 +6240,7 @@ async fn run_http_server_supervisor(
                         .unwrap_or(tui_bridge::TransportBase::Mcp);
                     let desired = current.toggle();
                     instance = handle_transport_switch(
+                        cx,
                         &runtime_handle,
                         &mut config,
                         tui_state.as_deref(),
@@ -6252,6 +6256,7 @@ async fn run_http_server_supervisor(
                 }
                 Ok(Ok(tui_bridge::ServerControlMsg::SetTransportBase(desired))) => {
                     instance = handle_transport_switch(
+                        cx,
                         &runtime_handle,
                         &mut config,
                         tui_state.as_deref(),
@@ -6348,6 +6353,7 @@ async fn run_http_server_supervisor(
         let restart_host = config.http_host.clone();
         let restart_port = config.http_port;
         instance = respawn_http_server_instance_with_retry(
+            cx,
             &runtime_handle,
             &mut config,
             &mut last_restart_sleep_ms,
@@ -6385,6 +6391,7 @@ async fn run_http_server_supervisor(
 }
 
 async fn handle_transport_switch(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
     tui_state: Option<&tui_bridge::TuiSharedState>,
@@ -6402,7 +6409,7 @@ async fn handle_transport_switch(
     }
 
     config.http_path = desired.http_path().to_string();
-    match spawn_http_server_instance(runtime_handle, config.clone()).await {
+    match spawn_http_server_instance(cx, runtime_handle, config.clone()).await {
         Ok((new_cfg, new_instance)) => {
             *config = new_cfg;
             record_http_server_started(
@@ -6413,12 +6420,14 @@ async fn handle_transport_switch(
             Ok(new_instance)
         }
         Err(err) => {
-            rollback_http_transport_switch(runtime_handle, config, tui_state, prev_path, err).await
+            rollback_http_transport_switch(cx, runtime_handle, config, tui_state, prev_path, err)
+                .await
         }
     }
 }
 
 async fn rollback_http_transport_switch(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
     tui_state: Option<&tui_bridge::TuiSharedState>,
@@ -6430,6 +6439,7 @@ async fn rollback_http_transport_switch(
     let rollback_port = config.http_port;
     let mut last_restart_sleep_ms = 0_u64;
     let rollback_instance = respawn_http_server_instance_with_retry(
+        cx,
         runtime_handle,
         config,
         &mut last_restart_sleep_ms,
@@ -6701,15 +6711,20 @@ impl Drop for HealthEnrichmentRefreshGuard {
     }
 }
 
-type HealthEnrichmentWork = Box<dyn FnOnce() + Send>;
+type HealthEnrichmentWork = Box<dyn FnOnce(&Cx) + Send>;
 type HealthEnrichmentScheduler = Box<dyn Fn(HealthEnrichmentWork) + Send + Sync>;
 
-fn health_enrichment_scheduler(runtime: RuntimeHandle) -> HealthEnrichmentScheduler {
+fn health_enrichment_scheduler(runtime: RuntimeHandle, cx: Cx) -> HealthEnrichmentScheduler {
     // Keep the actual runtime owner, but erase its type before placing it in
     // HttpState. Otherwise every nested HTTP future's Send proof traverses
     // RuntimeInner and exceeds the compiler's trait recursion depth.
     Box::new(move |work| {
-        let _task = runtime.spawn_blocking(work);
+        // Blocking-pool threads install neither an ambient runtime nor a Cx.
+        // Retain the actual serving supervisor's cancellation and authority.
+        let cx = cx.clone();
+        let _task = runtime.spawn_blocking(move || {
+            fastmcp_core::runtime::with_caller_context(&cx, || work(&cx));
+        });
     })
 }
 
@@ -13090,7 +13105,7 @@ impl HttpState {
         server_capabilities: fastmcp_protocol::ServerCapabilities,
         config: mcp_agent_mail_core::Config,
         request_diagnostics: Arc<HttpRequestRuntimeDiagnostics>,
-        health_refresh_runtime: Option<RuntimeHandle>,
+        health_refresh_runtime: Option<(RuntimeHandle, Cx)>,
     ) -> Self {
         let handler = Arc::new(HttpRequestHandler::with_config(HttpHandlerConfig {
             base_path: config.http_path.clone(),
@@ -13143,7 +13158,8 @@ impl HttpState {
             browser_sessions: http_sessions::BrowserSessionRegistry::default(),
             health_enrichment,
             mail_readiness: Arc::new(Mutex::new(MailReadinessCache::default())),
-            health_refresh_scheduler: health_refresh_runtime.map(health_enrichment_scheduler),
+            health_refresh_scheduler: health_refresh_runtime
+                .map(|(runtime, cx)| health_enrichment_scheduler(runtime, cx)),
             self_ref: std::sync::OnceLock::new(),
         }
     }
@@ -13283,7 +13299,8 @@ impl HttpState {
                 .health_refresh_scheduler
                 .as_ref()
                 .expect("scheduler checked");
-            schedule(Box::new(move || {
+            let scheduled_at = Instant::now();
+            schedule(Box::new(move |cx| {
                 let retired_pool = {
                     let mut cache = lock_mutex(&guard.cache);
                     if cache.generation.as_ref() != Some(&guard.generation) {
@@ -13297,7 +13314,7 @@ impl HttpState {
                 // Age the sample from before the work, so a slow probe
                 // cannot make an earlier successful checkout look fresh.
                 let observed_at = Instant::now();
-                let value = probe_serving_mail_pool(&pool, lexical_required);
+                let value = probe_serving_mail_pool(cx, &pool, lexical_required, scheduled_at);
                 if let Err(error) = &value.database {
                     tracing::warn!(%error, "serving-pool readiness probe failed");
                 }
@@ -13336,7 +13353,7 @@ impl HttpState {
         // inline under a request Cx with no pool and would stall /health again.
         // A missing/stopped pool drops the closure and its refresh guard;
         // there is no inline fallback or separately created runtime/thread.
-        schedule(Box::new(move || {
+        schedule(Box::new(move |_cx| {
             if let Some(counts) = fetch_health_live_counts(&database_url) {
                 lock_mutex(&guard.0).counts = Some(HealthSample {
                     observed_at: Instant::now(),
@@ -18693,21 +18710,18 @@ fn readiness_check_quick(config: &mcp_agent_mail_core::Config) -> Result<(), Str
 }
 
 fn probe_serving_mail_pool(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     lexical_required: bool,
+    started: Instant,
 ) -> MailReadinessProbe {
-    let started = Instant::now();
-    let cx = match runtime_request_cx(
-        Budget::new().with_timeout(wall_now(), MAIL_READINESS_PROBE_BUDGET),
-    ) {
-        Ok(cx) => cx,
-        Err(error) => {
-            return MailReadinessProbe {
-                database: Err(error.to_string()),
-                lexical: LexicalReadiness::Initializing,
-            };
-        }
-    };
+    let remaining = MAIL_READINESS_PROBE_BUDGET.saturating_sub(started.elapsed());
+    if remaining.is_zero() || cx.checkpoint().is_err() {
+        return MailReadinessProbe {
+            database: Err("serving-pool readiness expired before admission".to_string()),
+            lexical: LexicalReadiness::Initializing,
+        };
+    }
     // This is the same nonblocking activity admission used by normal mail
     // operations. A healthy connection cannot bypass an exclusive recovery
     // owner. Retain the guard through the lexical source observation as well.
@@ -18722,8 +18736,8 @@ fn probe_serving_mail_pool(
     };
     let database = (|| {
         let _admitted = activity.as_ref().map_err(Clone::clone)?;
-        let acquired = poll_on_cx(&cx, async {
-            timeout(wall_now(), MAIL_READINESS_PROBE_BUDGET, pool.acquire(&cx)).await
+        let acquired = poll_on_cx(cx, async {
+            timeout(wall_now(), remaining, pool.acquire(cx)).await
         });
         let conn = match acquired {
             Ok(asupersync::Outcome::Ok(conn)) => conn,
@@ -18762,11 +18776,11 @@ fn probe_serving_mail_pool(
         // Validate source revision/coverage through the actual pool; this
         // never starts a file-backed index rebuild or an archive scan.
         let remaining = MAIL_READINESS_PROBE_BUDGET.saturating_sub(started.elapsed());
-        let observed = poll_on_cx(&cx, async {
+        let observed = poll_on_cx(cx, async {
             timeout(
                 wall_now(),
                 remaining,
-                mcp_agent_mail_db::search_service::probe_lexical_readiness(&cx, pool),
+                mcp_agent_mail_db::search_service::probe_lexical_readiness(cx, pool),
             )
             .await
         });
@@ -24167,9 +24181,12 @@ mod tests {
                 let admitted = resolve_serving_config(bound).is_ok_and(|actual| {
                     mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_config(&actual))
                         .is_some_and(|pool| {
+                            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                             let probe = probe_serving_mail_pool(
+                                &cx,
                                 &pool,
                                 serving_search_uses_lexical(&actual),
+                                Instant::now(),
                             );
                             pool.is_initialized()
                                 && probe.database.is_ok()
@@ -25472,8 +25489,13 @@ first body
                 )
                 .expect("acquire exclusive sqlite activity lock");
                 let observed_at = Instant::now();
-                let value =
-                    probe_serving_mail_pool(&pool, serving_search_uses_lexical(&state.config));
+                let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+                let value = probe_serving_mail_pool(
+                    &cx,
+                    &pool,
+                    serving_search_uses_lexical(&state.config),
+                    observed_at,
+                );
                 assert!(
                     value.database.is_err(),
                     "pooled health bypassed recovery admission"
@@ -26557,7 +26579,9 @@ first body
     fn prime_health_admission(state: &HttpState, pool: &mcp_agent_mail_db::DbPool) {
         let actual = resolve_serving_config(&state.config).expect("matching serving authority");
         let observed_at = Instant::now();
-        let value = probe_serving_mail_pool(pool, serving_search_uses_lexical(&actual));
+        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+        let value =
+            probe_serving_mail_pool(&cx, pool, serving_search_uses_lexical(&actual), observed_at);
         assert!(
             value.database.is_ok(),
             "real serving-pool probe: {:?}",
@@ -38089,8 +38113,10 @@ first body
                     .blocking_threads(1, 1)
                     .build()
                     .expect("owned readiness runtime");
-                state.health_refresh_scheduler =
-                    Some(health_enrichment_scheduler(runtime.handle()));
+                state.health_refresh_scheduler = Some(health_enrichment_scheduler(
+                    runtime.handle(),
+                    runtime.request_cx_with_budget(Budget::INFINITE),
+                ));
                 let cx = runtime.request_cx_with_budget(Budget::INFINITE);
                 let held = block_on(pool.acquire(&cx))
                     .into_result()
@@ -38440,8 +38466,10 @@ first body
                 .blocking_handle()
                 .expect("owned blocking pool");
             with_ready_health_state(config, |state, _archive| {
-                state.health_refresh_scheduler =
-                    Some(health_enrichment_scheduler(runtime.handle()));
+                state.health_refresh_scheduler = Some(health_enrichment_scheduler(
+                    runtime.handle(),
+                    runtime.request_cx_with_budget(Budget::INFINITE),
+                ));
                 let serving_pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
 
                 for expired in [false, true] {
@@ -38564,6 +38592,55 @@ first body
     }
 
     #[test]
+    fn serving_readiness_refresh_carries_context_to_actual_blocking_worker() {
+        with_serialized_health_route(|| {
+            with_ready_health_state(isolated_health_config(), |state, _archive| {
+                let runtime = RuntimeBuilder::new()
+                    .worker_threads(2)
+                    .blocking_threads(1, 1)
+                    .build()
+                    .expect("serving runtime");
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                let schedule = health_enrichment_scheduler(runtime.handle(), cx.clone());
+                let (tx, rx) = std::sync::mpsc::channel();
+                let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
+                let lexical_required = serving_search_uses_lexical(&state.config);
+                schedule(Box::new(move |cx| {
+                    // This is the native blocking-pool path which cannot use
+                    // runtime_request_cx: no executor handle is installed.
+                    assert!(Runtime::current_handle().is_none());
+                    let probe =
+                        probe_serving_mail_pool(cx, &pool, lexical_required, Instant::now());
+                    tx.send(probe).expect("probe receiver");
+                }));
+                let probe = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("real serving-pool probe completed");
+                assert!(probe.database.is_ok(), "{:?}", probe.database);
+                assert!(probe.lexical.failure().is_none());
+
+                state.health_refresh_scheduler =
+                    Some(health_enrichment_scheduler(runtime.handle(), cx.clone()));
+                {
+                    let mut cache = lock_mutex(&state.mail_readiness);
+                    cache.sample = None;
+                    cache.last_attempt = None;
+                }
+                assert!(state.mail_readiness().result().is_err());
+                wait_for_mail_readiness_refresh(state);
+                assert!(state.mail_readiness().result().is_ok());
+
+                let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
+                let expired = Instant::now()
+                    .checked_sub(MAIL_READINESS_PROBE_BUDGET + Duration::from_millis(1))
+                    .unwrap();
+                let probe = probe_serving_mail_pool(&cx, &pool, lexical_required, expired);
+                assert!(probe.database.unwrap_err().contains("before admission"));
+            });
+        });
+    }
+
+    #[test]
     fn health_enrichment_unavailable_runtime_never_runs_probe_inline() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = health_enrichment_fixture(dir.path());
@@ -38574,22 +38651,31 @@ first body
             .build()
             .expect("runtime without pool");
         assert!(no_pool.handle().blocking_handle().is_none());
-        let (stopped, shutdown_waiter) = {
+        let (stopped, stopped_cx, shutdown_waiter) = {
             let runtime = RuntimeBuilder::new()
                 .worker_threads(1)
                 .blocking_threads(1, 1)
                 .build()
                 .expect("runtime to stop");
             let handle = runtime.handle();
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
             let waiter = runtime.clone();
             // A retained RuntimeHandle is a strong owner. Explicitly close
             // admission; dropping only Runtime would leave it operational.
             assert!(!runtime.shutdown_timeout(Duration::ZERO));
-            (handle, waiter)
+            (handle, cx, waiter)
         };
-        for handle in [None, Some(no_pool.handle()), Some(stopped)] {
+        for owner in [
+            None,
+            Some((
+                no_pool.handle(),
+                no_pool.request_cx_with_budget(Budget::INFINITE),
+            )),
+            Some((stopped, stopped_cx)),
+        ] {
             let mut state = build_state(config.clone());
-            state.health_refresh_scheduler = handle.map(health_enrichment_scheduler);
+            state.health_refresh_scheduler =
+                owner.map(|(runtime, cx)| health_enrichment_scheduler(runtime, cx));
             state.schedule_health_enrichment_refresh();
             let mut body = serde_json::json!({});
             enrich_readiness_response(&state.config, &state.health_enrichment, &mut body);
@@ -38640,7 +38726,10 @@ first body
             .build()
             .expect("runtime");
         let mut state = build_state(config);
-        state.health_refresh_scheduler = Some(health_enrichment_scheduler(runtime.handle()));
+        state.health_refresh_scheduler = Some(health_enrichment_scheduler(
+            runtime.handle(),
+            runtime.request_cx_with_budget(Budget::INFINITE),
+        ));
         state.schedule_health_enrichment_refresh();
         wait_for_health_enrichment(&state);
         assert_eq!(
