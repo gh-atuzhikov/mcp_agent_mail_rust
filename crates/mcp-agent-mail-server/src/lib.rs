@@ -31572,31 +31572,51 @@ first body
 
     #[test]
     fn dispatch_request_contact_preserves_contact_parameter_names() {
-        with_serialized_tool_dispatch_env(&[("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "0")], |_| {
-            // Use the real checkout as the project; the helper still isolates
-            // every mailbox/archive write, with ephemeral-root protection on.
-            let project_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .expect("workspace root")
-                .canonicalize()
-                .expect("existing project root");
+        // A private project under the checkout remains outside system temp
+        // roots, so ephemeral-root protection stays enabled for this fixture.
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join(".slop/server-contact-fixtures");
+        std::fs::create_dir_all(&fixture_root).expect("private fixture parent");
+        let project_dir = tempfile::Builder::new()
+            .prefix("contact-project-")
+            .tempdir_in(&fixture_root)
+            .expect("private contact project");
+        let project_root = project_dir
+            .path()
+            .canonicalize()
+            .expect("existing project root");
+        let project_key = project_root
+            .to_str()
+            .expect("project root UTF-8")
+            .to_string();
+        let overrides = [
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "0"),
+            ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
+        ];
+        with_serialized_tool_dispatch_env(&overrides, |_| {
             assert!(project_root.is_dir());
             assert!(!mcp_agent_mail_core::ephemeral::path_has_ephemeral_root(
                 &project_root
             ));
-            let project_key = project_root
-                .to_str()
-                .expect("project root UTF-8")
-                .to_string();
             assert!(!mcp_agent_mail_core::ephemeral::is_ephemeral_project_path(
                 &project_key
             ));
             assert!(!mcp_agent_mail_core::ephemeral::ephemeral_project_roots_allowed());
             let config = mcp_agent_mail_core::Config::from_env();
             let state = build_state(config);
+            // Reuse the actual session bag populated by registration. Each
+            // dispatch still receives its normal fresh request Cx and cancel.
+            let session = SessionState::new();
+            let dispatch = |request| {
+                let cx = state.request_cx()?;
+                let cancel = DispatchCancel::new();
+                state.dispatch_inner_with_cx(request, Some(session.clone()), &cx, &cancel)
+            };
 
-            let ensure_project = state.dispatch_inner(JsonRpcRequest::new(
+            let ensure_project = dispatch(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "ensure_project",
@@ -31613,7 +31633,7 @@ first body
                 "ensure_project should succeed before contact flow: {ensure_project:?}"
             );
 
-            let register_sender = state.dispatch_inner(JsonRpcRequest::new(
+            let register_sender = dispatch(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "register_agent",
@@ -31634,7 +31654,7 @@ first body
                 "sender registration should succeed: {register_sender:?}"
             );
 
-            let register_recipient = state.dispatch_inner(JsonRpcRequest::new(
+            let register_recipient = dispatch(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "register_agent",
@@ -31655,7 +31675,7 @@ first body
                 "recipient registration should succeed: {register_recipient:?}"
             );
 
-            let request_contact = state.dispatch_inner(JsonRpcRequest::new(
+            let request_contact = dispatch(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "request_contact",
