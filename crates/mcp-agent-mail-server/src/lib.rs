@@ -31444,12 +31444,32 @@ first body
         assert_eq!(response_header(&resp, "mcp-session-id"), None);
     }
 
+    fn authenticated_routing_config() -> mcp_agent_mail_core::Config {
+        mcp_agent_mail_core::Config {
+            http_bearer_token: Some("http-routing-test-authentication-secret".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn authenticated_routing_request(
+        method: Http1Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> Http1Request {
+        let mut authenticated = vec![(
+            "Authorization",
+            "Bearer http-routing-test-authentication-secret",
+        )];
+        authenticated.extend_from_slice(headers);
+        make_request(method, uri, &authenticated)
+    }
+
     #[test]
     fn http_post_roundtrip_accepts_mcp_alias_when_base_is_api() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/mcp", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/mcp", &[]);
         let json_rpc = JsonRpcRequest::new("tools/list", None, 11_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31471,11 +31491,11 @@ first body
     fn http_post_roundtrip_accepts_api_alias_when_base_is_mcp() {
         let config = mcp_agent_mail_core::Config {
             http_path: "/mcp/".to_string(),
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::new("tools/list", None, 12_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31515,21 +31535,22 @@ first body
             }
         }
 
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
         let body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
-        let mut req_base = make_request(Http1Method::Post, "/api", &[]);
+        let mut req_base = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         req_base.body = body.clone();
         let resp_base = block_on(state.handle(req_base));
 
-        let mut req_slash = make_request(Http1Method::Post, "/api/", &[]);
+        let mut req_slash = authenticated_routing_request(Http1Method::Post, "/api/", &[]);
         req_slash.body = body;
         let resp_slash = block_on(state.handle(req_slash));
 
         assert_eq!(resp_base.status, resp_slash.status);
+        assert_eq!(resp_base.status, 200, "both aliases must reach dispatch");
         let mut base_body: serde_json::Value =
             serde_json::from_slice(&resp_base.body).expect("parse /api JSON body");
         let mut slash_body: serde_json::Value =
@@ -31544,10 +31565,10 @@ first body
 
     #[test]
     fn http_post_notification_returns_accepted_with_empty_body() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::notification("notifications/initialized", None);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31566,11 +31587,11 @@ first body
 
     #[test]
     fn http_post_bad_jsonrpc_shape_returns_bad_request_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         // Missing required "method" field => malformed JSON-RPC request shape.
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         req.body = br#"{"jsonrpc":"2.0","id":1,"params":{}}"#.to_vec();
 
         let resp = block_on(state.handle(req));
@@ -31591,10 +31612,10 @@ first body
 
     #[test]
     fn http_post_unknown_jsonrpc_method_returns_method_not_found() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::new("wrong/method", None, 73_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31618,10 +31639,10 @@ first body
         // `#[serde(deny_unknown_fields)]` (FND-01): unknown top-level
         // members are now a protocol violation rather than being silently
         // ignored. This test pins the strict behavior end-to-end.
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let payload = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 91,
@@ -31641,10 +31662,14 @@ first body
 
     #[test]
     fn http_post_invalid_content_type_returns_bad_request_transport_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[("Content-Type", "text/plain")]);
+        let mut req = authenticated_routing_request(
+            Http1Method::Post,
+            "/api",
+            &[("Content-Type", "text/plain")],
+        );
         let json_rpc = JsonRpcRequest::new("tools/list", None, 101_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31666,10 +31691,10 @@ first body
 
     #[test]
     fn http_post_empty_application_json_body_returns_bad_request_transport_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/api",
             &[("Content-Type", "application/json")],
@@ -31688,13 +31713,10 @@ first body
 
     #[test]
     fn http_tools_call_param_decode_error_preserves_read_health() {
-        let config = mcp_agent_mail_core::Config {
-            http_rbac_enabled: false,
-            ..Default::default()
-        };
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut read_before = make_request(Http1Method::Post, "/api", &[]);
+        let mut read_before = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         read_before.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 701_i64))
             .expect("serialize tools/list request");
         let read_before_resp = block_on(state.handle(read_before));
@@ -31710,7 +31732,7 @@ first body
             "baseline read path should work before decode failure: {read_before_body}"
         );
 
-        let mut malformed_call = make_request(Http1Method::Post, "/api", &[]);
+        let mut malformed_call = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         malformed_call.body = serde_json::to_vec(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": 702,
@@ -31753,7 +31775,7 @@ first body
             "decode failure must not be mislabeled as database trouble: {malformed_body}"
         );
 
-        let mut read_after = make_request(Http1Method::Post, "/api", &[]);
+        let mut read_after = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         read_after.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 703_i64))
             .expect("serialize post-failure tools/list request");
         let read_after_resp = block_on(state.handle(read_after));
@@ -31772,10 +31794,10 @@ first body
 
     #[test]
     fn http_post_oversized_body_returns_bad_request_transport_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(
+        let mut req = authenticated_routing_request(
             Http1Method::Post,
             "/api",
             &[("Content-Type", "application/json")],
@@ -31796,9 +31818,9 @@ first body
 
     #[test]
     fn http_get_api_returns_method_not_allowed() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/api", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/api", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 405);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
@@ -31807,9 +31829,9 @@ first body
 
     #[test]
     fn http_put_api_returns_method_not_allowed() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Put, "/api", &[]);
+        let req = authenticated_routing_request(Http1Method::Put, "/api", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 405);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
@@ -31818,9 +31840,9 @@ first body
 
     #[test]
     fn http_delete_api_returns_method_not_allowed() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Delete, "/api", &[]);
+        let req = authenticated_routing_request(Http1Method::Delete, "/api", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 405);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
@@ -31833,19 +31855,18 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let mut req1 = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(peer));
+        let mut req1 = authenticated_rate_limit_request(Some(peer));
         req1.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
             .expect("serialize json-rpc");
         let resp1 = block_on(state.handle(req1));
         assert_eq!(resp1.status, 200);
 
-        let mut req2 = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(peer));
+        let mut req2 = authenticated_rate_limit_request(Some(peer));
         req2.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 2_i64))
             .expect("serialize json-rpc");
         let resp2 = block_on(state.handle(req2));
@@ -31861,13 +31882,11 @@ first body
     #[test]
     fn unauthenticated_requests_do_not_consume_rate_limit_bucket() {
         let config = mcp_agent_mail_core::Config {
-            http_bearer_token: Some("secret".to_string()),
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -31883,7 +31902,10 @@ first body
         let mut auth_ok = make_request_with_peer_addr(
             Http1Method::Post,
             "/api",
-            &[("Authorization", "Bearer secret")],
+            &[(
+                "Authorization",
+                "Bearer rate-limit-test-authentication-secret",
+            )],
             Some(peer),
         );
         auth_ok.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 11_i64))
@@ -31895,7 +31917,10 @@ first body
         let mut auth_limited = make_request_with_peer_addr(
             Http1Method::Post,
             "/api",
-            &[("Authorization", "Bearer secret")],
+            &[(
+                "Authorization",
+                "Bearer rate-limit-test-authentication-secret",
+            )],
             Some(peer),
         );
         auth_limited.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 12_i64))
@@ -32321,9 +32346,9 @@ first body
 
     #[test]
     fn http_get_unknown_path_returns_404_not_found() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/nonexistent/path", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/nonexistent/path", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 404);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
@@ -32332,9 +32357,9 @@ first body
 
     #[test]
     fn http_post_unknown_path_returns_404_not_found() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/random/endpoint", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/random/endpoint", &[]);
         req.body = b"{}".to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 404);
@@ -32413,9 +32438,9 @@ first body
 
     #[test]
     fn http_get_well_known_oauth_returns_metadata() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -32428,9 +32453,9 @@ first body
 
     #[test]
     fn http_post_well_known_oauth_returns_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -32443,9 +32468,9 @@ first body
 
     #[test]
     fn http_websocket_upgrade_on_ws_state_returns_501() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/ws-state",
             &[("Connection", "Upgrade"), ("Upgrade", "websocket")],
@@ -32463,12 +32488,11 @@ first body
     #[test]
     fn http_options_bypasses_bearer_auth() {
         let config = mcp_agent_mail_core::Config {
-            http_bearer_token: Some("secret".to_string()),
             http_allow_localhost_unauthenticated: false,
-            http_cors_origins: vec!["*".to_string()],
+            http_cors_origins: vec!["http://example.com".to_string()],
             http_cors_allow_methods: vec!["*".to_string()],
             http_cors_allow_headers: vec!["*".to_string()],
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 5678));
@@ -32497,9 +32521,13 @@ first body
 
     #[test]
     fn http_post_ws_input_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/mail/ws-input", &[]);
+        let mut req = authenticated_routing_request(
+            Http1Method::Post,
+            "/mail/ws-input",
+            &[("Content-Type", "application/json")],
+        );
         req.body = br#"{"type":"Input","data":{"kind":"Key","key":"j","modifiers":0}}"#.to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
@@ -38227,9 +38255,9 @@ first body
 
     #[test]
     fn well_known_oauth_returns_mcp_oauth_false() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -38242,9 +38270,9 @@ first body
 
     #[test]
     fn well_known_oauth_mcp_variant_returns_same_response() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server/mcp",
             &[],
@@ -38257,9 +38285,9 @@ first body
 
     #[test]
     fn well_known_oauth_has_json_content_type() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -38273,9 +38301,9 @@ first body
 
     #[test]
     fn well_known_oauth_rejects_post_with_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -38288,9 +38316,9 @@ first body
 
     #[test]
     fn well_known_oauth_mcp_rejects_post_with_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/.well-known/oauth-authorization-server/mcp",
             &[],
@@ -38409,10 +38437,10 @@ first body
 
     #[test]
     fn error_response_format_uses_detail_key() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
         // Request a path that will 404.
-        let req = make_request(Http1Method::Get, "/nonexistent", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/nonexistent", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 404);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -38872,7 +38900,7 @@ first body
         let config = mcp_agent_mail_core::Config {
             http_request_log_enabled: true,
             log_json_enabled: true,
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
         let capture = StdioCapture::install().expect("stdio capture install");
@@ -38880,7 +38908,10 @@ first body
         let req = make_request_with_peer_addr(
             Http1Method::Get,
             "/nonexistent/path",
-            &[],
+            &[(
+                "Authorization",
+                "Bearer http-routing-test-authentication-secret",
+            )],
             Some("127.0.0.1:1234".parse().unwrap()),
         );
         let resp = block_on(state.handle(req));
@@ -44524,10 +44555,10 @@ first body
 
     #[test]
     fn compat_lock_oauth_well_known_accessible() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, COMPAT_OAUTH_WELL_KNOWN, &[]);
+        let req = authenticated_routing_request(Http1Method::Get, COMPAT_OAUTH_WELL_KNOWN, &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(
             resp.status, 200,
@@ -44539,18 +44570,20 @@ first body
 
     #[test]
     fn compat_lock_mail_ui_routes_to_handler() {
-        let config = mcp_agent_mail_core::Config::default();
-        let state = build_state(config);
-
-        // /mail should not 404 — it routes to mail_ui::dispatch
-        let req = make_request(Http1Method::Get, COMPAT_MAIL_UI_PREFIX, &[]);
-        let resp = block_on(state.handle(req));
-        // Mail UI may return 200, 302, or even 404 for specific sub-paths,
-        // but it must NOT return 401 (auth is only for MCP endpoint).
-        assert_ne!(
-            resp.status, 401,
-            "COMPAT LOCK: /mail must not require bearer auth"
-        );
+        with_serialized_tool_dispatch_env(&[], |_| {
+            let isolated = mcp_agent_mail_core::Config::from_env();
+            let state = build_state(mcp_agent_mail_core::Config {
+                database_url: isolated.database_url,
+                storage_root: isolated.storage_root,
+                ..authenticated_routing_config()
+            });
+            let req = authenticated_routing_request(Http1Method::Get, COMPAT_MAIL_UI_PREFIX, &[]);
+            let resp = block_on(state.handle(req));
+            assert!(
+                !matches!(resp.status, 401 | 403),
+                "an authenticated writer must reach the private mail handler"
+            );
+        });
     }
 
     // ── D3: query-parameter token auth for /mail ─────────────────
@@ -44607,7 +44640,7 @@ first body
             "/mail/static/../storage.sqlite3",
             "/mail/static/tailwind-3.4.17.min.js/extra",
         ] {
-            let resp = block_on(state.handle(make_request(Http1Method::Get, path, &[])));
+            let resp = block_on(state.handle(local_browser_get(path)));
             assert_eq!(resp.status, 401, "private or unknown route {path}");
         }
         let resp = block_on(state.handle(make_request(
@@ -45239,11 +45272,11 @@ first body
 
     #[test]
     fn compat_lock_get_on_mcp_endpoint_yields_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         for &alias in COMPAT_MCP_ALIASES {
-            let req = make_request(Http1Method::Get, &format!("{alias}/"), &[]);
+            let req = authenticated_routing_request(Http1Method::Get, &format!("{alias}/"), &[]);
             let resp = block_on(state.handle(req));
             assert_eq!(
                 resp.status, 405,
