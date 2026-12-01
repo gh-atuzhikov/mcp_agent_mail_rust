@@ -21419,7 +21419,8 @@ fn handle_file_reservations_mutation_locally(
                 "Reservation mutation requires the active agent's current sender token. Use {AGENT_MAIL_SENDER_TOKEN_ENV} or the private credential saved by agents register."
             )));
         }
-        ctx.ensure_live().map_err(mcp_error_to_cli_error)?;
+        ctx.ensure_live()
+            .map_err(|_| CliError::Other("reservation request cancelled".into()))?;
         mcp_agent_mail_tools::session_identity::bind(&ctx, &actor);
         let (tool, result) = match action {
             FileReservationsCommand::Reserve {
