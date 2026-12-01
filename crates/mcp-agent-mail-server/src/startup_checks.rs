@@ -3649,6 +3649,7 @@ mod tests {
         let mut config = default_config();
         config.http_host = "127.0.0.1".into();
         config.http_port = 0;
+        config.http_bearer_token = Some("private-startup-attribution-fixture-credential".into());
         config.database_url = format!("sqlite:///{}", dir.join("storage.sqlite3").display());
         config.storage_root = dir.join("archive");
         config.boot_check_mode = "abort".into();

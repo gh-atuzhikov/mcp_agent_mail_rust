@@ -1208,7 +1208,7 @@ mod tests {
                     conn.execute_raw("BEGIN IMMEDIATE").expect("begin product corpus");
                     conn.execute_sync(
                         "INSERT INTO projects (id,slug,human_key,created_at) VALUES
-                            (1,'cursor-alpha',?,1), (2,'cursor-beta',?,1), (3,'cursor-outside',?,1)",
+                            (1,'cursor-alpha',?1,1), (2,'cursor-beta',?2,1), (3,'cursor-outside',?3,1)",
                         &[Value::Text(alpha_key.clone()), Value::Text(beta_key), Value::Text(outside_key)],
                     ).expect("approved product project roots");
                     conn.execute_raw(
@@ -1472,7 +1472,7 @@ mod tests {
                             )
                             .await;
                             let search =
-                                search_product_within(&ctx, "writer-product", "writer-project")
+                                search_product_within(&ctx, "writer-product", &project.slug)
                                     .await;
                             let released_by_reader = release_tx.send(()).is_ok();
                             let readers_finished = writer.join().expect("writer thread");
@@ -1527,6 +1527,15 @@ mod tests {
                         let path = crate::test_support::project_key(label);
                         let project = queries::ensure_project(&cx, &pool, &path).await.into_result().unwrap();
                         viewers.push(register_product_actor(&ctx, &project, "BlueLake").await.id.unwrap());
+                        // Historical deliveries below predate wall-clock registration.
+                        // Seed and own the actual historical incarnation explicitly.
+                        let writer = pool.acquire(&cx).await.into_result().unwrap();
+                        writer.execute_sync("UPDATE agents SET inception_ts = 0 WHERE id = ?",
+                            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(*viewers.last().unwrap())]).unwrap();
+                        drop(writer);
+                        let actual = queries::get_agent_by_id_fresh(&cx, &pool, *viewers.last().unwrap())
+                            .await.into_result().unwrap();
+                        crate::session_identity::bind(&ctx, &actual);
                         projects.push(project.id.unwrap());
                     }
                     let product = queries::ensure_product(&cx, &pool, None, Some("indexed-product-tool"))
@@ -2263,6 +2272,7 @@ mod tests {
                 ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
                 ("STORAGE_ROOT", &storage_root.display().to_string()),
                 ("PROJECT_ALLOWED_ROOTS", &temp.path().display().to_string()),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
                 ("WORKTREES_ENABLED", "1"),
             ],
             || {
@@ -3857,6 +3867,7 @@ archive body
                 ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
                 ("STORAGE_ROOT", &storage_root.display().to_string()),
                 ("PROJECT_ALLOWED_ROOTS", &temp.path().display().to_string()),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
                 ("WORKTREES_ENABLED", "1"),
             ],
             || {

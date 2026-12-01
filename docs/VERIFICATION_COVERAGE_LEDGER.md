@@ -142,6 +142,95 @@ strict clippy rejected one missing semicolon in the new cost-cancellation
 assertion. That punctuation is corrected without changing the assertion or
 allowing the lint. Neither run qualifies the subsequent fixture changes.
 
+At `d350da3d`, Linux passed locked production, portable and all-target checks,
+strict clippy, formatting, real binary builds, installer boundaries and all
+nine actual-process stdio/HTTP security acceptance groups in run `46617526378`.
+Its full regression run completed with 22,168 tests: 21,961 passed (12 slow,
+two flaky), 207 failed and 57 were skipped. It remains unqualified.
+GitHub cancelled macOS before acquiring a runner, citing hosted arm64 capacity;
+no macOS test executed in that run. The service probes used isolated synthetic
+mailboxes and do not establish browser-engine or TLS-proxy behavior.
+
+The first follow-up batch `7e53dc07` in run `46635203900` passed Linux
+production, portable and all-target compilation. Strict clippy rejected the
+new macro test's `stale` binding as too similar to `state`; it is renamed without
+a lint allowance or assertion change. That run did not reach binary builds,
+installer or transport acceptance, or full regression execution. Its passes
+do not qualify subsequent corrections.
+
+The follow-up corrections preserve request-local ownership through a stateless
+macro's nested operations without granting it to later requests. The owned HTTP
+client still requires a valid initialize session ID; later responses may omit
+the echo, but any supplied echo must be valid, unique and match exactly. It also
+binds the returned project roster to the original request before credential
+lookup or rotation. A real-daemon negative case uses two separately approved
+projects with ambiguous encoded separators and requires refusal with both
+database credentials, private credential files and reservation counts unchanged.
+Exact remote paths and actual project slugs remain supported; differing absolute
+aliases require positive local canonical directory identity.
+
+Narrow fixture repairs checkpoint actual cursor authority before corruption,
+retain one authoritative setup credential, supply current shared-reservation
+proof, use a valid conflict-holder name, relocate the identity resource input
+to the already-approved private project and select HTTP proofs by canonical
+actor plus exact project. Expected security rejections and DB parity assertions
+remain. These changes require native execution; no corpus was regenerated.
+Compound registration macros can still commit a rotation before a later nested
+failure or lost response prevents the CLI from retaining it. The cookbook
+records that recovery limit; request-local ownership does not make them atomic.
+
+Retention failures on that Linux host include an opaque `/proc/1131/fd/0`
+permission denial. The real reader scanner correctly refuses strict deletion
+and empty-directory reclamation without complete visibility; an unlink with
+unobserved readers must not claim reclaimed capacity. No process metadata was
+captured to identify that process. These failures remain open rather than
+replacing the scanner, assuming isolation or weakening accounting assertions.
+The bounded-memory gate also failed at both unread-body scales: measured RSS
+growth was 54,604 and 59,792 KiB against the unchanged 32-MiB ceiling. Neither
+loss is attributed to infrastructure or waived. Lexical continuation after an
+entire candidate page moves out of scope also still misses expected remaining
+rows; its assertions remain unchanged. The writer storm timed out on its first
+attempt and passed the retry; that is flaky evidence, not a timeout fix.
+
+Empty project allowlists now produce the existing typed empty SQL projection
+without irrelevant text/LIMIT bindings, including on the legacy message path.
+The previous constant-false parameterized query failed with `datatype mismatch`
+instead of returning its required empty result. Real-DB positive membership and
+empty-scope assertions remain. Readiness observation preserves the actual
+generation minted by mailbox admission. Foreign-index fixtures retain separate
+recovery roots and copy the actual owner's index into the other private root,
+requiring both original and copied marker/metadata bytes to remain unchanged.
+Native validation of these corrections is pending.
+
+Registration now resolves the current canonical project/name row before the
+existing fresh-ID, token, incarnation and CAS checks, avoiding a stale cached
+numeric ID without permitting name-only reissue. Notification-directory
+creation retains the private symlink checks outside the archive publication
+fence; archive mutations keep their fence. Private Git indexes preserve
+`core.filemode=false` and `core.symlinks=false` using libgit2's exact mode-merge
+precedence, without reading the shared index or following a materialized link's
+target. Real-Git regression cases cover three publication routes, ignored
+executable bits and non-import of an outside file. Native execution is pending.
+
+Further fixture migrations retain actual current actor rows, canonical private
+project roots, explicit failed-write drain outcomes and secure receipt redaction
+with actual DB payload witnesses. The ACK receipt-outage test holds the real
+read connection throughout, exhausting the writer only after canonical actor
+authorization; unresolved-actor denial remains separately asserted. Cleanup
+recovery uses a healthy independent source's real checkpoint and cursor witness,
+with matching archived identities and timestamps. No state-loss override is used.
+Startup fixtures now retain the runtime their workers require; synchronous
+dispatch fixtures retain an independent driver and probe real blocking-worker
+progress. Production HTTP dispatch instead yields while dedicated native
+dispatch threads run; this source distinction is not native concurrency proof.
+All original deadlines, lease barriers and performance assertions remain.
+
+The partial journal-scan test still expects completion in exactly two bounded
+polls. The scanner source is unchanged from the fork baseline; source inspection
+finds multiple scan phases before admission. That unresolved oracle remains
+unchanged, without claiming a matched baseline execution. The ATC grant and
+calibration failures also remain open without baseline attribution.
+
 The fixture corrections retain precise rejection evidence: malformed tool
 arguments require typed root-validation errors, real registration precedes
 owned build-slot mutations, empty search scope returns no rows, and product
@@ -176,6 +265,28 @@ checks drain latency, backoff, held rows and no reset before commit. Production
 reset gates are unchanged. The unresolved writer-storm timeout retains its
 240-second watchdog; CI enables its existing phase trace to distinguish slow
 contention from a blocked phase, without changing the workload or retry policy.
+
+The shared-inbox 10,000-delivery gate now admits either `USING INDEX` or
+`USING COVERING INDEX` only for the queried receipt table's exact primary-key
+autoindex. The pinned FrankenSQLite 0.5.1 EQP formatter emits the covering form
+when its program needs no table lookup; the previous substring assertion
+rejected that form before inspecting bytecode. This correction admits covering
+seeks but still rejects the wrong index, a missing seek for any of the one-to-eight
+literal keys, `Rewind`/`Last` history walks, excess result rows, and extra historical
+message pages. The existing message-page index and no-sort assertions remain.
+Native execution through all those gates is still required; this source review
+does not establish a performance result.
+
+The Linux `d350da3d` nextest run `46617526378` reported 19 server TUI golden
+mismatches. Those snapshot files are byte-identical between fork baseline
+`c1744975` and `d350da3d`. Upstream commit `62d5b58d9ad4e0853e557406b88e9eb061fb4319`
+(stop decorative search-bar animation, `br-drvoq`) had already removed the
+spinner and decorative wave bars from the baseline renderer. The observed diffs
+are two header/telemetry lines in nine message snapshots and one title line in
+ten search snapshots, including resulting width truncation. This is verified
+pre-existing snapshot drift, not an observed security-rendering change. The
+19 baselines remain unchanged and failing; this classification neither repairs
+that separate corpus nor qualifies native server rendering.
 
 Legacy optional console/TUI, archive and API-parity shell adapters still contain
 startup fixtures that the hardened server rejects. Their non-strict adapter

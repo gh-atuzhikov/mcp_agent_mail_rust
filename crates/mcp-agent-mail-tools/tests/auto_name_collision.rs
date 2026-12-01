@@ -583,7 +583,7 @@ fn identity_tools_work_after_full_short_name_exhaustion() {
             .expect("an overflow identity can send with its own credential"),
         );
         assert_eq!(sent["verified_sender"], true);
-        assert_eq!(sent["count"], 1);
+        assert_eq!(sent["target_outcomes"].as_array().unwrap().len(), 1);
         let inbox = parse_json(
             &fetch_inbox(
                 &ctx,

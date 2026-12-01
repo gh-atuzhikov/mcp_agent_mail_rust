@@ -70,14 +70,14 @@
               "project_key": "__FIXTURE_ROOT__/projects/conflict-check-overlap",
               "program": "claude-code",
               "model": "opus-4.1",
-              "name": "StoneOwl"
+              "name": "SilverOwl"
             }
           },
           {
             "name": "file_reservation_paths",
             "input": {
               "project_key": "__FIXTURE_ROOT__/projects/conflict-check-overlap",
-              "agent_name": "StoneOwl",
+              "agent_name": "SilverOwl",
               "paths": ["src/**"],
               "ttl_seconds": 3600,
               "exclusive": true,

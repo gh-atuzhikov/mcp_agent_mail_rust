@@ -385,9 +385,7 @@ fn test_reply_message_cross_project_reports_owning_project() {
         .expect("send_message should succeed");
 
         let parsed: Value = serde_json::from_str(&result).expect("valid JSON");
-        let msg_id = parsed["deliveries"][0]["payload"]["id"]
-            .as_i64()
-            .expect("message id");
+        let msg_id = parsed["message_id"].as_i64().expect("message id");
 
         // Replying from an unrelated project must still be refused.
         let err = reply_message(
@@ -492,9 +490,7 @@ fn test_reply_message_subject_prefix() {
         .expect("send_message should succeed");
 
         let parsed: Value = serde_json::from_str(&result).expect("valid JSON");
-        let msg_id = parsed["deliveries"][0]["payload"]["id"]
-            .as_i64()
-            .expect("message id");
+        let msg_id = parsed["message_id"].as_i64().expect("message id");
 
         // Reply to it
         let reply_result = reply_message(
@@ -518,18 +514,21 @@ fn test_reply_message_subject_prefix() {
         .expect("reply should succeed");
 
         let reply_parsed: Value = serde_json::from_str(&reply_result).expect("valid JSON");
-        let reply_subject = reply_parsed["deliveries"][0]["payload"]["subject"]
-            .as_str()
-            .expect("reply subject");
+        let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("mailbox pool");
+        let reply_id = reply_parsed["message_id"]
+            .as_i64()
+            .expect("reply message id");
+        let reply = mcp_agent_mail_db::queries::get_message(&cx, &pool, reply_id)
+            .await
+            .into_result()
+            .expect("stored reply");
+        let reply_subject = reply.subject;
         assert_eq!(
             reply_subject, "Re: Original subject",
             "reply should prepend 'Re: ' to subject"
         );
 
         // Reply to the reply — should NOT double-prefix
-        let reply_id = reply_parsed["deliveries"][0]["payload"]["id"]
-            .as_i64()
-            .expect("reply message id");
         let second_reply_result = reply_message(
             &ctx,
             project_key.clone(),
@@ -552,9 +551,17 @@ fn test_reply_message_subject_prefix() {
 
         let second_reply_parsed: Value =
             serde_json::from_str(&second_reply_result).expect("valid JSON");
-        let second_reply_subject = second_reply_parsed["deliveries"][0]["payload"]["subject"]
-            .as_str()
-            .expect("reply2 subject");
+        let second_reply = mcp_agent_mail_db::queries::get_message(
+            &cx,
+            &pool,
+            second_reply_parsed["message_id"]
+                .as_i64()
+                .expect("second reply id"),
+        )
+        .await
+        .into_result()
+        .expect("stored second reply");
+        let second_reply_subject = second_reply.subject;
         assert_eq!(
             second_reply_subject, "Re: Original subject",
             "reply to 'Re: ...' should NOT double-prefix (case-insensitive idempotent)"
@@ -860,9 +867,9 @@ fn fail_closed_profile_gates_reply_message_sender_verification() {
 }
 
 #[test]
-fn reply_message_without_profile_returns_full_payload() {
-    // GH#237 control: without the fail-closed profile the reply response is
-    // the unchanged full shape (subject/body/deliveries present).
+fn reply_message_default_profile_redacts_receipt_and_persists_full_payload() {
+    // The secure default redacts the receipt; verify the full reply against
+    // the actual mailbox instead of disabling the profile to expose it.
     run_serial_async(|cx| async move {
         let project_key = crate::project_fixture(&format!("msg_reply_full-{}", unique_suffix()));
         let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
@@ -893,12 +900,12 @@ fn reply_message_without_profile_returns_full_payload() {
             None, // idempotency_key
         )
         .await
-        .expect("send without profile");
+        .expect("send under the secure default profile");
         let send_json: Value = serde_json::from_str(&send_response).expect("send_message JSON");
         let message_id = send_json
-            .pointer("/deliveries/0/payload/id")
+            .get("message_id")
             .and_then(Value::as_i64)
-            .expect("message id in full send response");
+            .expect("message id in redacted send response");
 
         let reply_response = reply_message(
             &ctx,
@@ -918,22 +925,28 @@ fn reply_message_without_profile_returns_full_payload() {
             None, // idempotency_key
         )
         .await
-        .expect("reply without profile");
+        .expect("reply under the secure default profile");
         let reply_json: Value = serde_json::from_str(&reply_response).expect("reply_message JSON");
-        assert!(
-            reply_json.get("receipt_mode").is_none(),
-            "no redaction without the profile: {reply_json}"
-        );
+        assert_eq!(reply_json["receipt_mode"], "redacted");
+        for forbidden in ["body_md", "deliveries", "subject", "attachments"] {
+            assert!(reply_json.get(forbidden).is_none(), "{reply_json}");
+        }
+        let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("mailbox pool");
+        let reply = mcp_agent_mail_db::queries::get_message(
+            &cx,
+            &pool,
+            reply_json["message_id"].as_i64().expect("reply id"),
+        )
+        .await
+        .into_result()
+        .expect("stored full reply");
+        assert_eq!(reply.body_md, "Reply body");
+        assert_eq!(reply_json["reply_to"], message_id);
         assert_eq!(
-            reply_json.get("body_md").and_then(Value::as_str),
-            Some("Reply body")
+            reply.thread_id.as_deref(),
+            Some(message_id.to_string().as_str())
         );
-        assert_eq!(
-            reply_json.get("reply_to").and_then(Value::as_i64),
-            Some(message_id)
-        );
-        assert!(reply_json.get("deliveries").is_some());
-        assert!(reply_json.get("subject").is_some());
+        assert_eq!(reply.subject, "Re: Full-shape reply control");
     });
 }
 

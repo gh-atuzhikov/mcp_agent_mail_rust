@@ -15302,16 +15302,12 @@ document.getElementById('login').addEventListener('submit', async event => {
         // explicit argument. The router derives tool/resource/prompt contexts
         // from this context, so attach the same session bag used for catalog
         // filtering; the separate router argument does not install it. Keep
-        // stateless contexts without a bag so macros cannot bind identities
-        // to a session that does not exist.
-        let request_ctx = session_state
-            .as_ref()
-            .map_or_else(
-                || McpContext::new(cx.clone(), request_id),
-                |state| McpContext::with_state(cx.clone(), request_id, state.clone()),
-            )
+        // stateless bindings request-local: a macro's successful registration
+        // can authorize its nested operations, but no later request inherits
+        // that proof. Ephemeral bags are not durable session/cache identities.
+        let session_state = session_state.unwrap_or_else(SessionState::ephemeral);
+        let request_ctx = McpContext::with_state(cx.clone(), request_id, session_state.clone())
             .with_budget_ceiling(budget);
-        let session_state = session_state.unwrap_or_default();
 
         match request.method.as_str() {
             "initialize" => {
@@ -20699,7 +20695,8 @@ mod tests {
             // Allow the normal tool's read-only receipt observation, but hold
             // the real writer slot so its delivery transaction cannot commit.
             lock_conn.execute_sync("BEGIN IMMEDIATE", &[]).unwrap();
-            let baseline_writers = mcp_agent_mail_db::write_barrier::active_writer_count();
+            let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let dispatch = std::thread::spawn(move || {
                 let runtime = RuntimeBuilder::multi_thread()
@@ -20712,6 +20709,14 @@ mod tests {
                         tui_compose::OVERSEER_AGENT_NAME,
                     )
                     .expect("owned operator actor");
+                    // The proof lookup owns a separate temporary write-pool
+                    // lease. Finish it before observing the delivery's lease.
+                    prepared_tx
+                        .send(())
+                        .expect("report prepared operator proof");
+                    start_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("start the admitted delivery test");
                     mcp_agent_mail_tools::messaging::send_message(
                         &ctx,
                         slug,
@@ -20737,6 +20742,11 @@ mod tests {
                 done_tx.send(()).unwrap();
                 result
             });
+            prepared_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("operator proof lookup must complete before the transaction test");
+            let baseline_writers = mcp_agent_mail_db::write_barrier::active_writer_count();
+            start_tx.send(()).expect("begin actual delivery");
             let wait_deadline = Instant::now() + Duration::from_secs(2);
             while mcp_agent_mail_db::write_barrier::active_writer_count() <= baseline_writers {
                 assert!(
@@ -20780,7 +20790,9 @@ mod tests {
                 "admitted delivery did not finish while promotion was excluded: {completed:?}"
             );
             let receipt: serde_json::Value = serde_json::from_str(&response).unwrap();
-            assert_eq!(receipt["deliveries"].as_array().unwrap().len(), 1);
+            assert_eq!(receipt["target_outcomes"].as_array().unwrap().len(), 1);
+            assert!(receipt["message_id"].as_i64().unwrap() > 0);
+            assert_eq!(receipt["verified_sender"], true);
             let rows = lock_conn
                 .query_sync("SELECT COUNT(*) AS n FROM messages", &[])
                 .unwrap();
@@ -21386,7 +21398,11 @@ mod tests {
 
         fn call(&self, ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
             Ok(vec![Content::Text {
-                text: serde_json::json!({"has_session_state": ctx.has_session_state()}).to_string(),
+                text: serde_json::json!({
+                    "has_session_state": ctx.has_session_state(),
+                    "session_is_ephemeral": ctx.session_is_ephemeral(),
+                })
+                .to_string(),
             }])
         }
     }
@@ -25681,7 +25697,7 @@ first body
         with_health_serving_env(&config, || {
             let pool = create_pool(&DbPoolConfig::from_env())
                 .expect("one-connection serving/readiness pool");
-            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+            let (runtime, cx) = owned_test_context(Budget::INFINITE);
 
             for tui in [false, true] {
                 let held = block_on(pool.acquire(&cx))
@@ -25689,7 +25705,7 @@ first body
                     .expect("hold the actual readiness pool's sole connection");
                 held.query_sync("SELECT 1 FROM projects LIMIT 0", &[])
                     .expect("native schema remains usable");
-                let scope = StartupWorkerScope::default();
+                let scope = StartupWorkerScope::with_runtime(&runtime);
                 let state = tui_bridge::TuiSharedState::new(&config);
                 if tui {
                     spawn_tui_readiness_warmup(&config, &state, &scope.workers);
@@ -25763,7 +25779,7 @@ first body
                 assert!(lock_mutex(&workers.state).workers.is_empty());
                 assert_eq!(state.db_warmup_state(), tui_bridge::DbWarmupState::Pending);
 
-                let retry = StartupWorkerScope::default();
+                let retry = StartupWorkerScope::with_runtime(&runtime);
                 let retry_state = tui_bridge::TuiSharedState::new(&config);
                 spawn_tui_readiness_warmup(&config, &retry_state, &retry.workers);
                 let ready = retry_state.wait_for_db_ready(Duration::from_secs(20));
@@ -25800,7 +25816,7 @@ first body
         ).expect("seed retained mail in two projects");
         drop(conn);
         let pool = create_pool(&DbPoolConfig::from_env()).expect("actual serving pool");
-        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+        let (runtime, cx) = owned_test_context(Budget::INFINITE);
         drop(
             block_on(pool.acquire(&cx))
                 .into_result()
@@ -25810,7 +25826,7 @@ first body
             &config.storage_root.join("search_index"),
         )
         .expect("real Tantivy index");
-        let delayed = StartupWorkerScope::default();
+        let delayed = StartupWorkerScope::with_runtime(&runtime);
         spawn_startup_search_backfill_after(&config, &delayed.workers, Duration::from_secs(8));
         assert!(STARTUP_SEARCH_MAINTENANCE_RUNNING.load(Ordering::Acquire));
         let started = Instant::now();
@@ -25828,7 +25844,7 @@ first body
             "cancelled delay must not publish documents"
         );
 
-        let retry = StartupWorkerScope::default();
+        let retry = StartupWorkerScope::with_runtime(&runtime);
         spawn_startup_search_backfill_after(&config, &retry.workers, Duration::ZERO);
         let wait_for_verified = || {
             let deadline = Instant::now() + Duration::from_secs(30);
@@ -31737,6 +31753,7 @@ first body
             assert!(!mcp_agent_mail_core::ephemeral::ephemeral_project_roots_allowed());
             let config = mcp_agent_mail_core::Config::from_env();
             let state = build_state(config);
+            assert_dispatch_runtime_makes_blocking_progress(&state);
             // Reuse the actual session bag populated by registration. Each
             // dispatch still receives its normal fresh request Cx and cancel.
             let session = SessionState::new();
@@ -31825,10 +31842,29 @@ first body
                 "request_contact should accept documented from_agent/to_agent fields unchanged: {request_contact:?}"
             );
         };
-        let runtime = RuntimeBuilder::current_thread()
+        // Synchronous dispatch parks its bridge while the first message's
+        // archive scan spawns an async task before entering the blocking pool.
+        // Retain an independent driver, as the actual serving runtime does.
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .blocking_threads(1, 1)
             .build()
             .expect("owned contact dispatch runtime");
         runtime.block_on(async { with_serialized_tool_dispatch_env(&overrides, exercise) });
+    }
+
+    fn assert_dispatch_runtime_makes_blocking_progress(state: &HttpState) {
+        let cx = state.request_cx().expect("actual dispatch request context");
+        let caller = std::thread::current().id();
+        let worker = poll_on_cx(&cx, async {
+            let mut task = cx
+                .spawn_blocking(|_| std::thread::current().id())
+                .expect("actual runtime admits archive-scan style work");
+            task.join(&cx)
+                .await
+                .expect("independent driver runs the child")
+        });
+        assert_ne!(worker, caller, "a real blocking pool runs the closure");
     }
 
     #[test]
@@ -31867,6 +31903,13 @@ first body
     /// Stateless requests do not share bindings, and `DELETE` ends the session.
     #[test]
     fn opt_in_http_sessions_carry_identity_across_requests() {
+        // The synchronous HTTP fallback joins its dispatch worker. A retained
+        // background driver must still run that worker's request-owned tasks.
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .blocking_threads(1, 1)
+            .build()
+            .expect("owned HTTP session runtime");
         with_serialized_tool_dispatch_env(
             &[
                 ("MESSAGING_SESSION_IDENTITY", "true"),
@@ -31889,6 +31932,7 @@ first body
                     .expect("test owns the router")
                     .add_tool(SessionStateProbeTool)
                     .expect("admit the state probe");
+                runtime.block_on(async { assert_dispatch_runtime_makes_blocking_progress(&state) });
                 let post =
                     |method: &str, params: serde_json::Value, id: i64, session: Option<&str>| {
                         let mut headers = vec![(
@@ -31902,7 +31946,7 @@ first body
                         req.body =
                             serde_json::to_vec(&JsonRpcRequest::new(method, Some(params), id))
                                 .expect("serialize json-rpc");
-                        block_on(state.handle(req))
+                        runtime.block_on(state.handle(req))
                     };
                 let tool =
                     |name: &str, arguments: serde_json::Value, id: i64, session: Option<&str>| {
@@ -31941,11 +31985,12 @@ first body
                     .expect("initialize mints a session id")
                     .to_string();
 
-                for (header, expected) in [(Some(session.as_str()), true), (None, false)] {
+                for (header, ephemeral) in [(Some(session.as_str()), false), (None, true)] {
                     let (failed, presence) =
                         tool("session_state_probe", serde_json::json!({}), 10, header);
                     assert!(!failed, "{presence}");
-                    assert_eq!(presence["has_session_state"], expected);
+                    assert_eq!(presence["has_session_state"], true);
+                    assert_eq!(presence["session_is_ephemeral"], ephemeral);
                 }
                 assert_eq!(
                     post(
@@ -31966,6 +32011,108 @@ first body
                     Some(&session),
                 );
                 assert!(!failed, "{project}");
+                // No durable HTTP session: registration must establish proof
+                // for nested reservation/inbox operations in this request only.
+                let mut macro_args = serde_json::json!({
+                    "human_key": project_key,
+                    "program": "codex-cli",
+                    "model": "gpt-5",
+                    "agent_name": "RedPeak",
+                    "task_description": "fresh macro owner",
+                    "file_reservation_paths": ["macro/first.rs"],
+                });
+                let (failed, started) = tool("macro_start_session", macro_args.clone(), 20, None);
+                assert!(
+                    !failed,
+                    "stateless macro must finish its owned reservation: {started}"
+                );
+                assert_eq!(
+                    started["file_reservations"]["granted"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    started["file_reservations"]["granted"][0]["path_pattern"],
+                    "macro/first.rs"
+                );
+                let first_token = started["agent"]["registration_token"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let incarnation = started["agent"]["inception_ts"].clone();
+                let actor_id = started["agent"]["id"].clone();
+                for (proof, expected) in [
+                    (None, "SESSION_IDENTITY_MISMATCH"),
+                    (Some("wrong-retained-proof"), "AUTHENTICATION_REQUIRED"),
+                ] {
+                    let mut refused_args = macro_args.clone();
+                    refused_args["task_description"] = serde_json::json!("must not replace owner");
+                    refused_args["file_reservation_paths"] =
+                        serde_json::json!(["macro/refused.rs"]);
+                    if let Some(proof) = proof {
+                        refused_args["registration_token"] = serde_json::json!(proof);
+                    }
+                    let (failed, refused) = tool("macro_start_session", refused_args, 21, None);
+                    assert!(
+                        failed,
+                        "an unrelated stateless request cannot reclaim the actor"
+                    );
+                    assert_eq!(refused["error"]["type"], expected);
+                }
+                let (failed, unchanged) = tool(
+                    "whois",
+                    serde_json::json!({
+                        "project_key": project_key, "agent_name": "RedPeak"
+                    }),
+                    22,
+                    None,
+                );
+                assert!(!failed, "{unchanged}");
+                assert_eq!(unchanged["task_description"], "fresh macro owner");
+                macro_args["registration_token"] = serde_json::json!(first_token);
+                macro_args["task_description"] = serde_json::json!("resumed macro owner");
+                macro_args["file_reservation_paths"] = serde_json::json!(["macro/resumed.rs"]);
+                let (failed, resumed) = tool("macro_start_session", macro_args.clone(), 23, None);
+                assert!(
+                    !failed,
+                    "retained proof must authorize nested reservations: {resumed}"
+                );
+                assert_eq!(resumed["agent"]["id"], actor_id);
+                assert_eq!(resumed["agent"]["inception_ts"], incarnation);
+                assert_eq!(
+                    resumed["file_reservations"]["granted"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                let macro_token = resumed["agent"]["registration_token"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert_ne!(macro_token, first_token);
+                let (failed, rejected_credential) =
+                    tool("macro_start_session", macro_args, 24, None);
+                assert!(failed, "the rotated credential cannot reclaim ownership");
+                assert_eq!(
+                    rejected_credential["error"]["type"],
+                    "AUTHENTICATION_REQUIRED"
+                );
+                let (failed, unbound) = tool(
+                    "file_reservation_paths",
+                    serde_json::json!({
+                        "project_key": project_key, "agent_name": "RedPeak", "paths": ["macro/unbound.rs"]
+                    }),
+                    25,
+                    None,
+                );
+                assert!(
+                    failed,
+                    "a later stateless request must not inherit macro ownership"
+                );
+                assert_eq!(unbound["error"]["type"], "SESSION_IDENTITY_MISMATCH");
                 let identity = serde_json::json!({
                     "project_key": project_key,
                     "program": "codex-cli",
@@ -31999,6 +32146,26 @@ first body
                     Some(bob_session),
                 );
                 assert!(!failed, "{policy}");
+                let (failed, explicit) = tool(
+                    "send_message",
+                    serde_json::json!({
+                        "project_key": project_key,
+                        "sender_name": "RedPeak",
+                        "sender_token": macro_token,
+                        "to": [bob],
+                        "subject": "Stateless retained proof",
+                        "body_md": "Explicit current proof remains supported.",
+                    }),
+                    26,
+                    None,
+                );
+                assert!(
+                    !failed,
+                    "a valid explicit token must authorize stateless sends: {explicit}"
+                );
+                assert_eq!(explicit["verified_sender"], true);
+                assert_eq!(explicit["sender_verification"], "token");
+                assert!(explicit["message_id"].as_i64().is_some());
 
                 let (failed, refusal) = tool(
                     "set_contact_policy",
@@ -32042,7 +32209,7 @@ first body
                     ],
                 );
                 end.body = Vec::new();
-                assert_eq!(block_on(state.handle(end)).status, 204);
+                assert_eq!(runtime.block_on(state.handle(end)).status, 204);
                 let refused = post(
                     "tools/call",
                     serde_json::json!({
@@ -43879,6 +44046,8 @@ first body
                     format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
                 )
                 .env("STORAGE_ROOT", dir.path().join("archive"))
+                .env("PROJECT_ALLOWED_ROOTS", dir.path().join("project-alpha"))
+                .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
                 .env("AM_ATC_ENABLED", "true")
                 .env("AM_ATC_WRITE_MODE", "live")
                 .env("AM_ATC_EXECUTOR_MODE", "shadow")
@@ -43906,8 +44075,8 @@ first body
             // across the independent tool calls below.
             (*request_pool).clone()
         };
-        let cx = Cx::for_testing();
-        let ctx = McpContext::new(cx.clone(), 1);
+        let cx = Cx::current().expect("owned ATC fixture caller");
+        let ctx = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let project_key = std::env::current_dir()
             .expect("fixture directory")
             .join("project-alpha")
@@ -43920,20 +44089,22 @@ first body
         ))
         .into_result()
         .expect("project");
-        let project_id = project.id.expect("project ID");
         for (name, path) in [("BlueLake", "src/a.rs"), ("RedFox", "src/b.rs")] {
-            block_on(mcp_agent_mail_db::queries::register_agent(
-                &cx,
-                &pool,
-                project_id,
-                name,
-                "codex-cli",
-                "test",
+            block_on(mcp_agent_mail_tools::register_agent(
+                &ctx,
+                project_key.clone(),
+                "codex-cli".to_string(),
+                "test".to_string(),
+                Some(name.to_string()),
                 None,
                 None,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
                 None,
             ))
-            .into_result()
             .expect("registered owner");
             let granted = block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
                 &ctx,
@@ -44163,6 +44334,7 @@ first body
                     format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
                 )
                 .env("STORAGE_ROOT", dir.path().join("archive"))
+                .env("PROJECT_ALLOWED_ROOTS", dir.path().join("project-alpha"))
                 .env("AM_ATC_ENABLED", "true")
                 .env("AM_ATC_WRITE_MODE", "live")
                 .env("AM_ATC_EXECUTOR_MODE", "shadow")
@@ -44189,14 +44361,15 @@ first body
             return;
         }
 
+        let _caller = atc_test_caller();
         let config = mcp_agent_mail_core::Config::get();
         atc::init_global_atc(&config);
         let pool = {
             let request_pool = mcp_agent_mail_tools::tool_util::get_db_pool().unwrap();
             (*request_pool).clone()
         };
-        let cx = Cx::for_testing();
-        let ctx = McpContext::new(cx.clone(), 1);
+        let cx = Cx::current().expect("owned ATC fixture caller");
+        let ctx = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let root = std::env::current_dir().unwrap();
         let project_key = root.join("project-alpha").to_string_lossy().into_owned();
         let project = block_on(mcp_agent_mail_db::queries::ensure_project(

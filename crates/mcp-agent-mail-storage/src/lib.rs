@@ -11885,6 +11885,12 @@ fn ensure_dir(dir: &Path) -> std::io::Result<()> {
     // Usable preparation returned above without waiting behind a draining
     // batch. Missing preparation needs a real mutation window (br-kp1in.13).
     let _mutation = ArchiveMutationGuard::begin_at(dir);
+    create_private_directory_tree(dir)
+}
+
+// Archive callers enter their mutation window above. Notification hints live
+// outside archive publication and share only the private, symlink-safe creation.
+fn create_private_directory_tree(dir: &Path) -> std::io::Result<()> {
     if path_existing_prefix_has_symlink(dir)? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -16351,7 +16357,9 @@ pub fn emit_notification_signal(
         return SignalEmitOutcome::InvalidTarget;
     };
     let parent = signal_path.parent().unwrap_or(Path::new("."));
-    if path_existing_prefix_has_symlink(parent).unwrap_or(true) || ensure_dir(parent).is_err() {
+    if path_existing_prefix_has_symlink(parent).unwrap_or(true)
+        || create_private_directory_tree(parent).is_err()
+    {
         return SignalEmitOutcome::WriteFailed;
     }
     let Ok(_guard) = lock_notification_signal(&signal_path, SIGNAL_EMIT_LOCK_WAIT) else {
@@ -18285,6 +18293,74 @@ fn reset_index_to_head(repo: &Repository, index: &mut git2::Index) -> Result<()>
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct PrivateIndexModes {
+    ignore_filemode: bool,
+    no_symlinks: bool,
+}
+
+impl PrivateIndexModes {
+    fn from_repo(repo: &Repository) -> Result<Self> {
+        let config = repo.config()?;
+        let disabled = |name| match config.get_bool(name) {
+            Ok(enabled) => Ok(!enabled),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+            Err(error) => Err(StorageError::Git(error)),
+        };
+        Ok(Self {
+            ignore_filemode: disabled("core.filemode")?,
+            no_symlinks: disabled("core.symlinks")?,
+        })
+    }
+
+    const fn needs_prior_mode(self) -> bool {
+        self.ignore_filemode || self.no_symlinks
+    }
+
+    fn merge(self, prior: Option<u32>, current: u32) -> u32 {
+        if current & 0o170000 != 0o100000 {
+            return current;
+        }
+        // Match libgit2 index_merge_mode: a tracked materialized link wins
+        // before the regular-file executable-bit policy is considered.
+        if self.no_symlinks
+            && let Some(mode) = prior.filter(|mode| mode & 0o170000 == 0o120000)
+        {
+            return mode;
+        }
+        if self.ignore_filemode {
+            return prior
+                .filter(|mode| mode & 0o170000 == 0o100000)
+                .unwrap_or(0o100644);
+        }
+        current
+    }
+}
+
+// A new in-memory index does not inherit libgit2's mode capabilities when
+// attached with set_index, and git2 exposes no safe capability setter.
+// Match index_merge_mode without consulting the shared index or link targets.
+fn add_private_index_path(
+    index: &mut git2::Index,
+    path: &Path,
+    modes: PrivateIndexModes,
+) -> std::result::Result<(), git2::Error> {
+    let prior_mode = modes
+        .needs_prior_mode()
+        .then(|| index.get_path(path, 0))
+        .flatten()
+        .map(|entry| entry.mode);
+    index.add_path(path)?;
+    if modes.needs_prior_mode()
+        && let Some(mut entry) = index.get_path(path, 0)
+        && entry.mode != modes.merge(prior_mode, entry.mode)
+    {
+        entry.mode = modes.merge(prior_mode, entry.mode);
+        index.add(&entry)?;
+    }
+    Ok(())
+}
+
 // ── Shared `.git/index` maintenance (br-0i0g4) ──────────────────────────────
 //
 // Commits build trees from private indexes and never read `.git/index`. It is
@@ -19126,6 +19202,7 @@ fn commit_paths(
         let mut index = git2::Index::new_ext(repo.object_format())?;
         private_repo.set_index(&mut index)?;
         reset_index_to_head(&private_repo, &mut index)?;
+        let modes = PrivateIndexModes::from_repo(&private_repo)?;
         let mut any_added = false;
         for path in rel_paths {
             let path = validate_repo_relative_path("commit path", path)?;
@@ -19141,7 +19218,7 @@ fn commit_paths(
                 any_added |= was_tracked;
                 continue;
             }
-            match index.add_path(p) {
+            match add_private_index_path(&mut index, p, modes) {
                 Ok(()) => any_added = true,
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {
                     // File doesn't exist on disk, remove it from the index
@@ -19186,6 +19263,12 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
         let mut index = git2::Index::new_ext(repo.object_format())?;
         private_repo.set_index(&mut index)?;
         reset_index_to_head(&private_repo, &mut index)?;
+        let modes = PrivateIndexModes::from_repo(&private_repo)?;
+        let prior_modes: HashMap<_, _> = if modes.needs_prior_mode() {
+            index.iter().map(|entry| (entry.path, entry.mode)).collect()
+        } else {
+            HashMap::new()
+        };
 
         // Recovery state has its own publication lock and must bind active.json
         // to one complete baseline. Keep its previously committed tree intact;
@@ -19199,6 +19282,24 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
             git2::IndexAddOption::DEFAULT,
             Some(&mut include_path),
         )?;
+        if modes.needs_prior_mode() {
+            let changed: Vec<_> = index
+                .iter()
+                .filter(|entry| entry.mode & 0o170000 == 0o100000)
+                .filter_map(|mut entry| {
+                    let mode = modes.merge(prior_modes.get(&entry.path).copied(), entry.mode);
+                    if entry.mode != mode {
+                        entry.mode = mode;
+                        Some(entry)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for entry in changed {
+                index.add(&entry)?;
+            }
+        }
 
         Ok(Some(index.write_tree()?))
     })?;
@@ -19356,6 +19457,7 @@ fn commit_all_isolating(
         let mut index = git2::Index::new_ext(repo.object_format())?;
         private_repo.set_index(&mut index)?;
         reset_index_to_head(&private_repo, &mut index)?;
+        let modes = PrivateIndexModes::from_repo(&private_repo)?;
         let original_tree = index.write_tree()?;
 
         // Reverse iteration permits deleting the current entry without losing
@@ -19406,7 +19508,7 @@ fn commit_all_isolating(
                 outcome.incomplete();
                 continue;
             }
-            if let Err(error) = index.add_path(path) {
+            if let Err(error) = add_private_index_path(&mut index, path, modes) {
                 if entry.mode == GITLINK_MODE {
                     // A missing submodule HEAD is not deletion of the gitlink,
                     // and ordinary blob-path retries cannot represent it.
@@ -19469,7 +19571,7 @@ fn commit_all_isolating(
                 // Directory; descend only in that case. Existing descendants
                 // must not be discarded by a replacement gitlink.
                 if !has_descendants {
-                    match index.add_path(path) {
+                    match add_private_index_path(&mut index, path, modes) {
                         Ok(()) => continue,
                         Err(error) if error.code() == ErrorCode::Directory => {}
                         Err(error) => {
@@ -19493,7 +19595,7 @@ fn commit_all_isolating(
                 outcome.incomplete();
             } else if !file_type.is_file() && !file_type.is_symlink() {
                 outcome.incomplete();
-            } else if let Err(error) = index.add_path(path)
+            } else if let Err(error) = add_private_index_path(&mut index, path, modes)
                 && error.code() != ErrorCode::NotFound
             {
                 outcome.source_failed(workdir, config, path, error.into())?;
@@ -22078,6 +22180,17 @@ mod tests {
         );
         assert_eq!(emitted, SignalEmitOutcome::Emitted);
         assert!(!signal.exists(), "the enabled clear removed the signal");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let cold_parent = root.join("signals/projects/cold-project/agents");
+            assert_eq!(
+                fs::metadata(cold_parent).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "cold notification directories stay private outside the archive fence"
+            );
+        }
         assert!(
             mutation_waited,
             "a real archive mutation waits for the held fence"
@@ -42078,6 +42191,166 @@ mod tests {
             tree.get_path(Path::new("tool.sh")).unwrap().filemode(),
             0o100755
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_indexes_preserve_ignored_modes_and_raw_tracked_paths() {
+        use std::os::unix::{ffi::OsStringExt as _, fs::PermissionsExt as _};
+
+        for route in ["paths", "all", "isolating"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            let repo = Repository::init(&root).unwrap();
+            repo.set_head("refs/heads/main").unwrap();
+            repo.config()
+                .unwrap()
+                .set_bool("core.filemode", false)
+                .unwrap();
+            let config = test_config(&root);
+            // APFS refuses invalid UTF-8 worktree names. Keep every mode
+            // assertion there; Linux additionally exercises raw index bytes.
+            let raw_name: &[u8] = if cfg!(target_os = "linux") {
+                b"raw-\xff.sh"
+            } else {
+                b"raw-name.sh"
+            };
+            let raw_path = root.join(std::ffi::OsString::from_vec(raw_name.to_vec()));
+            fs::write(&raw_path, b"raw tracked bytes\n").unwrap();
+            fs::write(root.join("tracked.sh"), b"original\n").unwrap();
+            let mut builder = repo.treebuilder(None).unwrap();
+            builder
+                .insert(
+                    raw_name,
+                    repo.blob(b"raw tracked bytes\n").unwrap(),
+                    0o100755,
+                )
+                .unwrap();
+            builder
+                .insert("tracked.sh", repo.blob(b"original\n").unwrap(), 0o100755)
+                .unwrap();
+            let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+            let signature = Signature::now("test", "test@example.invalid").unwrap();
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "seed modes",
+                &tree,
+                &[],
+            )
+            .unwrap();
+            fs::set_permissions(&raw_path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(root.join("tracked.sh"), fs::Permissions::from_mode(0o644))
+                .unwrap();
+            fs::write(root.join("tracked.sh"), b"changed\n").unwrap();
+            fs::write(root.join("new.sh"), b"new executable\n").unwrap();
+            fs::set_permissions(root.join("new.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+            match route {
+                "paths" => commit_paths(&repo, &config, route, &["tracked.sh", "new.sh"]).unwrap(),
+                "all" => commit_all(&repo, &config, route).unwrap(),
+                _ => assert!(
+                    commit_all_isolating(&repo, &config, route)
+                        .unwrap()
+                        .committed
+                ),
+            }
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            assert_eq!(
+                tree.get_name("tracked.sh").unwrap().filemode(),
+                0o100755,
+                "{route}"
+            );
+            assert_eq!(
+                tree.get_name("new.sh").unwrap().filemode(),
+                0o100644,
+                "{route}"
+            );
+            let raw = tree.get_name_bytes(raw_name).unwrap();
+            assert_eq!(raw.filemode(), 0o100755, "{route}");
+            assert_eq!(
+                repo.find_blob(raw.id()).unwrap().content(),
+                b"raw tracked bytes\n"
+            );
+            assert_eq!(
+                repo.find_blob(tree.get_name("tracked.sh").unwrap().id())
+                    .unwrap()
+                    .content(),
+                b"changed\n",
+                "{route}"
+            );
+        }
+    }
+
+    #[test]
+    fn private_indexes_preserve_materialized_links_without_reading_targets() {
+        for route in ["paths", "all", "isolating"] {
+            for trust_filemode in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().join("repo");
+                let repo = Repository::init(&root).unwrap();
+                repo.set_head("refs/heads/main").unwrap();
+                let mut git_config = repo.config().unwrap();
+                git_config
+                    .set_bool("core.filemode", trust_filemode)
+                    .unwrap();
+                git_config.set_bool("core.symlinks", false).unwrap();
+                let config = test_config(&root);
+                let outside = tmp.path().join("outside");
+                let outside_bytes = b"outside bytes must not enter Git\n";
+                fs::write(&outside, outside_bytes).unwrap();
+                let outside_oid = git2::Oid::hash_object_ext(
+                    git2::ObjectType::Blob,
+                    outside_bytes,
+                    repo.object_format(),
+                )
+                .unwrap();
+                let target = b"../outside";
+                let mut builder = repo.treebuilder(None).unwrap();
+                builder
+                    .insert("link", repo.blob(target).unwrap(), 0o120000)
+                    .unwrap();
+                let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+                let signature = Signature::now("test", "test@example.invalid").unwrap();
+                repo.commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    "seed link",
+                    &tree,
+                    &[],
+                )
+                .unwrap();
+                // core.symlinks=false materializes a tracked link as a regular
+                // file containing its target text. Never follow that text.
+                fs::write(root.join("link"), target).unwrap();
+                assert!(fs::symlink_metadata(root.join("link")).unwrap().is_file());
+                fs::write(root.join("new.txt"), target).unwrap();
+                assert!(!repo.odb().unwrap().exists(outside_oid));
+
+                match route {
+                    "paths" => commit_paths(&repo, &config, route, &["link", "new.txt"]).unwrap(),
+                    "all" => commit_all(&repo, &config, route).unwrap(),
+                    _ => assert!(
+                        commit_all_isolating(&repo, &config, route)
+                            .unwrap()
+                            .committed
+                    ),
+                }
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                let link = tree.get_name("link").unwrap();
+                assert_eq!(
+                    link.filemode(),
+                    0o120000,
+                    "{route}, filemode={trust_filemode}"
+                );
+                assert_eq!(repo.find_blob(link.id()).unwrap().content(), target);
+                assert_eq!(tree.get_name("new.txt").unwrap().filemode(), 0o100644);
+                assert_eq!(fs::read(&outside).unwrap(), outside_bytes);
+                assert!(!repo.odb().unwrap().exists(outside_oid));
+            }
+        }
     }
 
     #[test]

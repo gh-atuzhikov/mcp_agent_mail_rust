@@ -11368,6 +11368,8 @@ fn check_serve_http_client_config_setup(setup: bool) {
     // Detection keys Claude installation off its config root, not ~/.claude.json.
     std::fs::create_dir_all(env.home_dir.join(".claude/projects")).unwrap();
     std::fs::create_dir_all(env.xdg_config_home.join("claude-code/projects")).unwrap();
+    // Keep the server credential unchanged: this case tests endpoint setup,
+    // not the explicit setup path's authorized credential replacement.
     let seed = Command::new(am_bin())
         .env_clear()
         .envs(env.isolated_env())
@@ -11380,7 +11382,7 @@ fn check_serve_http_client_config_setup(setup: bool) {
             "claude,cursor",
             "--no-hooks",
             "--token",
-            "isolated-startup-test-token",
+            env.http_token.as_str(),
             "--port",
             "8765",
         ])

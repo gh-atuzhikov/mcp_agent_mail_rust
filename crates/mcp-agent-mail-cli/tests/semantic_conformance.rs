@@ -550,7 +550,7 @@ fn sc_file_reservations_db_parity() {
     drop(conn);
 
     let out = run_am(
-        &env.base_env(),
+        &env.reservation_env(),
         &[
             "file_reservations",
             "reserve",

@@ -339,7 +339,7 @@ fn auto_registered_recipient_gets_an_archived_profile() {
             "the recipient must not exist before the send"
         );
 
-        let sent = send_message(
+        let error = send_message(
             &ctx,
             project_key.clone(),
             "GreenCastle".to_string(),
@@ -360,9 +360,11 @@ fn auto_registered_recipient_gets_an_archived_profile() {
             None, // idempotency_key
         )
         .await
-        .expect("send to an unregistered recipient auto-registers it");
-        let sent: Value = serde_json::from_str(&sent).expect("send JSON");
-        assert!(sent.get("deliveries").is_some(), "send reply: {sent}");
+        .expect_err("auto-registration does not grant recipient contact approval");
+        assert_eq!(
+            mcp_agent_mail_tools::tool_util::tool_error_code(&error),
+            Some("CONTACT_REQUIRED")
+        );
 
         mcp_agent_mail_storage::wbq_flush();
         let profiles = find_agent_profiles(&storage_root, "CobaltRobin");
@@ -588,9 +590,14 @@ fn send_to_product_peer_name_is_refused_instead_of_misdelivered() {
             );
 
             // A name that no linked project knows keeps the auto-register behavior.
-            send("CobaltRobin")
+            let error = send("CobaltRobin")
                 .await
-                .expect("an unknown name still auto-registers");
+                .expect_err("an unknown name is registered without granting contact approval");
+            assert_eq!(
+                mcp_agent_mail_tools::tool_util::tool_error_code(&error),
+                Some("CONTACT_REQUIRED")
+            );
+            assert_eq!(delivery_counts(&cx).await, before, "no unapproved delivery");
             let agents_a: Value = serde_json::from_str(
                 &list_agents(&ctx, project_a.clone(), None, None)
                     .await

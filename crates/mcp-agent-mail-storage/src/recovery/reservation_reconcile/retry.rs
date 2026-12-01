@@ -648,7 +648,15 @@ mod tests {
         drop(conn);
         let archive = crate::ensure_archive(config, "project").unwrap();
         let project = archive.root.join("project.json");
-        fs::write(&project, br#"{"slug":"project","human_key":"/project"}"#).unwrap();
+        fs::write(
+            &project,
+            serde_json::to_vec(&serde_json::json!({
+                "slug": "project",
+                "human_key": super::super::tests::project_key(config, "project"),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         let mut relative = vec!["projects/project/project.json".to_string()];
         let mut paths = Vec::new();
         for id in 401..401 + count {

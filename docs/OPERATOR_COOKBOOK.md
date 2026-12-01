@@ -711,6 +711,14 @@ For contact auto-accept, retain independent proofs for both actors and leave
 represent the target. `AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN` may refuse cache
 reuse, so deployments enforcing it need explicit private proof handling.
 
+Owned daemon operations verify that the returned roster identifies the requested
+project before loading or rotating a credential. An exact project slug or absolute
+human key is accepted; a different absolute alias requires both local paths to
+canonicalize to the same project. An exact remote human key need not exist on the
+CLI host, but an unresolvable remote alias is refused. The current resource route
+can decode literal percent escapes or `?` in a path ambiguously. Such requests
+refuse a mismatched roster; use the project's actual slug for those paths.
+
 On Unix, sender credential saves sync the file before atomic replacement, then
 sync the identity directory and newly created ancestor links through their
 existing directory anchor. A directory-sync error is reported even if the new
@@ -718,6 +726,16 @@ record is already visible; a following requested mutation must not proceed as
 though credential retention succeeded. Other platforms retain file sync and
 atomic replacement, but directory-entry retention is unqualified. These source
 barriers and filesystem tests do not establish power-loss recovery on any OS.
+
+`macro_start_session` commits registration or credential rotation before its
+nested reservation and inbox operations. A later tool error or lost reply can
+leave the CLI without the new proof to save. Ownership within that request
+does not make the macro atomic or guarantee credential recovery.
+
+Explicit `am agents register` followed by separate owned operations lets the
+CLI save proof before those operations. Losing the registration reply still
+requires a usable retained current proof or trusted operator recovery. Never
+retry registration with only the agent name.
 
 **Troubleshooting:** If the recipient is unknown, confirm the exact agent name
 with `am agents list --project "$PROJECT"`. Do not look for a broadcast flag;

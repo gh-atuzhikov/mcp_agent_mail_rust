@@ -3466,7 +3466,9 @@ Check that all parameters have valid values."
     // fresh session. Carry the authorized row into the transaction so a
     // concurrent identity replacement or token rotation cannot borrow proof.
     let existing_before = if let Some(agent_name) = explicit_name.as_deref() {
-        match mcp_agent_mail_db::queries::get_agent(ctx.cx(), &pool, project_id, agent_name).await {
+        match mcp_agent_mail_db::queries::get_agent_fresh(ctx.cx(), &pool, project_id, agent_name)
+            .await
+        {
             asupersync::Outcome::Ok(existing) => {
                 Some(refresh_credential_agent(ctx, &pool, &existing).await?)
             }
@@ -3539,7 +3541,7 @@ Check that all parameters have valid values."
                 }
                 Outcome::Err(mcp_agent_mail_db::DbError::Duplicate { .. }) => {
                     let raced = db_outcome_to_mcp_result(
-                        mcp_agent_mail_db::queries::get_agent(
+                        mcp_agent_mail_db::queries::get_agent_fresh(
                             ctx.cx(),
                             &pool,
                             project_id,
@@ -8875,7 +8877,7 @@ body
                 // Bootstrap a real mailbox explicitly; health itself must not
                 // create the database or initialize storage workers.
                 let runtime = RuntimeBuilder::current_thread().build().unwrap();
-                let pool = get_db_pool().unwrap();
+                let pool = runtime.block_on(async { get_db_pool() }).unwrap();
                 let conn = match runtime.block_on(pool.acquire(ctx.cx())) {
                     Outcome::Ok(conn) => conn,
                     Outcome::Err(error) => panic!("bootstrap acquire failed: {error}"),
@@ -9034,7 +9036,9 @@ body
                 let runtime = RuntimeBuilder::current_thread()
                     .build()
                     .expect("test runtime");
-                let pool = get_db_pool().expect("bootstrap live pool");
+                let pool = runtime
+                    .block_on(async { get_db_pool() })
+                    .expect("bootstrap live pool");
                 let conn = match runtime.block_on(pool.acquire(&cx)) {
                     Outcome::Ok(conn) => conn,
                     Outcome::Err(error) => panic!("bootstrap acquire failed: {error}"),

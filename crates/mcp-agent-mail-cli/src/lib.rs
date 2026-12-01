@@ -22932,6 +22932,42 @@ fn owned_session_header(headers: &[(String, String)]) -> CliResult<String> {
     Ok(value.clone())
 }
 
+fn validate_owned_session_echo(headers: &[(String, String)], expected: &str) -> CliResult<()> {
+    // The session is assigned on initialize. Subsequent responses need not
+    // repeat it; an explicit echo must still name exactly the admitted session.
+    if headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        && owned_session_header(headers)? != expected
+    {
+        return Err(owned_proxy_error());
+    }
+    Ok(())
+}
+
+fn owned_roster_project_matches_request(requested: &str, slug: &str, human_key: &str) -> bool {
+    if requested.is_empty() || slug.is_empty() || human_key.is_empty() {
+        return false;
+    }
+    let requested_path = Path::new(requested);
+    if !requested_path.is_absolute() {
+        return requested == slug;
+    }
+    // Exact remote paths need not exist on the CLI host. Only a differing
+    // absolute alias requires positive local filesystem identity evidence.
+    if requested == human_key {
+        return true;
+    }
+    let returned_path = Path::new(human_key);
+    if !returned_path.is_absolute() {
+        return false;
+    }
+    matches!(
+        (requested_path.canonicalize(), returned_path.canonicalize()),
+        (Ok(requested), Ok(returned)) if requested == returned && requested.is_dir()
+    )
+}
+
 impl<'a> OwnedAgentHttpSession<'a> {
     async fn open(
         cx: &'a asupersync::Cx,
@@ -23010,8 +23046,9 @@ impl<'a> OwnedAgentHttpSession<'a> {
             Ok(response)
                 if response.status == 202
                     && response.body.is_empty()
-                    && owned_session_header(&response.headers).ok().as_ref()
-                        == session.id.as_ref() =>
+                    && session.id.as_deref().is_some_and(|id| {
+                        validate_owned_session_echo(&response.headers, id).is_ok()
+                    }) =>
             {
                 Ok(Some(session))
             }
@@ -23069,11 +23106,13 @@ impl<'a> OwnedAgentHttpSession<'a> {
             .exchange(asupersync::http::h1::Method::Post, Some(&request))
             .await
             .map_err(|_| owned_proxy_error())?;
-        if response.status != 200
-            || self.id.as_ref() != Some(&owned_session_header(&response.headers)?)
-        {
+        if response.status != 200 {
             return Err(owned_proxy_error());
         }
+        validate_owned_session_echo(
+            &response.headers,
+            self.id.as_deref().ok_or_else(owned_proxy_error)?,
+        )?;
         let payload: serde_json::Value =
             serde_json::from_slice(&response.body).map_err(|_| owned_proxy_error())?;
         if payload["id"] != id || payload.get("error").is_some() {
@@ -23177,6 +23216,14 @@ async fn call_owned_agent_tool_via_server(
                 .as_str()
                 .filter(|value| !value.is_empty())
                 .ok_or_else(owned_proxy_error)?;
+            let slug = roster["project"]["slug"]
+                .as_str()
+                .ok_or_else(owned_proxy_error)?;
+            // URI decoding must not select another owned project's proof.
+            // Refuse a substituted roster before loading or rotating tokens.
+            if !owned_roster_project_matches_request(project_key, slug, project) {
+                return Err(owned_proxy_error());
+            }
             let agents = roster["agents"].as_array().ok_or_else(owned_proxy_error)?;
             let mut matching = agents.iter().filter(|agent| {
                 agent["name"]
@@ -75216,6 +75263,9 @@ startup_timeout_sec = 42
         let original =
             mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
         mcp_agent_mail_db::recovery_state::ensure_checkpoint(&original, &storage_root).unwrap();
+        // Receipt/contact authority does not establish the issued cursor
+        // ceiling. Capture that separate witness from the healthy source too.
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(&original, &storage_root).unwrap();
         drop(original);
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
@@ -75230,7 +75280,7 @@ startup_timeout_sec = 42
         let output = capture.drain_to_string();
         assert!(
             result.is_ok(),
-            "repair should recover explicit target: {output}"
+            "repair should recover explicit target: {result:?}; {output}"
         );
         assert!(
             output.contains(&storage_root.display().to_string()),
@@ -75240,10 +75290,24 @@ startup_timeout_sec = 42
             !env_db_path.exists(),
             "env default db should remain untouched when explicit targets are supplied"
         );
+        assert!(
+            output.contains("Delivery cursor reset floor:"),
+            "recovery should reset cursors using the explicit target's witness: {output}"
+        );
 
         let repaired =
             open_db_sync_with_database_url_and_storage_root(&db_url, Some(&storage_root))
                 .expect("open repaired explicit db");
+        let cursor_rows = repaired
+            .query_sync(
+                "SELECT MIN(pruned_through_seq) AS floor FROM inbox_delivery_cursor_state",
+                &[],
+            )
+            .expect("query recovered cursor floor");
+        assert!(
+            cursor_rows[0].get_named::<i64>("floor").unwrap() > 0,
+            "recovered cursors must advance beyond the healthy source's witnessed ceiling"
+        );
         let project_rows = repaired
             .query_sync("SELECT COUNT(*) AS cnt FROM projects", &[])
             .expect("query reconstructed projects");
@@ -81433,7 +81497,102 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn owned_proxy_post_initialize_echo_is_optional_but_must_match_if_present() {
+        assert!(validate_owned_session_echo(&[], "safe-session").is_ok());
+        assert!(
+            validate_owned_session_echo(
+                &[("Mcp-Session-Id".into(), "safe-session".into())],
+                "safe-session",
+            )
+            .is_ok()
+        );
+        for value in [
+            "other-session".to_string(),
+            String::new(),
+            "with space".into(),
+            "line\r\nbreak".into(),
+            "x".repeat(129),
+        ] {
+            assert!(
+                validate_owned_session_echo(&[("Mcp-Session-Id".into(), value)], "safe-session")
+                    .is_err()
+            );
+        }
+        assert!(
+            validate_owned_session_echo(
+                &[
+                    ("Mcp-Session-Id".into(), "safe-session".into()),
+                    ("mcp-session-id".into(), "safe-session".into()),
+                ],
+                "safe-session",
+            )
+            .is_err()
+        );
+        assert!(
+            owned_session_header(&[]).is_err(),
+            "initialize still requires a session id"
+        );
+    }
+
+    #[test]
+    fn owned_proxy_project_binding_requires_exact_identity_or_existing_local_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let remote = canonical.join("not-present-on-client");
+        assert!(!remote.exists());
+        let remote = remote.to_str().unwrap();
+        assert!(owned_roster_project_matches_request(
+            remote, "remote", remote
+        ));
+        assert!(owned_roster_project_matches_request(
+            "remote", "remote", remote
+        ));
+        assert!(!owned_roster_project_matches_request(
+            "other", "remote", remote
+        ));
+        assert!(!owned_roster_project_matches_request(
+            remote,
+            remote,
+            "/different-project"
+        ));
+        assert!(!owned_roster_project_matches_request("", "remote", remote));
+        assert!(!owned_roster_project_matches_request(
+            "remote", "remote", ""
+        ));
+        assert!(!owned_roster_project_matches_request(remote, "", remote));
+        let child = canonical.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let alias = child.join("..");
+        assert!(owned_roster_project_matches_request(
+            alias.to_str().unwrap(),
+            "local",
+            canonical.to_str().unwrap(),
+        ));
+        assert!(!owned_roster_project_matches_request(
+            child.to_str().unwrap(),
+            "local",
+            canonical.to_str().unwrap(),
+        ));
+        let missing_alias = canonical.join("absent").join("..");
+        assert!(!owned_roster_project_matches_request(
+            missing_alias.to_str().unwrap(),
+            "local",
+            canonical.to_str().unwrap(),
+        ));
+        let file = canonical.join("not-a-project");
+        std::fs::write(&file, b"retained fixture").unwrap();
+        let file_alias = canonical.join(".").join("not-a-project");
+        assert!(!owned_roster_project_matches_request(
+            file_alias.to_str().unwrap(),
+            "local",
+            file.to_str().unwrap(),
+        ));
+    }
+
+    #[test]
     fn integration_owned_http_proxy_proves_actors_and_retains_rotation_before_mutation() {
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
         let _guard = stdio_capture_lock()
             .lock()
             .unwrap_or_else(|error| error.into_inner());
@@ -81442,6 +81601,62 @@ startup_timeout_sec = 42
         let conn = seed_owned_reservations_db(&db_path);
         let project = dir.path().join("project").canonicalize().unwrap();
         let storage = dir.path().join("archive");
+        let encoded_separator = if cfg!(windows) { "%5C" } else { "%2F" };
+        let ambiguous_project = dir
+            .path()
+            .join(format!("literal{encoded_separator}project"));
+        let decoded_project = dir.path().join("literal").join("project");
+        std::fs::create_dir_all(&ambiguous_project).unwrap();
+        std::fs::create_dir_all(&decoded_project).unwrap();
+        let ambiguous_project = ambiguous_project.canonicalize().unwrap();
+        let decoded_project = decoded_project.canonicalize().unwrap();
+        let credential_config = Config {
+            storage_root: storage.clone(),
+            ..Default::default()
+        };
+        for (id, slug, key, agent_id, token) in [
+            (
+                2,
+                "literal-project",
+                &ambiguous_project,
+                3,
+                "private-owned-literal-project-credential",
+            ),
+            (
+                3,
+                "decoded-project",
+                &decoded_project,
+                4,
+                "private-owned-decoded-project-credential",
+            ),
+        ] {
+            conn.execute_sync(
+                "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, 1)",
+                &[
+                    SqlValue::BigInt(id),
+                    SqlValue::Text(slug.into()),
+                    SqlValue::Text(key.to_str().unwrap().into()),
+                ],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts, registration_token) VALUES (?, ?, 'RedFox', 'test', 'test', 1, 1, ?)",
+                &[SqlValue::BigInt(agent_id), SqlValue::BigInt(id), SqlValue::Text(token.into())],
+            ).unwrap();
+            write_sender_identity_token_record(
+                &credential_config,
+                key.to_str().unwrap(),
+                "RedFox",
+                token,
+            )
+            .unwrap();
+        }
+        let allowed_roots = format!(
+            "{},{},{}",
+            project.display(),
+            ambiguous_project.display(),
+            decoded_project.display()
+        );
         let database_url = format!("sqlite:///{}", db_path.display());
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -81454,7 +81669,7 @@ startup_timeout_sec = 42
             &[
                 ("DATABASE_URL", &database_url),
                 ("STORAGE_ROOT", storage.to_str().unwrap()),
-                ("PROJECT_ALLOWED_ROOTS", project.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", &allowed_roots),
                 ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
                 ("HTTP_HOST", "127.0.0.1"),
                 ("HTTP_PORT", &port),
@@ -81511,6 +81726,81 @@ startup_timeout_sec = 42
                         args,
                     ))
                 };
+                // Exercise the real pinned resource decoder: the literal
+                // encoded separator differs from the decoded directory. This
+                // client owns RedFox in both. Neither proof may be rotated.
+                context::run_async(async {
+                    let cx = asupersync::Cx::current().unwrap();
+                    let mut session = OwnedAgentHttpSession::open(&cx, &endpoint, Some(bearer))
+                        .await?
+                        .unwrap();
+                    let uri = format!(
+                        "resource://agents/{}",
+                        ambiguous_project.to_str().unwrap().replace('%', "%25")
+                    );
+                    let result = session
+                        .rpc(
+                            "ambiguous-project-roster",
+                            "resources/read",
+                            serde_json::json!({"uri":uri}),
+                        )
+                        .await?;
+                    let roster = parse_resource_read_json(&uri, &result)?;
+                    assert_eq!(
+                        roster["project"]["human_key"],
+                        decoded_project.to_str().unwrap()
+                    );
+                    session.close().await;
+                    Ok(())
+                })
+                .unwrap();
+                let retained: Vec<_> = [&ambiguous_project, &decoded_project]
+                    .into_iter()
+                    .map(|key| {
+                        let (project, actor) = sender_identity_key(key.to_str().unwrap(), "RedFox");
+                        let path = sender_identity_state_path(&config, &project, &actor);
+                        let bytes = std::fs::read(&path).unwrap();
+                        (path, bytes)
+                    })
+                    .collect();
+                let read_tokens = || {
+                    conn.query_sync("SELECT id, registration_token FROM agents WHERE project_id IN (2, 3) ORDER BY id", &[])
+                        .unwrap()
+                        .into_iter()
+                        .map(|row| (
+                            row.get_named::<i64>("id").unwrap(),
+                            row.get_named::<String>("registration_token").unwrap(),
+                        ))
+                        .collect::<Vec<_>>()
+                };
+                let tokens_before = read_tokens();
+                assert_eq!(
+                    tokens_before.len(),
+                    2,
+                    "both projects retain an actor proof"
+                );
+                assert!(context::run_async(call_owned_agent_tool_via_server(
+                    &config, &endpoint, Some(bearer), ambiguous_project.to_str().unwrap(), "RedFox", "file_reservation_paths",
+                    serde_json::json!({"project_key":ambiguous_project.to_str().unwrap(),"agent_name":"RedFox","paths":["mismatched-project/**"],"ttl_seconds":3600}),
+                )).is_err(), "a decoded roster must not redirect an owned proof");
+                let tokens_after = read_tokens();
+                assert!(
+                    tokens_before == tokens_after,
+                    "neither project's credential may rotate"
+                );
+                for (path, before) in retained {
+                    assert!(
+                        std::fs::read(path).unwrap() == before,
+                        "both retained private proofs must remain unchanged"
+                    );
+                }
+                let reservations = conn
+                    .query_sync(
+                        "SELECT COUNT(*) AS n FROM file_reservations WHERE project_id IN (2, 3)",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(reservations[0].get_named::<i64>("n").unwrap(), 0);
                 let original =
                     load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
                         .unwrap();

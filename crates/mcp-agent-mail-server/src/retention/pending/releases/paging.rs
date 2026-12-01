@@ -488,44 +488,49 @@ mod tests {
     }
 
     fn with_id_replay_mailbox(test: impl FnOnce(&Cx, &DbPool, &Config)) {
-        mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(|_| {
-            let temp = tempfile::tempdir().unwrap();
-            let config = Config {
-                database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
-                    &temp.path().join("mail.sqlite3"),
-                ),
-                storage_root: temp.path().join("archive"),
-                ..Default::default()
-            };
-            std::fs::create_dir_all(&config.storage_root).unwrap();
-            let project = temp.path().join("project");
-            std::fs::create_dir_all(&project).unwrap();
-            let pool = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
-                database_url: config.database_url.clone(),
-                storage_root: Some(config.storage_root.clone()),
-                min_connections: 1,
-                max_connections: 1,
-                ..Default::default()
-            })
-            .unwrap();
-            let cx = Cx::for_testing();
-            let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
-            let project_key = project.to_string_lossy().replace('\'', "''");
-            conn.execute_raw(&format!(
-                "INSERT INTO projects(id, slug, human_key, created_at) \
+        let approved = tempfile::tempdir().unwrap();
+        let project = approved.path().canonicalize().unwrap();
+        let approved_key = project.to_str().unwrap();
+        mcp_agent_mail_core::config::with_isolated_default_storage_root_and_env_overrides_for_test(
+            &[("PROJECT_ALLOWED_ROOTS", approved_key)],
+            |_| {
+                let temp = tempfile::tempdir().unwrap();
+                let config = Config {
+                    database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                        &temp.path().join("mail.sqlite3"),
+                    ),
+                    storage_root: temp.path().join("archive"),
+                    project_allowed_roots: vec![project.clone()],
+                    ..Default::default()
+                };
+                std::fs::create_dir_all(&config.storage_root).unwrap();
+                let pool = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+                    database_url: config.database_url.clone(),
+                    storage_root: Some(config.storage_root.clone()),
+                    min_connections: 1,
+                    max_connections: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+                let cx = Cx::for_testing();
+                let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
+                let project_key = project.to_string_lossy().replace('\'', "''");
+                conn.execute_raw(&format!(
+                    "INSERT INTO projects(id, slug, human_key, created_at) \
                  VALUES(71, 'id-pages', '{project_key}', 1), (72, 'foreign', '/foreign', 1)"
-            ))
-            .unwrap();
-            conn.execute_raw(
+                ))
+                .unwrap();
+                conn.execute_raw(
                 "INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) \
                  VALUES(81, 71, 'BlueLake', 'test', 'test', 1, 1), \
                  (82, 71, 'GreenStone', 'test', 'test', 1, 1), \
                  (83, 72, 'BlueLake', 'test', 'test', 1, 1)"
             ).unwrap();
-            drop(conn);
-            test(&cx, &pool, &config);
-            mcp_agent_mail_storage::flush_async_commits();
-        });
+                drop(conn);
+                test(&cx, &pool, &config);
+                mcp_agent_mail_storage::flush_async_commits();
+            },
+        );
     }
 
     fn queue_requested_ids(config: &Config, ids: &[i64], paths: serde_json::Value) {

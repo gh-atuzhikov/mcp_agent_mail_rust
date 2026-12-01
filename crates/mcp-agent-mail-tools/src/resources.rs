@@ -9841,7 +9841,11 @@ mod resource_shape_tests {
                     }
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, &agent);
+                    let actual_agent = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                        .await
+                        .into_result()
+                        .expect("actual historical inbox incarnation");
+                    crate::session_identity::bind(&ctx, &actual_agent);
                     let router = agent_mail_resource_router();
                     for include_bodies in [false, true] {
                         let response = router.handle_resources_read(
@@ -10203,7 +10207,7 @@ mod resource_shape_tests {
                         let unbound_ctx = McpContext::with_state(cx, 2, unbound.clone());
                         let router = agent_mail_resource_router();
                         for path in AGENT_MAIL_RESOURCE_PATHS {
-                            for (agent, restricted) in [("bluelake", false), ("redpeak", enabled)] {
+                            for (agent, restricted) in [("bluelake", !enabled), ("redpeak", true)] {
                                 let result = router.handle_resources_read(
                                     &ctx,
                                     &fastmcp_protocol::ReadResourceParams {
@@ -10235,20 +10239,17 @@ mod resource_shape_tests {
                                     );
                                 }
                             }
-                            let result = router.handle_resources_read(
+                            let error = router.handle_resources_read(
                                 &unbound_ctx,
                                 &fastmcp_protocol::ReadResourceParams {
                                     uri: format!("resource://{path}/RedPeak?project={}&ttl_seconds=1&ttl_minutes=1", project.slug),
                                     meta: None,
                                 },
                                 unbound.clone(), None, None,
-                            ).await.expect("unbound trusted-local behavior stays available");
-                            let payload = serde_json::to_value(result).unwrap();
-                            let value =
-                                parse_json(payload["contents"][0]["text"].as_str().unwrap());
-                            assert!(
-                                value["count"].as_u64().is_some_and(|count| count > 0),
-                                "{path}: {value}"
+                            ).await.expect_err("an unbound client never inherits agent proof");
+                            assert_eq!(
+                                crate::tool_error_code(&error),
+                                Some("SESSION_IDENTITY_MISMATCH")
                             );
                         }
                     });
@@ -10288,6 +10289,10 @@ mod resource_shape_tests {
                     )
                     .expect("rename without invalidating the stale cache");
                 drop(writer);
+                // Deliberately retain an old row in this pool's exact cache
+                // scope; cold read-pool bootstrap may retire an earlier scope.
+                mcp_agent_mail_db::read_cache()
+                    .put_agent_scoped(read_pool.read_cache_scope(), &own);
                 let cached = queries::get_agent_by_id(&cx, &read_pool, own_id)
                     .await
                     .into_result()
@@ -13162,10 +13167,6 @@ mod resource_shape_tests {
                     "resources-missing-workspace-{}",
                     unique_suffix()
                 ));
-                // Model disappearance after an approved producer created the
-                // workspace; retain it beside the original path for inspection.
-                std::fs::rename(&project_key, format!("{project_key}-unavailable"))
-                    .expect("make this private workspace unavailable without deleting it");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "AmberRiver").await;
@@ -13199,24 +13200,30 @@ mod resource_shape_tests {
                     &[mcp_agent_mail_db::sqlmodel::Value::BigInt(agent_id)],
                 )
                 .expect("backdate agent activity");
+                drop(conn);
+
+                // Admission now refuses a vanished project before inspecting
+                // workspace staleness. Keep the no-release/no-write witness;
+                // low-level unknown-history tests cover stale classification.
+                std::fs::rename(&project_key, format!("{project_key}-unavailable"))
+                    .expect("make this private workspace unavailable without deleting it");
+                let config = Config::get();
+                let epoch_before =
+                    mcp_agent_mail_storage::archive_epoch_read_stamp(&config.storage_root)
+                        .expect("archive epoch witness");
 
                 let ctx = McpContext::new(cx.clone(), 1);
-                let payload = file_reservations(&ctx, project.slug.clone())
+                let error = file_reservations(&ctx, project.slug.clone())
                     .await
-                    .expect("file reservations");
-                let reservations = parse_json(&payload);
-                let entries = reservations.as_array().expect("reservations array");
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0]["id"].as_i64(), Some(reservation_id));
-                assert_eq!(entries[0]["stale"], false);
-                assert!(
-                    entries[0]["stale_reasons"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|value| value.as_str())
-                        .any(|reason| reason == "workspace_unavailable"),
-                    "stale reasons should explain why stale cleanup was skipped"
+                    .expect_err("missing project authority is refused before inspection");
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("PROJECT_ACCESS_DENIED")
+                );
+                assert_eq!(
+                    mcp_agent_mail_storage::archive_epoch_read_stamp(&config.storage_root).unwrap(),
+                    epoch_before,
+                    "denied resource read cannot publish archive writes"
                 );
 
                 let rows =
@@ -13248,8 +13255,8 @@ mod resource_shape_tests {
             ],
             || {
                 run_async(|cx| async move {
-                    let workspace = tempfile::tempdir().expect("workspace");
-                    let root = workspace.path();
+                    let workspace = crate::test_support::project_key("deep-history-workspace");
+                    let root = Path::new(&workspace);
                     let paths = ["src/target.rs", "src/untracked.rs", "src/recent.rs"];
                     let old_seconds = 1_700_000_000_i64;
                     let recent_seconds = mcp_agent_mail_db::now_micros() / 1_000_000;

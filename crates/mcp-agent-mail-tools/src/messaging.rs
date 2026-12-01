@@ -6537,6 +6537,8 @@ pub async fn acknowledge_message(
     authorization.authorize(ctx, &agent, "acknowledge mail")?;
     let agent_id = agent.id.unwrap_or(0);
     crate::tool_util::touch_acting_agent(ctx, &pool, agent.id).await;
+    #[cfg(test)]
+    tests::run_before_ack_admission_hook();
 
     // Authorization note: agent_id is globally unique (auto-increment), so
     // the DB query implicitly scopes to the correct project. See mark_message_read.
@@ -6686,6 +6688,15 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static BEFORE_INBOX_RECEIPTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        static BEFORE_ACK_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_ack_admission_hook() {
+        let hook = BEFORE_ACK_ADMISSION.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(super) fn run_before_inbox_receipts_hook() {
@@ -6716,6 +6727,7 @@ mod tests {
             BEFORE_MESSAGE_ADMISSION.with(|slot| *slot.borrow_mut() = None);
             BEFORE_MESSAGE_REPLAY.with(|slot| *slot.borrow_mut() = None);
             BEFORE_INBOX_RECEIPTS.with(|slot| *slot.borrow_mut() = None);
+            BEFORE_ACK_ADMISSION.with(|slot| *slot.borrow_mut() = None);
         }
     }
 
@@ -7952,7 +7964,11 @@ mod tests {
             let cfg = DbPoolConfig::from_env();
             assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
             if warm {
-                drop(get_db_pool().expect("warm authoritative write pool"));
+                drop(
+                    runtime
+                        .block_on(async { get_db_pool() })
+                        .expect("warm authoritative write pool"),
+                );
             }
             let read_pool = crate::tool_util::get_live_read_db_pool().expect("live read pool");
             assert!(queries::agent_touch_due(&read_pool, recipient_id));
@@ -8040,7 +8056,11 @@ mod tests {
 
             // A later read still records activity once ordinary write
             // admission and a hot authoritative pool are both available.
-            drop(get_db_pool().expect("normal writer can warm the pool"));
+            drop(
+                runtime
+                    .block_on(async { get_db_pool() })
+                    .expect("normal writer can warm the pool"),
+            );
             let ctx =
                 McpContext::with_state(Cx::for_testing(), 2, fastmcp_core::SessionState::new());
             crate::session_identity::bind(&ctx, &recipient);
@@ -9103,23 +9123,12 @@ mod tests {
                             1,
                             fastmcp_core::SessionState::new(),
                         );
-                        crate::register_agent(
-                            &ctx,
-                            project.human_key.clone(),
-                            sender.program.clone(),
-                            sender.model.clone(),
-                            Some(sender.name.clone()),
-                            Some(sender.task_description.clone()),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(false),
-                            sender.registration_token.clone(),
-                        )
-                        .await
-                        .expect("a current private credential re-establishes the fixture session");
+                        // R1 admission fixture: the prior iteration deliberately
+                        // replaced the DB incarnation. Bind that actual row,
+                        // without claiming public registration may overwrite
+                        // the surviving old archive identity. Real HTTP/stdio
+                        // registration tests cover credential issuance/reconnect.
+                        crate::session_identity::bind(&ctx, &sender);
                         let key = keyed.then(|| format!("session-incarnation-{mode}"));
                         let parent = is_reply.then_some(original.id.unwrap());
                         let first = if replay {
@@ -9197,7 +9206,7 @@ mod tests {
                         )
                         .await
                         .expect_err("old session proof must not authorize a replacement");
-                        assert!(called.get(), "{mode} must pass tool preflight");
+                        assert!(called.get(), "{mode} must pass tool preflight: {error:?}");
                         assert_eq!(
                             crate::tool_util::tool_error_code(&error),
                             Some("SESSION_IDENTITY_MISMATCH"),
@@ -9209,30 +9218,14 @@ mod tests {
                             "{mode} must not publish messages, recipients, events or keys"
                         );
 
-                        // A session legitimately established for the replacement
-                        // can still use the same request/key. Refusal must leave
-                        // the transaction reusable and the original receipt intact.
+                        // A fixture session owning the actual replacement can
+                        // use the same request/key. Refusal must leave the
+                        // transaction reusable and original receipt intact.
                         let replacement = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
                             .await
                             .into_result()
                             .expect("replacement profile");
-                        crate::register_agent(
-                            &ctx,
-                            project.human_key.clone(),
-                            replacement.program.clone(),
-                            replacement.model.clone(),
-                            Some(replacement.name.clone()),
-                            Some(replacement.task_description.clone()),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(false),
-                            replacement.registration_token.clone(),
-                        )
-                        .await
-                        .expect("the replacement's current credential proves reconnect ownership");
+                        crate::session_identity::bind(&ctx, &replacement);
                         let accepted = bearer_admission_call(
                             &ctx,
                             &project,
@@ -9493,7 +9486,7 @@ mod tests {
                     let source = ensure_project_row(&cx, &pool, &mailbox.project_key("admission-source")).await;
                     let target = ensure_project_row(&cx, &pool, &mailbox.project_key("admission-target")).await;
                     let sender = register_actor(&ctx, &source, "BlueLake").await;
-                    let recipient = register_agent_row(&cx, &pool, target.id.unwrap(), "RedFox").await;
+                    let recipient = register_actor(&ctx, &target, "RedFox").await;
                     queries::request_contact(
                         &cx, &pool, source.id.unwrap(), sender.id.unwrap(),
                         target.id.unwrap(), recipient.id.unwrap(), "approved route", 3600,
@@ -9557,7 +9550,7 @@ mod tests {
                             send((mode == "keyed_send").then(|| "send-after-revocation".to_string())).await
                         };
                         let error = outcome.expect_err("committed revocation must prevent new mail");
-                        assert!(called.get(), "{mode} must reach the real DB admission after passing preflight");
+                        assert!(called.get(), "{mode} must reach the real DB admission after passing preflight: {error:?}");
                         assert_eq!(crate::tool_util::tool_error_code(&error), Some("CONTACT_BLOCKED"), "{mode}: {error:?}");
                         assert_eq!(error.data.as_ref().unwrap()["error"]["data"]["phase"], "message_admission");
                         let conn = pool.acquire(&cx).await.into_result().expect("verify refusal state");
@@ -10321,7 +10314,11 @@ mod tests {
                     let project_id = project.id.unwrap();
                     let recipient_state = fastmcp_core::SessionState::new();
                     let actor = McpContext::with_state(cx.clone(), 1, recipient_state.clone());
-                    let recipient = register_actor(&actor, &project, "BlueLake").await;
+                    // Admission/read-lane fixture, not an issuance test. Bind
+                    // this exact seeded incarnation without warming the global
+                    // writer cache; real registration is covered by HTTP tests.
+                    let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    crate::session_identity::bind(&actor, &recipient);
                     let sender = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
                     let recipient_id = recipient.id.unwrap();
                     let mut messages = [0; 2];
@@ -10354,8 +10351,12 @@ mod tests {
                 });
                 let cfg = DbPoolConfig::from_env();
                 assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
-                let warm_pool =
-                    warm.then(|| (*get_db_pool().expect("warm authoritative pool")).clone());
+                let warm_pool = warm.then(|| {
+                    (*runtime
+                        .block_on(async { get_db_pool() })
+                        .expect("warm authoritative pool"))
+                    .clone()
+                });
                 let persisted_state = || {
                     let conn = mcp_agent_mail_db::DbConn::open_file(
                         mailbox.database_path.to_str().unwrap(),
@@ -10656,8 +10657,13 @@ mod tests {
                     let recipient_ctx =
                         McpContext::with_state(cx.clone(), 1, recipient_state.clone());
                     let peer_ctx = McpContext::with_state(cx.clone(), 2, peer_state.clone());
-                    let recipient = register_actor(&recipient_ctx, &project, "BlueLake").await;
-                    let peer = register_actor(&peer_ctx, &project, "GreenStone").await;
+                    // Preserve the genuinely cold global writer registry. These
+                    // exact-row bindings model already-established ownership;
+                    // authenticated HTTP tests cover actual registration.
+                    let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    crate::session_identity::bind(&recipient_ctx, &recipient);
+                    let peer = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
+                    crate::session_identity::bind(&peer_ctx, &peer);
                     let recipient_id = recipient.id.unwrap();
                     let peer_id = peer.id.unwrap();
                     let mut messages = [0; 4];
@@ -10724,8 +10730,12 @@ mod tests {
                 assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
                 // The registry is weak. Retain the actual pool without the
                 // wrapper's writer guard so recovery can still take admission.
-                let warm_pool =
-                    warm.then(|| (*get_db_pool().expect("warm authoritative pool")).clone());
+                let warm_pool = warm.then(|| {
+                    (*runtime
+                        .block_on(async { get_db_pool() })
+                        .expect("warm authoritative pool"))
+                    .clone()
+                });
                 let config = Config::get();
                 queued_ack_intent_response(
                     &config,
@@ -11001,11 +11011,24 @@ mod tests {
                         .await
                         .into_result()
                         .expect("occupy reader");
-                    let occupied_write = pool
-                        .acquire(&cx)
-                        .await
-                        .into_result()
-                        .expect("occupy writer");
+                    let occupied_write = std::rc::Rc::new(std::cell::RefCell::new(None));
+                    let writer_slot = std::rc::Rc::clone(&occupied_write);
+                    let hook_pool = pool.clone();
+                    let hook_cx = cx.clone();
+                    let _hook_guard = MessageAdmissionHookGuard;
+                    BEFORE_ACK_ADMISSION.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || {
+                            // The receipt read really times out, but canonical
+                            // actor resolution must precede write exhaustion.
+                            let connection = fastmcp_core::runtime::poll_on_cx(
+                                &hook_cx,
+                                hook_pool.acquire(&hook_cx),
+                            )
+                            .into_result()
+                            .expect("occupy writer after authorization");
+                            *writer_slot.borrow_mut() = Some(connection);
+                        }));
+                    });
                     let key = "private-receipt-read-outage-key";
                     let response = acknowledge_message(
                         &ctx,
@@ -11029,6 +11052,9 @@ mod tests {
                         Some(ack_retry_claim(&recipient.name, message_id, key))
                     );
                     let changed = occupied_write
+                        .borrow()
+                        .as_ref()
+                        .expect("hook owns writer")
                         .query_sync(
                             "SELECT COUNT(*) AS n FROM message_recipients \
                              WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL",
@@ -11036,7 +11062,7 @@ mod tests {
                         )
                         .unwrap();
                     assert_eq!(changed[0].get_named::<i64>("n").unwrap(), 0);
-                    drop(occupied_write);
+                    drop(occupied_write.borrow_mut().take());
                     drop(occupied_read);
                     replay_queued_ack_intents(&ctx, &pool, &config).await;
                     assert_eq!(
@@ -11604,6 +11630,7 @@ mod tests {
                     ("DATABASE_URL", &unavailable_url),
                     ("STORAGE_ROOT", archive.to_str().unwrap()),
                     ("PROJECT_ALLOWED_ROOTS", project_root.to_str().unwrap()),
+                    ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
                     ("DATABASE_POOL_SIZE", "1"),
                     ("DATABASE_MAX_OVERFLOW", "0"),
                     ("DATABASE_POOL_TIMEOUT", "1"),
@@ -11974,6 +12001,7 @@ mod tests {
                 ("DATABASE_URL", &unavailable_url),
                 ("STORAGE_ROOT", archive.to_str().expect("archive path")),
                 ("PROJECT_ALLOWED_ROOTS", project_root.to_str().unwrap()),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
                 ("DATABASE_POOL_SIZE", "1"),
                 ("DATABASE_MAX_OVERFLOW", "0"),
                 ("DATABASE_POOL_TIMEOUT", "1"),
@@ -14024,10 +14052,11 @@ mod tests {
                 project_id: 20,
                 ..own.clone()
             };
+            let error = verify_sender(&ctx, &elsewhere, &elsewhere.name, None, false)
+                .expect_err("an unrelated project never grants tokenless ownership");
             assert_eq!(
-                verify_sender(&ctx, &elsewhere, &elsewhere.name, None, false).unwrap(),
-                SenderProof::Unverified,
-                "trusted-local permission in another project is not verified ownership"
+                crate::tool_error_code(&error),
+                Some("SESSION_IDENTITY_MISMATCH")
             );
             let error = verify_sender(&ctx, &own, &own.name, Some("wrong-token"), false)
                 .expect_err("session proof must never bypass a supplied mismatched token");

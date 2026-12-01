@@ -7110,6 +7110,18 @@ pub async fn get_agent(
         return Outcome::Ok(cached);
     }
 
+    get_agent_fresh(cx, pool, project_id, name).await
+}
+
+/// Resolve the current canonical project/name identity without trusting an
+/// earlier cached numeric id. Credential mutations still verify that row's
+/// token and incarnation atomically before writing.
+pub async fn get_agent_fresh(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    name: &str,
+) -> Outcome<AgentRow, DbError> {
     run_read_with_mvcc_retry(cx, "get_agent", || async {
         let conn = match acquire_conn(cx, pool).await {
             Outcome::Ok(c) => c,
@@ -42664,6 +42676,38 @@ mod tests {
         });
     }
 
+    fn trace_writer_commit_events(
+        conn: &crate::DbConn,
+        writers: usize,
+        writer: usize,
+        row: usize,
+        attempt: usize,
+    ) {
+        // Native engine columns: event/connection/statement/transaction/session
+        // IDs, snapshot sequence, phase, reason, commit sequence, backend, epoch.
+        // Keep only the newest 16 events and at most 1024 characters per event.
+        match conn.query_sync("PRAGMA fsqlite.commit_events", &[]) {
+            Ok(events) => {
+                eprintln!(
+                    "writer_storm writers={writers} writer={writer} row={row} \
+                     attempt={attempt} commit_events_retained={}",
+                    events.len()
+                );
+                for event in events.iter().rev().take(16).rev() {
+                    let detail: String = format!("{event:?}").chars().take(1024).collect();
+                    eprintln!(
+                        "writer_storm writers={writers} writer={writer} row={row} \
+                         attempt={attempt} commit_event={detail}"
+                    );
+                }
+            }
+            Err(error) => eprintln!(
+                "writer_storm writers={writers} writer={writer} row={row} \
+                 attempt={attempt} commit_events_error={error:?}"
+            ),
+        }
+    }
+
     /// br-kp1in.16: 16 and 32 concurrent autocommit writers (pinned MVCC
     /// concurrent mode, production retry wrapper) lose no rows and leave a
     /// database an independent C SQLite full `integrity_check` accepts.
@@ -42750,6 +42794,18 @@ mod tests {
                                         return Outcome::Panicked(payload);
                                     }
                                 };
+                                if trace_phases {
+                                    // Diagnostics never replace the INSERT result or
+                                    // change the retry policy if capture is unavailable.
+                                    if let Err(error) =
+                                        conn.query_sync("PRAGMA fsqlite.commit_capture = ON", &[])
+                                    {
+                                        eprintln!(
+                                            "writer_storm writers={writers} writer={writer} \
+                                             row={row} attempt={attempt} commit_capture_error={error:?}"
+                                        );
+                                    }
+                                }
                                 phase(writer, row, attempt, "execute_begin");
                                 let result = conn.execute_raw(&format!(
                                     "INSERT INTO projects (slug, human_key, created_at) \
@@ -42761,6 +42817,11 @@ mod tests {
                                         "writer_storm writers={writers} writer={writer} \
                                          row={row} attempt={attempt} result={result:?}"
                                     );
+                                    if result.is_err() {
+                                        trace_writer_commit_events(
+                                            &conn, writers, writer, row, attempt,
+                                        );
+                                    }
                                 }
                                 match result {
                                     Ok(()) => Outcome::Ok(()),

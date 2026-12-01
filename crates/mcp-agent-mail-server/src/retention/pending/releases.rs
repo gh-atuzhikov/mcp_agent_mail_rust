@@ -515,10 +515,16 @@ mod tests {
     use asupersync::runtime::RuntimeBuilder;
     use mcp_agent_mail_db::micros_to_iso;
 
-    fn queue(config: &Config, created_ts: i64, paths: Option<Vec<String>>, ids: Option<Vec<i64>>) {
+    fn queue(
+        config: &Config,
+        project_key: &str,
+        created_ts: i64,
+        paths: Option<Vec<String>>,
+        ids: Option<Vec<i64>>,
+    ) {
         let mut payload = json!({
             "schema_version": 1, "kind": journal::RELEASE_INTENT_KIND,
-            "created_ts": created_ts, "project_key": "/replay", "agent_name": "BlueLake",
+            "created_ts": created_ts, "project_key": project_key, "agent_name": "BlueLake",
             "paths": paths, "file_reservation_ids": ids,
             "failure": {"stage": "test", "error_detail": "database unavailable"},
         });
@@ -576,7 +582,7 @@ mod tests {
             storage_root: temp.path().to_path_buf(),
             ..Config::default()
         };
-        queue(&config, 10, None, None);
+        queue(&config, "/replay", 10, None, None);
         let intents = journal::read_queued_release_intents(&config).unwrap();
         append_completion(&config, &intents[0], 2).unwrap();
         assert_eq!(
@@ -599,9 +605,12 @@ mod tests {
             return;
         }
         let temp = tempfile::tempdir().unwrap();
+        let project_root = std::env::var("AM_TEST_RELEASE_PROJECT_ROOT")
+            .expect("isolated child owns its approved project directory");
         let config = Config {
             storage_root: temp.path().to_path_buf(),
             database_url: format!("sqlite://{}", temp.path().join("mail.sqlite3").display()),
+            project_allowed_roots: vec![PathBuf::from(&project_root)],
             ..Config::default()
         };
         let mut selected = super::super::pool_config(&config);
@@ -610,7 +619,7 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
         rt.block_on(async {
             let cx = Cx::current().unwrap();
-            let project = queries::ensure_project(&cx, &pool, "/replay")
+            let project = queries::ensure_project(&cx, &pool, &project_root)
                 .await
                 .into_result()
                 .unwrap();
@@ -716,8 +725,9 @@ mod tests {
             let archive = mcp_agent_mail_storage::ensure_archive(&config, &project.slug).unwrap();
             queue(
                 &config,
+                &project_root,
                 cutoff,
-                Some(vec!["/replay/src/*.rs".into()]),
+                Some(vec![format!("{project_root}/src/*.rs")]),
                 Some(vec![old_id, doc_id, fresh_id, other_id]),
             );
             let intents = journal::read_queued_release_intents(&config).unwrap();
@@ -772,7 +782,7 @@ mod tests {
             assert_eq!(repeated.rows_released, 0);
             // Explicit empty IDs and explicit empty paths must never mean all.
             for (paths, ids) in [(Some(vec![]), None), (None, Some(vec![]))] {
-                queue(&config, cutoff, paths, ids);
+                queue(&config, &project_root, cutoff, paths, ids);
                 let queued = journal::read_queued_release_intents(&config).unwrap();
                 let empty =
                     replay_batch(&cx, &pool, &config, &mut Cursor::default(), &stop, &queued)
@@ -785,7 +795,7 @@ mod tests {
                 );
             }
             // Unfiltered replay still applies the original transaction cutoff.
-            queue(&config, cutoff, None, None);
+            queue(&config, &project_root, cutoff, None, None);
             let queued = journal::read_queued_release_intents(&config).unwrap();
             let all = replay_batch(&cx, &pool, &config, &mut Cursor::default(), &stop, &queued)
                 .await
@@ -803,7 +813,13 @@ mod tests {
 
             // An invalid release never broadens its scope or rewrites the
             // durable journal with another failure on each maintenance tick.
-            queue(&config, cutoff, Some(vec!["../escape".into()]), None);
+            queue(
+                &config,
+                &project_root,
+                cutoff,
+                Some(vec!["../escape".into()]),
+                None,
+            );
             let invalid = journal::read_queued_release_intents(&config).unwrap();
             let log = journal::log_path(&config, journal::RELEASE_INTENT_LOG_FILE);
             let before = std::fs::read(&log).unwrap();
@@ -837,16 +853,19 @@ mod tests {
         }
         mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(|_| {
             let temp = tempfile::tempdir().unwrap();
+            let project_root = PathBuf::from(
+                std::env::var("AM_TEST_RELEASE_PROJECT_ROOT")
+                    .expect("isolated child owns its approved project directory"),
+            );
             let config = Config {
                 storage_root: temp.path().join("archive"),
+                project_allowed_roots: vec![project_root.clone()],
                 database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
                     &temp.path().join("mail.sqlite3"),
                 ),
                 ..Config::default()
             };
             std::fs::create_dir_all(&config.storage_root).unwrap();
-            let project_root = temp.path().join("project");
-            std::fs::create_dir_all(&project_root).unwrap();
             let project_key = project_root.to_string_lossy().into_owned();
             let mut selected = super::super::pool_config(&config);
             selected.run_migrations = true;
@@ -1488,10 +1507,15 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
+        let project_dir = tempfile::tempdir().unwrap();
+        let project_root = project_dir.path().canonicalize().unwrap();
         let mut log = tempfile::tempfile().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, name)
+            .env("PROJECT_ALLOWED_ROOTS", &project_root)
+            .env("AM_TEST_RELEASE_PROJECT_ROOT", &project_root)
+            .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
             .stdout(log.try_clone().unwrap())
             .stderr(log.try_clone().unwrap())
             .spawn()

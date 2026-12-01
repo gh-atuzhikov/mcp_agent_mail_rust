@@ -1898,7 +1898,15 @@ fn run_fixtures_against_rust_server_router() {
     for (uri, resource_fixture) in &fixtures.resources {
         for case in &resource_fixture.cases {
             let params = ReadResourceParams {
-                uri: resolve_tokens_in_string(uri, &env.tokens),
+                // Identity discovery takes a filesystem path, unlike the
+                // stored-project resources that accept the captured slug.
+                // Relocate its input to the same approved backend whose
+                // path-derived output relocate_identity_fixture compares.
+                uri: if uri == "resource://identity/abs-path-backend" {
+                    format!("resource://identity/{}", env.tokens["/abs/path/backend"])
+                } else {
+                    resolve_tokens_in_string(uri, &env.tokens)
+                },
                 meta: None,
             };
             let result = fastmcp_core::block_on(router.handle_resources_read(

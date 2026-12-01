@@ -98,7 +98,8 @@ async fn register(ctx: &McpContext, project: &str, name: &str) {
 }
 
 /// Directly age an agent's timestamps, as if it registered `days` ago.
-async fn age_agent(cx: &Cx, name: &str, days: i64) {
+async fn age_agent(ctx: &McpContext, name: &str, days: i64) -> mcp_agent_mail_db::AgentRow {
+    let cx = ctx.cx();
     let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("DB pool");
     let conn = pool.acquire(cx).await.into_result().expect("DB checkout");
     let ts = mcp_agent_mail_core::timestamps::now_micros() - days * DAY_MICROS;
@@ -111,6 +112,19 @@ async fn age_agent(cx: &Cx, name: &str, days: i64) {
         ],
     )
     .expect("age agent");
+    drop(conn);
+    // This activity fixture deliberately moves the registration incarnation
+    // into the past. Bind that actual seeded row, not the pre-aging snapshot.
+    let agent = mcp_agent_mail_db::queries::get_agent(cx, &pool, 1, name)
+        .await
+        .into_result()
+        .expect("aged agent");
+    let agent = mcp_agent_mail_db::queries::get_agent_by_id_fresh(cx, &pool, agent.id.unwrap())
+        .await
+        .into_result()
+        .expect("actual aged incarnation");
+    mcp_agent_mail_tools::session_identity::bind(ctx, &agent);
+    agent
 }
 
 /// `(inception_ts, last_active_ts)` straight from the database.
@@ -159,8 +173,8 @@ fn sending_and_reading_mail_mark_the_acting_agent_active() {
         register(&ctx, &project, "GreenCastle").await;
         register(&ctx, &project, "BlueLake").await;
         // GreenCastle registered a month ago; BlueLake a week ago.
-        age_agent(&cx, "GreenCastle", 30).await;
-        age_agent(&cx, "BlueLake", 7).await;
+        age_agent(&ctx, "GreenCastle", 30).await;
+        age_agent(&ctx, "BlueLake", 7).await;
         assert_eq!(
             listed_names(&ctx, &project, Some(1)).await,
             Vec::<String>::new(),
@@ -266,9 +280,7 @@ async fn send_ack_required(ctx: &McpContext, project: &str, from: &str, to: &str
         .expect("send_message"),
     )
     .expect("send_message JSON");
-    sent["deliveries"][0]["payload"]["id"]
-        .as_i64()
-        .expect("message id")
+    sent["message_id"].as_i64().expect("message id")
 }
 
 #[test]
@@ -286,7 +298,10 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
 
         // BlueLake has done nothing itself, so its next touch is due: a
         // regression that touched it here would write, not be throttled.
-        age_agent(&cx, "BlueLake", 7).await;
+        let selected = age_agent(&ctx, "BlueLake", 7).await;
+        // Like the trusted TUI adapter, select and bind the exact current row;
+        // the operator activity marker alone grants no agent authority.
+        mcp_agent_mail_tools::session_identity::bind(&operator, &selected);
         let granted: Value = serde_json::from_str(
             &file_reservation_paths(
                 &operator,

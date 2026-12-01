@@ -2626,8 +2626,6 @@ mod tests {
                     .storage_root
                     .join(".git")
                     .join(crate::ARCHIVE_EPOCH_FILE_NAME);
-                let stamp = fs::read(&epoch_path).ok();
-                let epoch = crate::archive_mutation_epoch();
                 let source = read_source(cx, pool, 401).unwrap().unwrap();
                 let (ready_tx, ready_rx) = mpsc::channel();
                 let (release_tx, release_rx) = mpsc::channel();
@@ -2638,6 +2636,10 @@ mod tests {
                     })
                 });
                 ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                // Background preparation may finish while the owner is
+                // acquiring the fence. Measure only the actual held window.
+                let stamp = fs::read(&epoch_path).ok();
+                let epoch = crate::archive_mutation_epoch();
                 let mut cursor = ActiveReservationCursor::default();
                 let first = reconcile_active_reservations(
                     cx,

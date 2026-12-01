@@ -9480,6 +9480,9 @@ mod tests {
                     std::fs::create_dir_all(&storage_root).expect("private outage archive root");
                     let pool = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
                         database_url: mailbox.database_url.clone(),
+                        // This seeded source and the configured exhausted
+                        // mailbox are independent recovery authorities.
+                        storage_root: Some(tmp.path().join("live-archive")),
                         ..mcp_agent_mail_db::DbPoolConfig::default()
                     })
                     .expect("independent live mailbox");

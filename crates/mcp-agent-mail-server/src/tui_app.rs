@@ -15178,7 +15178,7 @@ first body
                 sent["message_id"].as_i64().unwrap()
             };
             let id = send("old-thread");
-            send("target:007");
+            send("target-007");
             let config = Config::get();
             let mut model = MailAppModel::new(TuiSharedState::new(&config));
             model.activate_screen(MailScreenId::Messages);
@@ -15187,7 +15187,7 @@ first body
                 source_project_slug: slug.clone(),
                 source_thread_id: "old-thread".to_string(),
                 target_project_slug: slug,
-                target_thread_id: "target:007".to_string(),
+                target_thread_id: "target-007".to_string(),
             };
             let command = model.update(MailMsg::Screen(MailScreenMsg::RethreadMessage(request)));
             let read_thread = || {
@@ -15219,7 +15219,7 @@ first body
                 "{completion:?}"
             );
             model.update(completion);
-            assert_eq!(read_thread(), "target:007");
+            assert_eq!(read_thread(), "target-007");
             assert_eq!(model.active_screen(), MailScreenId::Threads);
             assert!(matches!(
                 model.action_outcomes.back(),
@@ -15232,7 +15232,7 @@ first body
                 {
                     recovered |= record.message_id == id
                         && record.original_thread_id.as_deref() == Some("old-thread")
-                        && record.thread_id == "target:007";
+                        && record.thread_id == "target-007";
                 }
                 Ok(())
             })
@@ -15441,6 +15441,7 @@ first body
             }
         }
 
+        let _runtime = crate::tui_screens::OperatorTestRuntime::new();
         let mut model = test_model();
         let origin = Rc::new(RefCell::new(Vec::new()));
         let other = Rc::new(RefCell::new(Vec::new()));
