@@ -15441,6 +15441,7 @@ first body
             }
         }
 
+        let _runtime = crate::tui_screens::OperatorTestRuntime::new();
         let mut model = test_model();
         let origin = Rc::new(RefCell::new(Vec::new()));
         let other = Rc::new(RefCell::new(Vec::new()));

@@ -316,7 +316,7 @@ fn drain_operator_test_archive_writes() -> OperatorTestArchiveDrain {
 static OPERATOR_RUNTIME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
-struct OperatorTestRuntime {
+pub(crate) struct OperatorTestRuntime {
     runtime: asupersync::runtime::Runtime,
     previous: Option<std::sync::Arc<crate::tui_bridge::TuiSharedState>>,
     _lock: std::sync::MutexGuard<'static, ()>,
@@ -324,7 +324,7 @@ struct OperatorTestRuntime {
 
 #[cfg(test)]
 impl OperatorTestRuntime {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let lock = OPERATOR_RUNTIME_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1233,6 +1233,7 @@ mod tests {
 
     #[test]
     fn a_started_operator_command_stays_pending_until_completion_is_delivered() {
+        let _runtime = OperatorTestRuntime::new();
         let (pending, mut guard) = PendingOperatorTask::new(8);
         let cmd = operator_task(MailScreenId::Messages, "compose:8", move || {
             guard.started();
