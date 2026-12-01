@@ -797,6 +797,17 @@ fn schema_invariants_detect_contact_and_product_link_drift() {
 
     let conn = fresh_conn(&pool);
     allow_corruption_fixture(&conn);
+    // Import historical corruption that current recovery-aware writers reject.
+    // The pool installed this real trigger; restore its exact SQL before any
+    // invariant reader or subsequent writer runs.
+    let triggers = conn.query_sync(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_recovery_contact_insert'",
+        &[],
+    ).unwrap();
+    assert_eq!(triggers.len(), 1);
+    let trigger = triggers[0].get_named::<String>("sql").unwrap();
+    conn.execute_raw("DROP TRIGGER trg_recovery_contact_insert")
+        .unwrap();
     conn.execute_sync(
         "INSERT INTO agent_links \
          (a_project_id, a_agent_id, b_project_id, b_agent_id, status, reason, created_ts, updated_ts, expires_ts) \
@@ -821,6 +832,22 @@ fn schema_invariants_detect_contact_and_product_link_drift() {
         ],
     )
     .expect("insert missing-target contact link");
+    conn.execute_raw(&trigger)
+        .expect("restore current contact source guard");
+    let refused = conn.execute_sync(
+        "INSERT INTO agent_links (a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) VALUES(?,?,?,?,'pending','must refuse',30,30)",
+        &[
+            Value::BigInt(project_id),
+            Value::BigInt(990_007),
+            Value::BigInt(project_id),
+            Value::BigInt(agent_id),
+        ],
+    ).expect_err("current writers must still reject missing contact identities");
+    assert!(
+        refused
+            .to_string()
+            .contains("recovery contact source identity is missing")
+    );
     conn.execute_sync(
         "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
         &[
