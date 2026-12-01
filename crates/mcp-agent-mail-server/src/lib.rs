@@ -6721,7 +6721,10 @@ fn health_enrichment_scheduler(runtime: RuntimeHandle, cx: Cx) -> HealthEnrichme
     Box::new(move |work| {
         // Blocking-pool threads install neither an ambient runtime nor a Cx.
         // Retain the actual serving supervisor's cancellation and authority.
-        let cx = cx.clone();
+        // Capture any narrower scheduling-thread ceiling before crossing threads.
+        let cx = fastmcp_core::runtime::with_caller_context(&cx, || {
+            Cx::current().expect("serving context installed during health-work admission")
+        });
         let _task = runtime.spawn_blocking(move || {
             fastmcp_core::runtime::with_caller_context(&cx, || work(&cx));
         });
@@ -38636,6 +38639,59 @@ first body
                     .unwrap();
                 let probe = probe_serving_mail_pool(&cx, &pool, lexical_required, expired);
                 assert!(probe.database.unwrap_err().contains("before admission"));
+            });
+        });
+    }
+
+    #[test]
+    fn serving_readiness_worker_keeps_scheduling_ceiling_and_live_cancellation() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        with_serialized_health_route(|| {
+            with_ready_health_state(isolated_health_config(), |state, _archive| {
+                let runtime = RuntimeBuilder::new()
+                    .worker_threads(2)
+                    .blocking_threads(1, 1)
+                    .build()
+                    .expect("serving runtime");
+                let budget = Budget::INFINITE.with_timeout(wall_now(), Duration::from_secs(30));
+                let cx = runtime.request_cx_with_budget(budget);
+                let task_id = cx.task_id();
+                let schedule = health_enrichment_scheduler(runtime.handle(), cx.clone());
+                let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let (result_tx, result_rx) = std::sync::mpsc::channel();
+                {
+                    let _restriction =
+                        Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
+                    schedule(Box::new(move |worker| {
+                        assert!(Runtime::current_handle().is_none());
+                        let ambient = Cx::current().expect("admitted serving context");
+                        assert!(!worker.capabilities().io);
+                        assert!(!ambient.capabilities().io);
+                        assert_eq!(worker.task_id(), task_id);
+                        assert_eq!(ambient.task_id(), task_id);
+                        assert_eq!(worker.budget().deadline, budget.deadline);
+                        entered_tx.send(()).expect("worker entered");
+                        release_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("cancel after admission");
+                        assert!(worker.is_cancel_requested());
+                        assert!(ambient.is_cancel_requested());
+                        let probe = probe_serving_mail_pool(worker, &pool, false, Instant::now());
+                        result_tx.send(probe.database).expect("probe receiver");
+                    }));
+                }
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("actual blocking worker entered");
+                cx.set_cancel_requested(true);
+                release_tx.send(()).expect("release cancelled worker");
+                let result = result_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("cancelled probe completed");
+                assert!(result.unwrap_err().contains("before admission"));
             });
         });
     }
