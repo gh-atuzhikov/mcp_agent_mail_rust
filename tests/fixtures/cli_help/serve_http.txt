@@ -13,7 +13,7 @@ Options:
 
 
       --no-auth
-          Disable bearer token authentication for this run (for local development)
+          Unsupported: unauthenticated HTTP startup is rejected
 
       --no-tui
           Disable the interactive TUI and run headless
