@@ -692,6 +692,25 @@ AGENT_MAIL_SENDER_TOKEN="$(cat ~/.config/mcp-agent-mail/sender.token)" \
 Resolution precedence: `--sender-token` (discouraged — visible in the process
 list) > `--sender-token-file` > `AGENT_MAIL_SENDER_TOKEN` > persisted identity.
 
+### Live lease and contact proof rotation
+
+Live lease and contact commands bootstrap an owned MCP session by proving the
+selected actor's identity. This rotates the supplied proof and saves its
+replacement privately before the requested mutation. A fixed environment value
+or external token file still contains the old proof; supplying it again fails
+closed and is never silently overridden by the private cache.
+
+After a successful bootstrap, unset a one-use `AGENT_MAIL_SENDER_TOKEN` to use
+the saved replacement, or explicitly refresh the supplied proof through trusted
+private handling. External token files are not automatically updated. If
+rotation succeeds but saving fails, the mutation is refused; credential recovery
+is not guaranteed by this path.
+
+For contact auto-accept, retain independent proofs for both actors and leave
+`AGENT_MAIL_SENDER_TOKEN` unset. A single requester environment token cannot
+represent the target. `AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN` may refuse cache
+reuse, so deployments enforcing it need explicit private proof handling.
+
 **Troubleshooting:** If the recipient is unknown, confirm the exact agent name
 with `am agents list --project "$PROJECT"`. Do not look for a broadcast flag;
 targeted delivery is the only supported path.
