@@ -4424,6 +4424,9 @@ pub(crate) mod test_support {
         let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database_path);
         let project_root = temp.path().join("projects");
         std::fs::create_dir_all(&project_root).expect("private authorized project root");
+        let project_root = project_root
+            .canonicalize()
+            .expect("canonical private project root");
         let mailbox = IsolatedMailbox {
             database_path,
             database_url,
@@ -4437,6 +4440,9 @@ pub(crate) mod test_support {
         let mut overrides = vec![
             ("DATABASE_URL", mailbox.database_url.as_str()),
             ("STORAGE_ROOT", storage_root_text),
+            // This fixture owns both persistence roots; permit its intentional
+            // tempfile project names without changing production admission.
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
             (
                 "PROJECT_ALLOWED_ROOTS",
                 mailbox.project_root.to_str().expect("UTF-8 project root"),
