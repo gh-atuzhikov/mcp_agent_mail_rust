@@ -74456,10 +74456,10 @@ startup_timeout_sec = 42
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
-        let db_path = tmp.path().join("explicit.sqlite3");
+        let storage_root = tmp.path().join("explicit-storage");
+        let db_path = storage_root.join("explicit.sqlite3");
         let db_url = format!("sqlite:///{}", db_path.display());
         let backup_dir = tmp.path().join("backups");
-        let storage_root = tmp.path().join("explicit-storage");
         let env_storage_root = tmp.path().join("env-storage");
         let env_db_path = tmp.path().join("env-default.sqlite3");
         let env_db_url = format!("sqlite:///{}", env_db_path.display());
@@ -74497,6 +74497,14 @@ startup_timeout_sec = 42
             "fixture should expose one message"
         );
 
+        // The target's own storage family supplies archive authority even
+        // when ambient configuration names another mailbox. Seal its real
+        // pre-damage state so recovery needs no implicit state-loss override.
+        mcp_agent_mail_db::reconstruct_from_archive(&db_path, &storage_root).unwrap();
+        let original =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&original, &storage_root).unwrap();
+        drop(original);
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
