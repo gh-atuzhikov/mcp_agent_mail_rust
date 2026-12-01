@@ -1193,7 +1193,6 @@ mod tests {
             "product search continuation",
             &[
                 ("WORKTREES_ENABLED", "1"),
-                ("MESSAGING_SESSION_IDENTITY", "0"),
                 ("AM_SEARCH_ENGINE", "lexical"),
                 ("AM_SEARCH_ENGINE_FOR_SEARCH_MESSAGES_PRODUCT", "lexical"),
             ],
@@ -1385,11 +1384,7 @@ mod tests {
         crate::test_support::with_isolated_mailbox(
             &WRITER_READ_TEST_LOCK,
             "thread and product reads with an active writer",
-            &[
-                ("WORKTREES_ENABLED", "1"),
-                ("MESSAGING_SESSION_IDENTITY", "0"),
-                ("AM_SEARCH_ENGINE", "lexical"),
-            ],
+            &[("WORKTREES_ENABLED", "1"), ("AM_SEARCH_ENGINE", "lexical")],
             |mailbox| {
                 Config::reset_cached();
                 std::thread::scope(|scope| {
@@ -1398,28 +1393,35 @@ mod tests {
                         .expect("runtime")
                         .block_on(async {
                             let cx = Cx::current().expect("runtime context");
+                            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                             let pool = seed_pool();
+                            let project_key = mailbox.project_key("writer-project");
+                            let project = mcp_agent_mail_db::queries::ensure_project(&cx, &pool, &project_key)
+                                .await.into_result().expect("approved writer project");
+                            let viewer = register_product_actor(&ctx, &project, "BlueLake").await;
+                            assert_eq!(viewer.id, Some(1), "fresh private viewer fixture");
                             let conn = pool.acquire(&cx).await.into_result().expect("seed connection");
                             conn.execute_raw(
                                 r#"BEGIN IMMEDIATE;
-                                 INSERT INTO projects (id,slug,human_key,created_at)
-                                    VALUES (1,'writer-project','/writer-project',1);
                                  INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts)
-                                    VALUES (1,1,'RedFox','test','test',1,1),
-                                           (2,1,'BlueLake','test','test',1,1);
+                                    VALUES (2,1,'RedFox','test','test',1,1);
                                  INSERT INTO products (id,product_uid,name,created_at)
                                     VALUES (1,'0123456789abcdef0123456789abcdef','writer-product',1);
                                  INSERT INTO product_project_links (product_id,project_id,created_at)
                                     VALUES (1,1,1);
                                  INSERT INTO messages (id,project_id,sender_id,thread_id,subject,body_md,created_ts,recipients_json)
-                                    VALUES (41,1,1,'ACTIVE-WRITERS','deploy safely','Writer-safe summary message',2,
+                                    VALUES (41,1,2,'ACTIVE-WRITERS','deploy safely','Writer-safe summary message',2,
                                             '{"to":["BlueLake"],"cc":[],"bcc":[]}');
                                  INSERT INTO message_recipients (message_id,agent_id,kind)
-                                    VALUES (41,2,'to');
+                                    VALUES (41,1,'to');
                                  COMMIT;"#,
                             )
                             .expect("seed thread and product delivery");
                             drop(conn);
+                            // Complete real registration publication before the
+                            // one deliberate writer lease defines the read gate.
+                            mcp_agent_mail_storage::wbq_flush();
+                            mcp_agent_mail_storage::flush_async_commits();
 
                             let (started_tx, started_rx) = mpsc::channel();
                             let (release_tx, release_rx) = mpsc::channel();
@@ -1439,10 +1441,9 @@ mod tests {
                             started_rx
                                 .recv_timeout(Duration::from_secs(10))
                                 .expect("writer starts");
-                            let ctx = McpContext::new(cx, 1);
                             let thread = crate::search::summarize_thread(
                                 &ctx,
-                                "/writer-project".into(),
+                                project_key,
                                 "ACTIVE-WRITERS".into(),
                                 Some(true),
                                 Some(false),
@@ -1510,24 +1511,23 @@ mod tests {
         use mcp_agent_mail_db::{queries, tracking};
         use std::sync::Arc;
 
-        let temp = tempfile::tempdir().unwrap();
-        let database = temp.path().join("indexed-product-tool.sqlite3");
-        let archive = temp.path().join("archive");
-        with_process_env_overrides_for_test(
-            &[
-                ("DATABASE_URL", &format!("sqlite:///{}", database.display())),
-                ("STORAGE_ROOT", &archive.display().to_string()),
-                ("WORKTREES_ENABLED", "1"),
-                ("MESSAGING_SESSION_IDENTITY", "0"),
-            ],
-            || {
+        crate::test_support::with_isolated_mailbox(
+            &PRODUCT_ACTOR_TEST_LOCK,
+            "indexed product inbox",
+            &[("WORKTREES_ENABLED", "1")],
+            |_| {
                 Config::reset_cached();
                 RuntimeBuilder::current_thread().build().unwrap().block_on(async {
                     let cx = Cx::current().expect("runtime product context");
+                    let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let pool = seed_pool();
                     let mut projects = Vec::new();
-                    for path in ["/indexed-product-first", "/indexed-product-second", "/indexed-product-foreign"] {
-                        projects.push(queries::ensure_project(&cx, &pool, path).await.into_result().unwrap().id.unwrap());
+                    let mut viewers = Vec::new();
+                    for label in ["indexed-product-first", "indexed-product-second", "indexed-product-foreign"] {
+                        let path = crate::test_support::project_key(label);
+                        let project = queries::ensure_project(&cx, &pool, &path).await.into_result().unwrap();
+                        viewers.push(register_product_actor(&ctx, &project, "BlueLake").await.id.unwrap());
+                        projects.push(project.id.unwrap());
                     }
                     let product = queries::ensure_product(&cx, &pool, None, Some("indexed-product-tool"))
                         .await.into_result().unwrap();
@@ -1537,10 +1537,10 @@ mod tests {
                     conn.execute_raw("BEGIN IMMEDIATE").unwrap();
                     for (offset, project) in projects.iter().enumerate() {
                         let sender = 10 + i64::try_from(offset).unwrap() * 10;
-                        let viewer = sender + 1;
+                        let viewer = viewers[offset];
                         conn.execute_raw(&format!(
                             "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
-                             ({sender},{project},'RedFox','test','test',0,7),({viewer},{project},'BlueLake','test','test',0,7)"
+                             ({sender},{project},'RedFox','test','test',0,7)"
                         )).unwrap();
                         let id = 100 + i64::try_from(offset).unwrap() * 10;
                         conn.execute_raw(&format!(
@@ -1557,7 +1557,6 @@ mod tests {
                     }
                     conn.execute_raw("COMMIT").unwrap();
                     drop(conn);
-                    let ctx = McpContext::new(cx.clone(), 1);
                     let invoke = |bodies, urgent, since, limit| {
                         fetch_inbox_product(&ctx, "indexed-product-tool".into(), "bluelake".into(),
                             Some(limit), Some(urgent), Some(bodies), since)
@@ -3541,6 +3540,9 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let storage_root = temp.path().join("storage");
         let db_path = temp.path().join("stale-product-inbox.sqlite3");
+        let project_root = temp.path().join("project");
+        std::fs::create_dir_all(&project_root).expect("private approved project root");
+        let project_key = project_root.to_str().expect("UTF-8 project root");
         let project_dir = storage_root
             .join("projects")
             .join("archive-product-project");
@@ -3552,7 +3554,8 @@ mod tests {
         std::fs::create_dir_all(&messages_dir).expect("create messages dir");
         std::fs::write(
             project_dir.join("project.json"),
-            r#"{"slug":"archive-product-project","human_key":"/archive-product-project"}"#,
+            serde_json::json!({"slug": "archive-product-project", "human_key": project_key})
+                .to_string(),
         )
         .expect("write project metadata");
         std::fs::write(
@@ -3588,8 +3591,8 @@ archive body
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
             .expect("init schema");
         conn.execute_sync(
-            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'archive-product-project', '/archive-product-project', 1)",
-            &[],
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'archive-product-project', ?, 1)",
+            &[mcp_agent_mail_db::sqlmodel::Value::Text(project_key.to_string())],
         )
         .expect("insert live project");
         conn.execute_sync(
@@ -3608,6 +3611,7 @@ archive body
             &[
                 ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
                 ("STORAGE_ROOT", &storage_root.display().to_string()),
+                ("PROJECT_ALLOWED_ROOTS", &temp.path().display().to_string()),
                 ("WORKTREES_ENABLED", "1"),
             ],
             || {
@@ -3616,8 +3620,24 @@ archive body
                     .build()
                     .expect("build runtime");
                 rt.block_on(async {
-                    let cx = Cx::for_testing();
-                    let ctx = McpContext::new(cx.clone(), 1);
+                    let cx = Cx::current().expect("runtime snapshot reader context");
+                    let ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    // This recovery fixture has no live writer pool. Bind its
+                    // canonical reconstructed viewer without real registration,
+                    // which would rewrite the deliberately stale source. Real
+                    // ownership production is covered by the normal inbox and
+                    // transport acceptance tests.
+                    let snapshot = get_read_db_pool(&cx)
+                        .await
+                        .expect("canonical archive snapshot");
+                    assert!(snapshot.live_sqlite_path().is_none());
+                    let viewer = mcp_agent_mail_db::queries::get_agent(&cx, &snapshot, 1, "Bob")
+                        .await
+                        .into_result()
+                        .expect("reconstructed viewer identity");
+                    crate::session_identity::bind(&ctx, &viewer);
+                    drop(snapshot);
                     let response = fetch_inbox_product(
                         &ctx,
                         "prod-stale".to_string(),
@@ -3706,17 +3726,11 @@ archive body
 
     #[test]
     fn fetch_inbox_product_surfaces_malformed_message_metadata() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let storage_root = temp.path().join("storage");
-        let db_path = temp.path().join("product-malformed-metadata.sqlite3");
-
-        with_process_env_overrides_for_test(
-            &[
-                ("DATABASE_URL", &format!("sqlite:///{}", db_path.display())),
-                ("STORAGE_ROOT", &storage_root.display().to_string()),
-                ("WORKTREES_ENABLED", "1"),
-            ],
-            || {
+        crate::test_support::with_isolated_mailbox(
+            &PRODUCT_ACTOR_TEST_LOCK,
+            "product inbox malformed metadata",
+            &[("WORKTREES_ENABLED", "1")],
+            |_| {
                 Config::reset_cached();
                 let rt = RuntimeBuilder::current_thread()
                     .build()
@@ -3724,11 +3738,13 @@ archive body
                 rt.block_on(async {
                     let cx =
                         Cx::current().expect("runtime installs malformed product message context");
+                    let ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let pool = seed_pool();
                     let project = match mcp_agent_mail_db::queries::ensure_project(
                         &cx,
                         &pool,
-                        "/product-malformed-project",
+                        &crate::test_support::project_key("product-malformed-project"),
                     )
                     .await
                     {
@@ -3744,14 +3760,7 @@ archive body
                         asupersync::Outcome::Ok(agent) => agent,
                         other => panic!("register sender failed: {other:?}"),
                     };
-                    let recipient = match mcp_agent_mail_db::queries::register_agent(
-                        &cx, &pool, project_id, "RedPeak", "coder", "test", None, None, None,
-                    )
-                    .await
-                    {
-                        asupersync::Outcome::Ok(agent) => agent,
-                        other => panic!("register recipient failed: {other:?}"),
-                    };
+                    let recipient = register_product_actor(&ctx, &project, "RedPeak").await;
                     let product = match mcp_agent_mail_db::queries::ensure_product(
                         &cx,
                         &pool,
@@ -3813,7 +3822,6 @@ archive body
                     )
                     .expect("poison message metadata");
 
-                    let ctx = McpContext::new(cx.clone(), 1);
                     let response = fetch_inbox_product(
                         &ctx,
                         "prod-malformed".to_string(),
