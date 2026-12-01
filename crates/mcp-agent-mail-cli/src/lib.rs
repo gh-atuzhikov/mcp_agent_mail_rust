@@ -379,7 +379,7 @@ pub enum Commands {
         port: Option<u16>,
         #[arg(long)]
         path: Option<String>,
-        /// Disable bearer token authentication for this run (for local development).
+        /// Unsupported: unauthenticated HTTP startup is rejected.
         #[arg(long)]
         no_auth: bool,
         /// Disable the interactive TUI and run headless.
@@ -3715,7 +3715,7 @@ pub enum ServiceCommand {
         /// HTTP_PORT, e.g. from `am config set-port`, else 8765).
         #[arg(long)]
         port: Option<u16>,
-        /// Disable bearer token authentication for the managed server.
+        /// Unsupported: unauthenticated HTTP service installation is rejected.
         #[arg(long)]
         no_auth: bool,
     },
@@ -42605,7 +42605,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             // Preserve CLI slug/human-key resolution and absolute-path creation,
             // then use the native tool for token rotation and archived identity.
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
-            let mcp_ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
+            let mcp_ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
             // Absolute-path registration may have just created this project;
             // persist its canonical archive metadata as the session macro does.
             mcp_agent_mail_tools::identity::ensure_project(&mcp_ctx, proj.human_key.clone(), None)
@@ -44104,7 +44104,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             let cx = asupersync::Cx::current().ok_or_else(|| {
                 CliError::Other("macros start-session requires an active async context".into())
             })?;
-            let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
+            let ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
             let result = mcp_agent_mail_tools::macros::macro_start_session(
                 &ctx,
                 human_key.clone(),
@@ -44214,7 +44214,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             )?;
             let cx = asupersync::Cx::current()
                 .ok_or_else(|| CliError::Other("macro runtime did not install a context".into()))?;
-            let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
+            let ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
             let result = mcp_agent_mail_tools::macros::macro_prepare_thread(
                 &ctx,
                 project_key.clone(),
