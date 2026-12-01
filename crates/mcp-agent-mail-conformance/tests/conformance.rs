@@ -1335,28 +1335,6 @@ fn initialize_runtime_mailbox(database_url: &str) {
     drop(pool);
 }
 
-fn insert_open_contact_test_agent(
-    cx: &Cx,
-    pool: &mcp_agent_mail_db::DbPool,
-    project_id: i64,
-    agent_name: &str,
-    program: &str,
-    model: &str,
-    task_description: &str,
-) {
-    fastmcp_core::block_on(mcp_agent_mail_db::queries::insert_system_agent(
-        cx,
-        pool,
-        project_id,
-        agent_name,
-        program,
-        model,
-        task_description,
-    ))
-    .into_result()
-    .unwrap_or_else(|e| panic!("insert test agent {project_id}:{agent_name}: {e}"));
-}
-
 fn next_test_message_id() -> i64 {
     static NEXT_ID: AtomicI64 = AtomicI64::new(1_000_000);
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
@@ -3056,10 +3034,7 @@ fn self_contact_guard_preserves_same_name_cross_project_contacts_and_self_messag
         &mut req_id,
     );
     assert_eq!(handshake["response"]["approved"], true);
-    assert_eq!(
-        handshake["welcome_message"]["deliveries"][0]["payload"]["project_id"],
-        source["id"]
-    );
+    assert_eq!(handshake["welcome_message"]["project_id"], source["id"]);
     let self_message = invoke(
         "send_message",
         serde_json::json!({
@@ -3071,8 +3046,11 @@ fn self_contact_guard_preserves_same_name_cross_project_contacts_and_self_messag
         }),
         &mut req_id,
     );
-    assert_eq!(self_message["count"], 1);
-    let self_message_id = self_message["deliveries"][0]["payload"]["id"]
+    assert_eq!(
+        self_message["target_outcomes"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let self_message_id = self_message["message_id"]
         .as_i64()
         .expect("real self-message id");
     let inbox = invoke(
@@ -3476,10 +3454,11 @@ fn topic_tools_persist_filter_and_inherit_topics_through_the_router() {
         &mut req_id,
     )
     .unwrap_or_else(|error| panic!("send_message failed: {error}"));
-    let message_id = sent["deliveries"][0]["payload"]["id"]
-        .as_i64()
-        .expect("sent message id");
-    assert_eq!(sent["deliveries"][0]["payload"]["topic"], "release.v31");
+    let message_id = sent["message_id"].as_i64().expect("sent message id");
+    assert!(
+        sent.get("topic").is_none(),
+        "the secure receipt omits message metadata"
+    );
 
     let inbox = invoke(
         "fetch_inbox",
@@ -3496,6 +3475,7 @@ fn topic_tools_persist_filter_and_inherit_topics_through_the_router() {
     assert_eq!(inbox.as_array().map(Vec::len), Some(1));
     assert_eq!(inbox[0]["id"].as_i64(), Some(message_id));
     assert_eq!(inbox[0]["body_md"], "topic body");
+    assert_eq!(inbox[0]["topic"], "release.v31");
 
     let reply = invoke(
         "reply_message",
@@ -3509,7 +3489,10 @@ fn topic_tools_persist_filter_and_inherit_topics_through_the_router() {
         &mut req_id,
     )
     .unwrap_or_else(|error| panic!("reply_message failed: {error}"));
-    assert_eq!(reply["topic"], "release.v31");
+    assert!(
+        reply.get("topic").is_none(),
+        "the secure reply receipt omits message metadata"
+    );
 
     let topic_messages = invoke(
         "fetch_topic",
@@ -3578,6 +3561,7 @@ fn backpressure_shedding_rejects_only_shedable_tools_when_enabled() {
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap_or_default()),
         ("WORKTREES_ENABLED", "1"),
+        ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
         ("TOOLS_FILTER_ENABLED", "0"),
         ("BACKPRESSURE_SHEDDING_ENABLED", "1"),
         ("AGENT_NAME_ENFORCEMENT_MODE", "coerce"),
@@ -3700,6 +3684,7 @@ fn product_bus_tools_end_to_end_across_linked_projects() {
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap_or_default()),
         ("WORKTREES_ENABLED", "1"),
+        ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
         ("TOOLS_FILTER_ENABLED", "0"),
         (
             "AM_STARTUP_SEARCH_BACKFILL_DELAY_SECS",
@@ -3715,6 +3700,7 @@ fn product_bus_tools_end_to_end_across_linked_projects() {
     let router = mcp_agent_mail_server::build_server(&config).into_router();
     let cx = Cx::for_testing();
     let mut req_id: u64 = 1;
+    let product_session = SessionState::new();
 
     let mut call_tool_json = |name: &str, arguments: Value| -> Value {
         let params = CallToolParams {
@@ -3723,9 +3709,9 @@ fn product_bus_tools_end_to_end_across_linked_projects() {
             meta: None,
         };
         let result = fastmcp_core::block_on(router.handle_tools_call(
-            &McpContext::new(cx.clone(), req_id),
+            &McpContext::with_state(cx.clone(), req_id, product_session.clone()),
             params,
-            SessionState::new(),
+            product_session.clone(),
             None,
             None,
         ))
@@ -3777,22 +3763,26 @@ fn product_bus_tools_end_to_end_across_linked_projects() {
 
     let pool = mcp_agent_mail_db::create_pool(&mcp_agent_mail_db::DbPoolConfig::from_env())
         .expect("create conformance product_bus pool");
-    for (project_id, agent_name) in [
-        (project_a_id, "BlueLake"),
-        (project_a_id, "GreenCastle"),
-        (project_b_id, "BlueLake"),
-        (project_b_id, "RedHarbor"),
-        (project_c_id, "BlueLake"),
-        (project_c_id, "PurpleBear"),
+    for (project_key, agent_name) in [
+        (&project_a_key, "BlueLake"),
+        (&project_a_key, "GreenCastle"),
+        (&project_b_key, "BlueLake"),
+        (&project_b_key, "RedHarbor"),
+        (&project_c_key, "BlueLake"),
+        (&project_c_key, "PurpleBear"),
     ] {
-        insert_open_contact_test_agent(
-            &cx,
-            &pool,
-            project_id,
-            agent_name,
-            "test",
-            "test-model",
-            "Product bus conformance fixture",
+        call_tool_json(
+            "register_agent",
+            serde_json::json!({
+                "project_key": project_key, "name": agent_name, "program": "test",
+                "model": "test-model", "task_description": "Product bus conformance fixture",
+            }),
+        );
+        call_tool_json(
+            "set_contact_policy",
+            serde_json::json!({
+                "project_key": project_key, "agent_name": agent_name, "policy": "open",
+            }),
         );
     }
 
@@ -4402,6 +4392,7 @@ fn resource_query_router_projects_limit_and_contains_are_honored() {
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap_or_default()),
         ("TOOLS_FILTER_ENABLED", "0"),
+        ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
         ("AGENT_NAME_ENFORCEMENT_MODE", "coerce"),
     ]);
 
@@ -4412,10 +4403,15 @@ fn resource_query_router_projects_limit_and_contains_are_honored() {
 
     // Seed multiple projects so filtering/limits are observable.
     let project_keys = [
-        "/tmp/router-query-alpha",
-        "/tmp/router-query-mail-one",
-        "/tmp/router-query-mail-two",
-    ];
+        "router-query-alpha",
+        "router-query-mail-one",
+        "router-query-mail-two",
+    ]
+    .map(|label| {
+        let path = tmp.path().join(label);
+        std::fs::create_dir_all(&path).expect("existing query fixture project");
+        path.canonicalize().unwrap().to_str().unwrap().to_string()
+    });
     for human_key in project_keys {
         let params = CallToolParams {
             name: "ensure_project".to_string(),
@@ -4509,6 +4505,7 @@ fn resource_query_router_projects_invalid_query_values_surface_errors() {
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap_or_default()),
         ("TOOLS_FILTER_ENABLED", "0"),
+        ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
         ("AGENT_NAME_ENFORCEMENT_MODE", "coerce"),
     ]);
 
@@ -4579,6 +4576,7 @@ fn resource_router_error_cases_missing_projects_invalid_uris_and_bad_params() {
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap_or_default()),
         ("TOOLS_FILTER_ENABLED", "0"),
+        ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
         ("AGENT_NAME_ENFORCEMENT_MODE", "coerce"),
     ]);
 
@@ -4673,6 +4671,7 @@ fn toon_format_resolution_json_fallback() {
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap()),
         ("TOOLS_FILTER_ENABLED", "0"),
+        ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
         (
             "AM_STARTUP_SEARCH_BACKFILL_DELAY_SECS",
             TEST_STARTUP_SEARCH_BACKFILL_DELAY_SECS,
@@ -4733,6 +4732,7 @@ fn llm_mode_parameter_accepted_by_tools() {
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap()),
         ("TOOLS_FILTER_ENABLED", "0"),
+        ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
         (
             "AM_STARTUP_SEARCH_BACKFILL_DELAY_SECS",
             TEST_STARTUP_SEARCH_BACKFILL_DELAY_SECS,
@@ -4756,10 +4756,14 @@ fn llm_mode_parameter_accepted_by_tools() {
     let router = mcp_agent_mail_server::build_server(&config).into_router();
     let cx = Cx::for_testing();
     let mut req_id: u64 = 1;
-    let project_key = tmp
-        .path()
-        .join("llm-mode-test-project")
-        .to_string_lossy()
+    let session = SessionState::new();
+    let project_path = tmp.path().join("llm-mode-test-project");
+    std::fs::create_dir_all(&project_path).expect("existing LLM fixture project");
+    let project_key = project_path
+        .canonicalize()
+        .unwrap()
+        .to_str()
+        .unwrap()
         .to_string();
 
     // Set up project + agents + message for summarize_thread.
@@ -4769,9 +4773,9 @@ fn llm_mode_parameter_accepted_by_tools() {
         meta: None,
     };
     let result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx.clone(), req_id),
+        &McpContext::with_state(cx.clone(), req_id, session.clone()),
         params,
-        SessionState::new(),
+        session.clone(),
         None,
         None,
     ));
@@ -4788,15 +4792,20 @@ fn llm_mode_parameter_accepted_by_tools() {
     let pool = mcp_agent_mail_db::create_pool(&mcp_agent_mail_db::DbPoolConfig::from_env())
         .expect("create conformance llm_mode pool");
     for agent_name in ["BlueLake", "GreenCastle"] {
-        insert_open_contact_test_agent(
+        execute_tool(
+            &router,
             &cx,
-            &pool,
-            project_id,
-            agent_name,
-            "test",
-            "test-model",
-            "LLM mode conformance fixture",
-        );
+            &session,
+            &Budget::INFINITE,
+            &mut req_id,
+            "register_agent",
+            Some(serde_json::json!({
+                "project_key": project_key, "name": agent_name, "program": "test",
+                "model": "test-model", "task_description": "LLM mode conformance fixture",
+            })),
+        )
+        .expect("LLM actor registration router")
+        .expect("LLM fixture actor ownership");
     }
 
     insert_test_message(
@@ -4831,9 +4840,9 @@ fn llm_mode_parameter_accepted_by_tools() {
         meta: None,
     };
     let result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx.clone(), req_id),
+        &McpContext::with_state(cx.clone(), req_id, session.clone()),
         params,
-        SessionState::new(),
+        session.clone(),
         None,
         None,
     ));
@@ -4870,9 +4879,9 @@ fn llm_mode_parameter_accepted_by_tools() {
         meta: None,
     };
     let result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx.clone(), req_id),
+        &McpContext::with_state(cx.clone(), req_id, session.clone()),
         params,
-        SessionState::new(),
+        session.clone(),
         None,
         None,
     ));
@@ -4891,13 +4900,13 @@ fn llm_mode_parameter_accepted_by_tools() {
     // so, on each LLM-refined path, next to the canned text itself.
     let call = |name: &str, arguments: Value, id: u64| -> Value {
         let result = fastmcp_core::block_on(router.handle_tools_call(
-            &McpContext::new(cx.clone(), id),
+            &McpContext::with_state(cx.clone(), id, session.clone()),
             CallToolParams {
                 name: name.to_string(),
                 arguments: Some(arguments),
                 meta: None,
             },
-            SessionState::new(),
+            session.clone(),
             None,
             None,
         ));
