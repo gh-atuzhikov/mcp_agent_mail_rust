@@ -12,6 +12,8 @@
 //! legacy command exists.
 
 #![forbid(unsafe_code)]
+// The real stdio selftest's nested dispatch futures need a deeper Send proof.
+#![recursion_limit = "256"]
 #![allow(clippy::too_many_arguments)]
 
 mod archive_diagnostics;
