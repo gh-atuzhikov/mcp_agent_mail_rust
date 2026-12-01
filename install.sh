@@ -44,7 +44,7 @@ VERSION="${VERSION:-}"
 OWNER="gh-atuzhikov"
 REPO="mcp_agent_mail_rust"
 ISSUES_URL="${ISSUES_URL:-https://github.com/${OWNER}/${REPO}/issues}"
-INSTALL_SCRIPT_URL="${INSTALL_SCRIPT_URL:-https://raw.githubusercontent.com/${OWNER}/${REPO}/main/install.sh}"
+INSTALL_SCRIPT_URL=""
 DEST_DEFAULT="$HOME/.local/bin"
 DEST="${DEST:-$DEST_DEFAULT}"
 EASY=0
@@ -8991,6 +8991,8 @@ if [ "$UNINSTALL" -eq 0 ] && { [ "$FROM_SOURCE" -ne 1 ] || \
   INSTALLER_EXIT_SUCCESS=1
   exit 2
 fi
+
+INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/${OWNER}/${REPO}/${SOURCE_REVISION}/install.sh"
 
 # Initialize persistent diagnostics only after option parsing establishes that
 # this is not a dry-run. verbose() remains stdout-only for dry-run previews.
