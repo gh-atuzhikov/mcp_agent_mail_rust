@@ -135,6 +135,14 @@ pub(super) fn database_evidence(cx: &Cx, pool: &DbPool) -> Value {
 /// for minutes; queue accounting, drain, lag sampling and reconciliation are
 /// the production paths. `fixture` isolates their process-global state.
 fn with_queued_archive_lag(config: &Config, age: Duration, test: impl FnOnce()) {
+    // Draining the queued hint cannot clear pre-existing failed-write debt.
+    // The failed-write case must retain that refusal until its later real
+    // reconciliation proves publication; healthy cases must still drain.
+    let expected_flush = if crate::durability_degraded() {
+        crate::WbqFlushOutcome::PersistenceFailed
+    } else {
+        crate::WbqFlushOutcome::Drained
+    };
     crate::wbq_start();
     // Publication admission is reentrant on its owning thread. Keep the owner
     // separate from both this caller and the WBQ so real repair attempts must
@@ -182,7 +190,7 @@ fn with_queued_archive_lag(config: &Config, age: Duration, test: impl FnOnce()) 
     test();
     release_tx.send(()).unwrap();
     owner.join().unwrap().unwrap();
-    assert_eq!(crate::wbq_flush_status(), crate::WbqFlushOutcome::Drained);
+    assert_eq!(crate::wbq_flush_status(), expected_flush);
     crate::wbq_shutdown();
     assert_eq!(crate::archive_lag_snapshot().oldest_unmaterialized_us, 0);
 }
