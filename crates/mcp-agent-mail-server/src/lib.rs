@@ -2818,6 +2818,11 @@ enum HttpHealthProbeFailure {
 /// Contexts retain their actual runtime's drivers and capability mask. A caller
 /// outside an owned runtime must arrange that ownership explicitly; this helper
 /// never creates a private runtime or returns an undriven context.
+///
+/// # Errors
+///
+/// Returns an error when no runtime owns the current execution or the runtime
+/// refuses to admit a new request context.
 pub fn runtime_request_cx(budget: Budget) -> std::io::Result<Cx> {
     Runtime::current_handle()
         .ok_or_else(|| std::io::Error::other("request context requires an owned runtime"))?
