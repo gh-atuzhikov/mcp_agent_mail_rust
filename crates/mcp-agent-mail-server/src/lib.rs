@@ -27964,6 +27964,7 @@ first body
         let config = mcp_agent_mail_core::Config {
             storage_root: dir.path().join("archive"),
             database_url: format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
+            http_operator_bearer_token: Some("deferred-browser-private-operator-credential".into()),
             ..authenticated_routing_config()
         };
         let state = Arc::new(build_state(config));
@@ -27980,7 +27981,19 @@ first body
         assert_eq!(block_on(state.handle(req)).status, 503);
         let req = make_request(Http1Method::Get, "/health/liveness", &[]);
         assert_eq!(block_on(state.handle(req)).status, 200);
-        let req = authenticated_routing_request(Http1Method::Post, "/mail/ws-state", &[]);
+        let req = make_request(
+            Http1Method::Post,
+            "/mail/ws-state",
+            &[
+                (
+                    "Authorization",
+                    "Bearer deferred-browser-private-operator-credential",
+                ),
+                ("Content-Type", "application/json"),
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
+        );
         assert_eq!(block_on(state.handle(req)).status, 405);
         let req = authenticated_routing_request(
             Http1Method::Get,
@@ -30547,15 +30560,15 @@ first body
                 "/mail/2/thread?thread_id=shared&token=wrong-token",
             ] {
                 for authorization in [None, Some("Bearer wrong-token"), Some(forged_jwt.as_str())] {
-                    let headers: Vec<_> = authorization
-                        .map(|value| ("Authorization", value))
-                        .into_iter()
-                        .collect();
+                    let mut headers = vec![("Host", "127.0.0.1:8765")];
+                    if let Some(value) = authorization {
+                        headers.push(("Authorization", value));
+                    }
                     let req = make_request_with_peer_addr(
                         Http1Method::Get,
                         uri,
                         &headers,
-                        Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
+                        Some(SocketAddr::from(([127, 0, 0, 1], 1234))),
                     );
                     let resp = block_on(state.handle(req));
                     assert_eq!(resp.status, 401, "unauthenticated conversation route {uri}");
@@ -33215,12 +33228,23 @@ first body
 
     #[test]
     fn http_post_ws_input_returns_501_deferred() {
-        let config = authenticated_routing_config();
+        let config = mcp_agent_mail_core::Config {
+            http_operator_bearer_token: Some("deferred-browser-private-operator-credential".into()),
+            ..authenticated_routing_config()
+        };
         let state = build_state(config);
-        let mut req = authenticated_routing_request(
+        let mut req = make_request(
             Http1Method::Post,
             "/mail/ws-input",
-            &[("Content-Type", "application/json")],
+            &[
+                (
+                    "Authorization",
+                    "Bearer deferred-browser-private-operator-credential",
+                ),
+                ("Content-Type", "application/json"),
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
         );
         req.body = br#"{"type":"Input","data":{"kind":"Key","key":"j","modifiers":0}}"#.to_vec();
         let resp = block_on(state.handle(req));
@@ -33878,16 +33902,11 @@ first body
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
             http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let mut state = build_state(config);
         state.request_timeout_secs = 60;
-        let req = make_request_with_peer_addr(
-            Http1Method::Post,
-            "/api/",
-            &[],
-            Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
-        );
+        let req = authenticated_rate_limit_request(Some(SocketAddr::from(([10, 0, 0, 1], 1234))));
         let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
         let response = block_on(async {
             let cx = runtime_request_cx(
