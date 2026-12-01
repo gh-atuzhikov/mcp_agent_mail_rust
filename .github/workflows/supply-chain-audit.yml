@@ -78,7 +78,8 @@ jobs:
       - name: Verify native host matches the reviewed platform
         env:
           REVIEWED_TARGET: ${{ matrix.target }}
-        run: rustc -vV | grep -Fx "host: $REVIEWED_TARGET"
+        run: |
+          rustc -vV | grep -Fx "host: $REVIEWED_TARGET"
 
       - name: Collect both native feature profiles and reviewed source witnesses
         continue-on-error: true
