@@ -145,7 +145,7 @@ def run(args):
         rpc = Stdio(process).rpc
         initialize(rpc)
         tool(rpc, "register_agent", identity, success=False,
-             error_type="AUTHENTICATION_REQUIRED")
+             error_type="SESSION_IDENTITY_MISMATCH")
         tool(rpc, "register_agent", dict(identity, registration_token=credential))
         checks.append("stdio rejects name takeover and accepts retained proof")
 

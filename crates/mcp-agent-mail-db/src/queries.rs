@@ -12899,9 +12899,8 @@ fn read_and_archive_inbox_delivery_events(
     // Cleanup releases only the reader's savepoint even after cancellation;
     // a cancelled observation must not publish a cursor or a partial page.
     let checked = crate::sync::inbox::CancellableRead::new(conn, cx);
-    let result = crate::sync::inbox_delivery_events_from_conn(
-        &checked, project_id, agent_id, after, limit,
-    );
+    let result =
+        crate::sync::inbox_delivery_events_from_conn(&checked, project_id, agent_id, after, limit);
     match checked.finish(result) {
         Outcome::Ok(page) => {
             if let Err(error) = archive_issued_delivery_cursor(pool, page.tail_cursor) {
@@ -24002,8 +24001,7 @@ mod tests {
             )
             .unwrap();
         }
-        conn.execute_raw("COMMIT; PRAGMA query_only = ON")
-            .unwrap();
+        conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
         let limit = usize::try_from(message_count).unwrap();
         let expected = crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 1, Some(0), limit)
             .expect("complete real database control");
@@ -24088,7 +24086,14 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
         let retry = runtime
-            .block_on(fetch_inbox_delivery_events(&cx, &pool, 1, 1, Some(0), limit))
+            .block_on(fetch_inbox_delivery_events(
+                &cx,
+                &pool,
+                1,
+                1,
+                Some(0),
+                limit,
+            ))
             .into_result()
             .expect("a fresh request resumes the same complete delivery page");
         assert_eq!(retry, expected);
