@@ -937,6 +937,7 @@ pub fn reconcile_agent_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mcp_agent_mail_db::sqlmodel_core::Value as SqlValue;
 
     #[test]
     fn agent_enable_override_defaults_on_and_invalid_values_fail_disabled() {
