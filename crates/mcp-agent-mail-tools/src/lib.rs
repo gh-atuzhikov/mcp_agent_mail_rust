@@ -1426,6 +1426,31 @@ pub mod tool_util {
         }
 
         #[test]
+        fn security_context_free_bootstrap_cannot_initialize_mailbox() {
+            let scratch = tempfile::tempdir().expect("private mailbox fixture");
+            let database = scratch.path().join("mail.sqlite3");
+            let config = mcp_agent_mail_db::DbPoolConfig {
+                database_url: format!("sqlite://{}", database.display()),
+                storage_root: Some(scratch.path().join("archive")),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            std::thread::spawn(move || {
+                assert!(asupersync::Cx::current().is_none());
+                let pool = mcp_agent_mail_db::get_or_create_pool(&config).unwrap();
+                let error = super::initialize_pool_for_handoff(&pool, &config, None)
+                    .expect_err("a bare worker has no caller authority");
+                assert!(error.message.contains("requires a caller context"));
+                assert!(!pool.is_initialized());
+                assert!(!database.exists());
+            })
+            .join()
+            .unwrap();
+        }
+
+        #[test]
         fn ready_checkout_completes_with_zero_pending_budget() {
             let result = poll_bootstrap_checkout(
                 Duration::ZERO,
@@ -1578,45 +1603,47 @@ pub mod tool_util {
             return Ok(());
         }
         // Requests retain their exact cancellation and driver capabilities.
-        // Legacy synchronous callers borrow an ambient context when present;
-        // a bare worker uses the same runtime-backed context entry as other
-        // synchronous server workers, never a test-only context constructor.
+        // Synchronous callers must retain an actual ambient caller context;
+        // a bare worker cannot manufacture runtime authority for initialization.
         let cx = ctx
             .map(|ctx| ctx.cx().clone())
             .or_else(Cx::current)
-            .unwrap_or_else(|| {
-                fastmcp_core::block_on(async {
-                    Cx::current().expect("Runtime::block_on installs an ambient context")
-                })
-            });
-        let _current = Cx::set_current(Some(cx.clone()));
-        let outcome = poll_bootstrap_checkout(
-            std::time::Duration::from_millis(cfg.acquire_timeout_ms),
-            || {
-                ctx.map_or_else(
-                    || cx.checkpoint().map_err(|_| McpError::request_cancelled()),
-                    ensure_request_live,
-                )
-            },
-            || {
-                db_error_to_mcp_error(DbError::ResourceBusy(
-                    "database pool initialization checkout timed out; retry the operation".into(),
-                ))
-            },
-            pool.acquire(&cx),
-        )?;
-        match outcome {
-            Outcome::Ok(conn) => {
-                drop(conn);
-                Ok(())
+            .ok_or_else(|| {
+                McpError::internal_error("database pool initialization requires a caller context")
+            })?;
+        fastmcp_core::runtime::with_caller_context(&cx, || {
+            let cx = Cx::current().expect("explicit pool caller context is installed");
+            let outcome = poll_bootstrap_checkout(
+                std::time::Duration::from_millis(cfg.acquire_timeout_ms),
+                || {
+                    ctx.map_or_else(
+                        || cx.checkpoint().map_err(|_| McpError::request_cancelled()),
+                        ensure_request_live,
+                    )
+                },
+                || {
+                    db_error_to_mcp_error(DbError::ResourceBusy(
+                        "database pool initialization checkout timed out; retry the operation"
+                            .into(),
+                    ))
+                },
+                pool.acquire(&cx),
+            )?;
+            match outcome {
+                Outcome::Ok(conn) => {
+                    drop(conn);
+                    Ok(())
+                }
+                Outcome::Err(error) => {
+                    Err(db_error_to_mcp_error(DbError::Sqlite(error.to_string())))
+                }
+                Outcome::Cancelled(_) => Err(McpError::request_cancelled()),
+                Outcome::Panicked(payload) => Err(McpError::internal_error(format!(
+                    "database pool initialization panicked: {}",
+                    payload.message()
+                ))),
             }
-            Outcome::Err(error) => Err(db_error_to_mcp_error(DbError::Sqlite(error.to_string()))),
-            Outcome::Cancelled(_) => Err(McpError::request_cancelled()),
-            Outcome::Panicked(payload) => Err(McpError::internal_error(format!(
-                "database pool initialization panicked: {}",
-                payload.message()
-            ))),
-        }
+        })
     }
 
     pub(super) fn bootstrap_db_pool_with_barrier_handoff(
