@@ -60,6 +60,7 @@ struct TestEnv {
     home_dir: PathBuf,
     xdg_config_home: PathBuf,
     hostile_repo: PathBuf,
+    http_token: String,
 }
 
 impl TestEnv {
@@ -82,6 +83,7 @@ impl TestEnv {
             home_dir,
             xdg_config_home,
             hostile_repo,
+            http_token: mcp_agent_mail_core::setup::generate_token().expect("private HTTP token"),
         }
     }
 
@@ -144,6 +146,12 @@ impl TestEnv {
     fn isolated_env(&self) -> Vec<(String, String)> {
         let mut env = self.base_env();
         env.extend(self.hermetic_env());
+        env
+    }
+
+    fn authenticated_http_env(&self) -> Vec<(String, String)> {
+        let mut env = self.isolated_env();
+        env.push(("HTTP_BEARER_TOKEN".to_string(), self.http_token.clone()));
         env
     }
 
@@ -4239,8 +4247,8 @@ fn agent_token_lifecycle_offline_preserves_identity_and_rejects_revoked_credenti
     assert_eq!(private["sender_token"], "");
     assert_eq!(private["agent_name"], "token-worker");
 
-    // The default profile permits tokenless sends; explicitly presenting the
-    // revoked bearer must still fail and must not insert another message.
+    // Explicitly presenting the revoked bearer must fail and must not insert
+    // another message, even when no saved credential remains available.
     let mut stale_send = send_args.to_vec();
     stale_send.extend(["--sender-token-file", replacement_file.to_str().unwrap()]);
     let refused = run(&stale_send);
@@ -4271,14 +4279,14 @@ fn agent_token_lifecycle_offline_preserves_identity_and_rejects_revoked_credenti
     );
     let unverified = run(&send_args);
     assert!(
-        unverified.status.success(),
+        !unverified.status.success(),
         "{}",
         String::from_utf8_lossy(&unverified.stderr)
     );
-    let receipt: Value = serde_json::from_slice(&unverified.stdout).unwrap();
-    assert_eq!(
-        receipt["verified_sender"], false,
-        "trusted-local tokenless behavior stays available"
+    assert!(unverified.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&unverified.stderr).contains("sender_token is required"),
+        "secure defaults refuse tokenless sends after revocation"
     );
 }
 
@@ -4552,15 +4560,48 @@ fn agent_registration_reports_private_token_save_failure_without_echoing_the_sec
             b"preserve this obstruction"
         );
 
-        // Repair the fixture without removing the obstruction, then follow the
-        // command's recovery guidance. Re-registration replaces the stranded
-        // credential with a new one and persists it privately.
+        // Repairing the path alone cannot authorize reclaiming the stranded
+        // identity. Preserve the obstruction and prove that refusal first.
         std::fs::rename(
             &identity_path,
             env.storage_root.join("identity-obstruction.saved"),
         )
         .unwrap();
         args[1] = "register";
+        let unproven = run_am_hermetic(&env.isolated_env(), Some(env.hostile_repo()), &args);
+        assert!(!unproven.status.success());
+        assert!(unproven.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&unproven.stderr).contains(&token));
+        assert_eq!(stored_registration_token(&env, "private-worker"), token);
+
+        // This trusted operator fixture deliberately reads the original
+        // canonical DB proof as recovery material; an ordinary fresh client
+        // cannot do this. Use the real token API to save a replacement;
+        // subsequent registration must load that private credential normally.
+        let proof_file = env.tmp.path().join("retained-registration-proof");
+        std::fs::write(&proof_file, &token).unwrap();
+        let restored = run_am_hermetic(
+            &env.isolated_env(),
+            Some(env.hostile_repo()),
+            &[
+                "agents",
+                "rotate-token",
+                "--project",
+                project,
+                "--agent",
+                "private-worker",
+                "--sender-token-file",
+                proof_file.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&restored.stdout).contains(&token));
+        assert!(!String::from_utf8_lossy(&restored.stderr).contains(&token));
         let retried = run_am_hermetic(&env.isolated_env(), Some(env.hostile_repo()), &args);
         assert!(
             retried.status.success(),
@@ -9683,7 +9724,7 @@ fn clear_and_reset_stops_a_running_server_holding_the_mailbox() {
     let log = std::fs::File::create(&log_path).expect("create server log");
     let mut server = Command::new(am_bin())
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("AM_ATC_ENABLED", "false")
         .env("HTTP_PORT", port.to_string())
         .current_dir(env.tmp.path())
@@ -9717,7 +9758,7 @@ fn clear_and_reset_stops_a_running_server_holding_the_mailbox() {
 
     let out = Command::new(am_bin())
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("HTTP_PORT", port.to_string())
         .current_dir(env.tmp.path())
         .args(["clear-and-reset-everything", "--force", "--no-archive"])
@@ -10663,7 +10704,7 @@ mod startup_mailbox_locks {
             // need not also exist in the test process's runtime environment.
             let child = Command::new(env!("CARGO_BIN_EXE_am"))
                 .env_clear()
-                .envs(env.isolated_env())
+                .envs(env.authenticated_http_env())
                 .env("AM_ATC_ENABLED", "false")
                 .env("INTEGRITY_CHECK_ON_STARTUP", integrity_check.to_string())
                 .env("HTTP_PORT", port.to_string())
@@ -10673,7 +10714,6 @@ mod startup_mailbox_locks {
                 .args([
                     "serve-http",
                     "--no-tui",
-                    "--no-auth",
                     "--host",
                     "127.0.0.1",
                     "--port",
@@ -10939,17 +10979,11 @@ fn robot_metrics_reads_live_server_calls_and_labels_offline_fallback() {
     let log = std::fs::File::create(&log_path).unwrap();
     let mut server = Command::new(am_bin())
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("AM_ATC_ENABLED", "false")
         .env("HTTP_PORT", port.to_string())
         .current_dir(env.hostile_repo())
-        .args([
-            "serve-http",
-            "--no-tui",
-            "--no-auth",
-            "--port",
-            &port.to_string(),
-        ])
+        .args(["serve-http", "--no-tui", "--port", &port.to_string()])
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -10972,7 +11006,7 @@ fn robot_metrics_reads_live_server_calls_and_labels_offline_fallback() {
         let metrics = || {
             let output = Command::new(am_bin())
                 .env_clear()
-                .envs(env.isolated_env())
+                .envs(env.authenticated_http_env())
                 .env("HTTP_PORT", port.to_string())
                 .current_dir(env.hostile_repo())
                 .args(["robot", "metrics", "--json"])
@@ -10998,7 +11032,7 @@ fn robot_metrics_reads_live_server_calls_and_labels_offline_fallback() {
             socket
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            write!(socket, "POST /mcp/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            write!(socket, "POST /mcp/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", env.http_token, body.len()).unwrap();
             let mut response = String::new();
             socket.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -11083,7 +11117,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
     let mut server = OwnedServer(
         Command::new(am_bin())
             .env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env("AM_ATC_ENABLED", "false")
             .env("HTTP_PORT", port.to_string())
             // Exercise the real serving process's RSS sampler without putting
@@ -11099,13 +11133,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
                     .flatten(),
             )
             .current_dir(env.hostile_repo())
-            .args([
-                "serve-http",
-                "--no-tui",
-                "--no-auth",
-                "--port",
-                &port.to_string(),
-            ])
+            .args(["serve-http", "--no-tui", "--port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -11158,8 +11186,11 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
                         .clone(),
                 );
             }
-            let (status, response) =
-                reservation_read_http_rpc(port, None, &tool_call(id, tool, arguments));
+            let (status, response) = reservation_read_http_rpc(
+                port,
+                Some(&env.http_token),
+                &tool_call(id, tool, arguments),
+            );
             assert_eq!(status, 200, "{tool}: {response}");
             assert!(response.get("error").is_none(), "{tool}: {response}");
             assert_ne!(response["result"]["isError"], true, "{tool}: {response}");
@@ -11182,7 +11213,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
     let health = loop {
         let output = Command::new(am_bin())
             .env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env("HTTP_PORT", port.to_string())
             .env("AGENT_MAIL_URL", format!("http://127.0.0.1:{port}/mcp/"))
             .current_dir(env.hostile_repo())
@@ -11267,7 +11298,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
     let doctor = || {
         Command::new(am_bin())
             .env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env("HTTP_PORT", port.to_string())
             .env("AGENT_MAIL_URL", format!("http://127.0.0.1:{port}/mcp/"))
             .current_dir(env.hostile_repo())
@@ -11389,7 +11420,7 @@ fn check_serve_http_client_config_setup(setup: bool) {
     let mut command = Command::new(am_bin());
     command
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("AM_ATC_ENABLED", "false")
         .env("HTTP_PORT", port.to_string())
         .current_dir(project)
@@ -11560,7 +11591,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         assert!(Instant::now() < deadline, "asset daemon did not bind");
         thread::sleep(Duration::from_millis(50));
     }
-    let request = |method: &str, path: &str| {
+    let request = |method: &str, path: &str, bearer: Option<&str>| {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -11568,7 +11599,10 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         stream
             .set_write_timeout(Some(Duration::from_secs(15)))
             .unwrap();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: mcp_agent_mail_rust-agent\r\nConnection: close\r\n\r\n").unwrap();
+        let authorization = bearer.map_or_else(String::new, |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: mcp_agent_mail_rust-agent\r\n{authorization}Connection: close\r\n\r\n").unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
         let split = response
@@ -11581,7 +11615,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         )
     };
     let path = "/mail/static/tailwind-3.4.17.min.js";
-    let (headers, script) = request("GET", path);
+    let (headers, script) = request("GET", path, None);
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
     assert!(
         headers
@@ -11597,9 +11631,14 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         integrity,
         "sha256-F26JRmGqnNyaXLpscgBEy797i9gNHJoUKnwksbbFDRU="
     );
-    let (headers, _) = request("GET", "/mail");
+    let (headers, _) = request("GET", "/mail", None);
     assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
-    let (headers, html) = request("GET", &format!("/mail?token={token}"));
+    let (headers, _) = request("GET", &format!("/mail?token={token}"), None);
+    assert!(
+        headers.starts_with("HTTP/1.1 401"),
+        "query tokens cannot authenticate mailbox pages"
+    );
+    let (headers, html) = request("GET", "/mail", Some(&token));
     assert!(
         headers.starts_with("HTTP/1.1 200"),
         "{headers}\n{}",
@@ -11609,7 +11648,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
     assert!(html.contains(&format!("src=\"{path}\"")));
     assert!(html.contains(&format!("integrity=\"{integrity}\"")));
     assert!(!html.contains("https://cdn.tailwindcss.com"));
-    let (headers, body) = request("HEAD", path);
+    let (headers, body) = request("HEAD", path, None);
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
     assert!(
         headers
@@ -11617,7 +11656,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
             .contains("content-length: 407279")
     );
     assert!(body.is_empty());
-    let (headers, _) = request("GET", "/mail/static/vendor_manifest.json");
+    let (headers, _) = request("GET", "/mail/static/vendor_manifest.json", None);
     assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
 }
 
@@ -11643,7 +11682,7 @@ fn cli_discovers_nondefault_mailbox_daemon_port() {
     let command = || {
         let mut cmd = Command::new(am_bin());
         cmd.env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env_remove("HTTP_HOST")
             .env_remove("HTTP_PORT")
             .env("TMPDIR", env.tmp.path())
@@ -11660,7 +11699,6 @@ fn cli_discovers_nondefault_mailbox_daemon_port() {
             "--port",
             &port.to_string(),
             "--no-tui",
-            "--no-auth",
         ])
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
@@ -11830,7 +11868,7 @@ fn cli_refuses_a_mailbox_server_it_cannot_confirm() {
             .env_remove("HTTP_HOST")
             .env_remove("HTTP_PORT")
             .env("TMPDIR", tmpdir)
-            .env("HTTP_BEARER_TOKEN", "unconfirmed-server-token")
+            .env("HTTP_BEARER_TOKEN", &env.http_token)
             .env("AM_ATC_ENABLED", "false")
             .current_dir(&env.hostile_repo);
         cmd
@@ -11844,7 +11882,6 @@ fn cli_refuses_a_mailbox_server_it_cannot_confirm() {
             "--port",
             &port.to_string(),
             "--no-tui",
-            "--no-auth",
         ])
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
@@ -11985,13 +12022,14 @@ fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
             format!("unix:path={}/bus", runtime_dir.display()),
         ),
         ("AM_INTERFACE_MODE".to_string(), "cli".to_string()),
+        ("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()),
     ]);
     let unit_path = env.home_dir.join(".config/systemd/user/agent-mail.service");
     let install = || {
         let out = run_am_hermetic(
             &service_env,
             Some(env.tmp.path()),
-            &["service", "install", "--port", "18999", "--no-auth"],
+            &["service", "install", "--port", "18999"],
         );
         assert!(
             out.status.success(),
@@ -12198,26 +12236,33 @@ fn service_install_keeps_tokens_private_and_repairs_legacy_permissions() {
 #[cfg(target_os = "linux")]
 #[test]
 fn service_install_without_auth_does_not_persist_or_reference_a_token() {
-    for configured_token in [None, Some("unused-service-secret")] {
+    for configured_token in [false, true] {
         let env = TestEnv::new();
-        let (mut service_env, _) = private_service_test_environment(&env);
+        let (mut service_env, calls_path) = private_service_test_environment(&env);
         let mut args = vec!["service", "install", "--port", "18999"];
-        if let Some(token) = configured_token {
-            service_env.push(("HTTP_BEARER_TOKEN".to_string(), token.to_string()));
+        if configured_token {
+            service_env.push(("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()));
             args.push("--no-auth");
         }
         let out = run_am_hermetic(&service_env, Some(env.tmp.path()), &args);
         assert!(
-            out.status.success(),
+            !out.status.success(),
             "token-free install: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let unit =
-            std::fs::read_to_string(env.home_dir.join(".config/systemd/user/agent-mail.service"))
-                .expect("installed token-free unit");
         assert!(
-            !unit.contains("HTTP_BEARER_TOKEN"),
-            "token-free unit has a credential setting"
+            !env.home_dir
+                .join(".config/systemd/user/agent-mail.service")
+                .exists(),
+            "rejected token-free install must not create a unit"
+        );
+        assert!(
+            !env.home_dir.join(".config/systemd/user").exists(),
+            "rejected token-free install must not create the unit directory"
+        );
+        assert!(
+            !calls_path.exists(),
+            "rejected install must not call the service manager"
         );
         assert!(
             !env.xdg_config_home
@@ -12225,8 +12270,17 @@ fn service_install_without_auth_does_not_persist_or_reference_a_token() {
                 .exists(),
             "token-free install must not create a credential file"
         );
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("unused-service-secret"));
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("unused-service-secret"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(&env.http_token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&env.http_token));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(if configured_token {
+                "unauthenticated HTTP services are unsupported"
+            } else {
+                "HTTP requires HTTP_BEARER_TOKEN or JWT authentication"
+            }),
+            "{error}"
+        );
     }
 }
 
@@ -12239,7 +12293,7 @@ fn service_install_preserves_legacy_and_file_only_credentials_on_reinstall() {
     let (service_env, calls_path) = private_service_test_environment(&env);
     let unit_path = env.home_dir.join(".config/systemd/user/agent-mail.service");
     let token_path = env.xdg_config_home.join("mcp-agent-mail/service-token");
-    let token = "legacy-only-service-secret";
+    let token = env.http_token.as_str();
     std::fs::create_dir_all(unit_path.parent().expect("unit directory"))
         .expect("create unit directory");
     std::fs::write(
@@ -12326,10 +12380,7 @@ fn service_install_rejects_linked_credential_targets_before_manager_calls() {
     for linked_directory in [false, true] {
         let env = TestEnv::new();
         let (mut service_env, calls_path) = private_service_test_environment(&env);
-        service_env.push((
-            "HTTP_BEARER_TOKEN".to_string(),
-            "must-stay-private".to_string(),
-        ));
+        service_env.push(("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()));
         let config_dir = env.xdg_config_home.join("mcp-agent-mail");
         let outside = env.tmp.path().join("outside-credentials");
         std::fs::create_dir_all(&outside).expect("outside directory");
@@ -12444,7 +12495,7 @@ fn service_install_fails_closed_for_missing_or_unsafe_token_file() {
             ),
             (
                 "HTTP_BEARER_TOKEN".to_string(),
-                "must-not-fallback".to_string(),
+                "must-not-fallback-credential-with-valid-length".to_string(),
             ),
         ]);
         let out = run_am_hermetic(
@@ -12504,6 +12555,10 @@ fn user_env_guard_env(root: &Path, port: u16) -> Vec<(String, String)> {
         ),
         ("XDG_CACHE_HOME", home.join(".cache").display().to_string()),
         ("STORAGE_ROOT", storage.display().to_string()),
+        (
+            "PROJECT_ALLOWED_ROOTS",
+            root.join("project").display().to_string(),
+        ),
         (
             "DATABASE_URL",
             format!("sqlite:///{}/storage.sqlite3", storage.display()),
