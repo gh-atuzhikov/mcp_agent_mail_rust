@@ -1459,13 +1459,17 @@ mod tests {
             std::fs::write(&path, b"replacement authority").unwrap();
             #[cfg(windows)]
             match_creation_time(&path, &original);
-            let _new_owner = (!changed_source).then(|| Store::open(binding.clone()).unwrap());
+            let new_owner = (!changed_source).then(|| Store::open(binding.clone()).unwrap());
             assert_eq!(
                 store.save(&cursor).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             assert!(store.confirmed.is_none());
             assert_eq!(std::fs::read(&store.path).unwrap(), before);
+            // Keep the competing owner through the stale-publication checks.
+            // Windows byte-range locks forbid the independent pathname read
+            // below until that owner's exclusive lock has been released.
+            drop(new_owner);
             assert_eq!(std::fs::read(&path).unwrap(), b"replacement authority");
         }
     }
