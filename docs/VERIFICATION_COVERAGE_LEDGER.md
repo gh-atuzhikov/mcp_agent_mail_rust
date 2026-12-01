@@ -42,6 +42,20 @@ required, including for administrators. Force pushes and branch deletion are
 disabled. This verifies configuration, not successful execution of those
 checks; PR #9 targets main and contains the complete candidate.
 
+The Linux native job for `c87cd21c` passed locked production, portable and
+all-target compilation, strict clippy, formatting, real binary builds and the
+required installer boundary suite. Its real-process stdio acceptance passed
+approved-root rejection, registration, self-send, takeover denial and retained
+ownership proof. HTTP startup refused missing authentication and invalid operator
+credentials before mailbox admission. HTTP readiness then timed out; the other
+HTTP assertions and full nextest suite did not execute. This is partial evidence,
+not closure. The subsequent `7b20da40` all-target check exposed a missed native
+listener fixture argument after the readiness-context change; that call is now
+updated. The corrected candidate still requires native execution. Local stock
+Bash 3.2 acceptance after the empty-array fixture correction passed 408 boundary
+cases, ten source-policy cases and six local-helper refusal cases; unavailable
+timeout and native-kernel adapters remain coverage limits.
+
 At the local documentation pass, the required Rust 1.100 nightly toolchain and
 pinned dependencies were unavailable; the installed compiler was 1.96.1.
 Offline Cargo checking stopped during dependency resolution before compilation.
@@ -60,7 +74,7 @@ existing browser sessions. See [SECURITY.md](../SECURITY.md) for operator action
 
 The migrated installer regression passed locally on macOS with stock Bash 3.2:
 408 exit/lock/identity/kernel/capture/config/native cases, ten source-policy
-refusal cases and four original file/stdin entrypoint refusals. The unavailable
+refusal cases and six file/stdin local-helper refusals. The unavailable
 bounded-timeout runner remains an explicit coverage limit. The lock probes
 retain real destination contention and cleanup assertions; synthetic retrieval
 never qualifies a successful source installation. The suite no longer installs
