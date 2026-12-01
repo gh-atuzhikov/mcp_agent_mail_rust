@@ -3466,7 +3466,9 @@ Check that all parameters have valid values."
     // fresh session. Carry the authorized row into the transaction so a
     // concurrent identity replacement or token rotation cannot borrow proof.
     let existing_before = if let Some(agent_name) = explicit_name.as_deref() {
-        match mcp_agent_mail_db::queries::get_agent(ctx.cx(), &pool, project_id, agent_name).await {
+        match mcp_agent_mail_db::queries::get_agent_fresh(ctx.cx(), &pool, project_id, agent_name)
+            .await
+        {
             asupersync::Outcome::Ok(existing) => {
                 Some(refresh_credential_agent(ctx, &pool, &existing).await?)
             }
@@ -3539,7 +3541,7 @@ Check that all parameters have valid values."
                 }
                 Outcome::Err(mcp_agent_mail_db::DbError::Duplicate { .. }) => {
                     let raced = db_outcome_to_mcp_result(
-                        mcp_agent_mail_db::queries::get_agent(
+                        mcp_agent_mail_db::queries::get_agent_fresh(
                             ctx.cx(),
                             &pool,
                             project_id,

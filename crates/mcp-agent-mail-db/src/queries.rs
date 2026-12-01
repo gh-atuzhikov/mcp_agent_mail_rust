@@ -7110,6 +7110,18 @@ pub async fn get_agent(
         return Outcome::Ok(cached);
     }
 
+    get_agent_fresh(cx, pool, project_id, name).await
+}
+
+/// Resolve the current canonical project/name identity without trusting an
+/// earlier cached numeric id. Credential mutations still verify that row's
+/// token and incarnation atomically before writing.
+pub async fn get_agent_fresh(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    name: &str,
+) -> Outcome<AgentRow, DbError> {
     run_read_with_mvcc_retry(cx, "get_agent", || async {
         let conn = match acquire_conn(cx, pool).await {
             Outcome::Ok(c) => c,
