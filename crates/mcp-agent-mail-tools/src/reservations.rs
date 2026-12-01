@@ -7092,6 +7092,7 @@ mod tests {
                 let project_id = project.id.unwrap_or(0);
                 let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                 let holder = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let holder_id = holder.id.unwrap_or(0);
 
                 // Reserve src/** through the real tool so the DB row + archive
@@ -7140,7 +7141,6 @@ mod tests {
                 // Next access: a second agent reserves a *different* path. The
                 // reconcile-on-read pass over the active set must heal the missing
                 // artifact for the first holder.
-                register_agent(&cx, &pool, project_id, "BlueLake").await;
                 file_reservation_paths(
                     &ctx,
                     project_key.clone(),
@@ -7191,6 +7191,7 @@ mod tests {
                 let project_id = project.id.unwrap_or(0);
                 let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                 let holder = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let holder_id = holder.id.unwrap_or(0);
 
                 // Reserve, capturing the ACTIVE artifact the release should
@@ -7259,7 +7260,6 @@ mod tests {
                 // Next access: another agent touches reservations in the same
                 // project. The released-row reconcile pass must rewrite the
                 // stale-active artifact as released.
-                register_agent(&cx, &pool, project_id, "BlueLake").await;
                 file_reservation_paths(
                     &ctx,
                     project_key.clone(),
