@@ -46,7 +46,11 @@ fn project_fixture(label: &str) -> String {
         .expect("test harness must explicitly authorize its private project root");
     let path = root.join(component);
     std::fs::create_dir_all(&path).expect("materialize project fixture");
-    path.to_str().expect("UTF-8 project fixture").to_string()
+    path.canonicalize()
+        .expect("canonical project fixture")
+        .to_str()
+        .expect("UTF-8 project fixture")
+        .to_string()
 }
 
 #[test]

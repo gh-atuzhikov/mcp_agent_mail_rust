@@ -108,7 +108,7 @@ fn project_fixture(label: &str) -> String {
         .expect("explicit private fixture root");
     let path = root.join(component);
     std::fs::create_dir_all(&path).expect("existing authorized project directory");
-    path.to_str().unwrap().to_string()
+    path.canonicalize().unwrap().to_str().unwrap().to_string()
 }
 
 const PLACEHOLDER_PATTERNS: &[&str] = &[

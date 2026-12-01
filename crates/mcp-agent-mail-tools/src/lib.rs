@@ -4305,7 +4305,11 @@ pub(crate) mod test_support {
         );
         let path = root.join(path);
         std::fs::create_dir_all(&path).expect("materialize authorized project fixture");
-        path.to_str().expect("UTF-8 project fixture").to_string()
+        path.canonicalize()
+            .expect("canonical project fixture")
+            .to_str()
+            .expect("UTF-8 project fixture")
+            .to_string()
     }
 
     #[derive(Debug)]

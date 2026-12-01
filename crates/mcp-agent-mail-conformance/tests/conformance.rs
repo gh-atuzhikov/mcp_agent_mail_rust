@@ -71,12 +71,12 @@ fn relocate_identity_fixture(uri: &str, mut expected: Value) -> Value {
         expected["human_key"], "/data/projects/mcp_agent_mail_rust/abs-path-backend",
         "the relocation must match the recorded fixture origin"
     );
-    let manifest_dir = crate_root();
-    let workspace = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("conformance crate must be inside the workspace crates directory");
-    let path = workspace.join("abs-path-backend");
+    let config = mcp_agent_mail_core::Config::get();
+    let path = config
+        .project_allowed_roots
+        .first()
+        .expect("explicit fixture project root")
+        .join("backend");
     let path = path.to_str().expect("fixture workspace must be UTF-8");
     let slug = path
         .split(|ch: char| !ch.is_ascii_alphanumeric())
@@ -239,6 +239,81 @@ fn align_metrics_tools(actual: &mut Value, expected: &Value) {
             .and_then(|n| n.as_str())
             .is_some_and(|name| expected_names.contains(name))
     });
+}
+
+/// Captured Python receipts predate the secure Rust profile. Keep the current
+/// payload-free contract explicit, without rewriting captured golden files.
+/// Message content remains checked by the inbox and archive fixture cases.
+fn security_receipt_expectation(
+    tool_name: &str,
+    actual: Value,
+    expected: Value,
+    normalization: &Normalize,
+) -> (Value, Value, Normalize) {
+    let mut normalization = normalization.clone();
+    if !matches!(tool_name, "send_message" | "reply_message") {
+        return (actual, expected, normalization);
+    }
+    // These fields are intentionally forbidden in a secure send/reply receipt.
+    for field in [
+        "subject",
+        "body_md",
+        "attachments",
+        "deliveries",
+        "to",
+        "cc",
+        "bcc",
+        "from",
+    ] {
+        assert!(
+            actual.get(field).is_none(),
+            "secure {tool_name} leaked {field}: {actual}"
+        );
+    }
+    let delivery = &expected["deliveries"][0];
+    let payload = &delivery["payload"];
+    assert!(
+        payload.is_object(),
+        "captured {tool_name} must contain one full message payload"
+    );
+    assert_eq!(expected["deliveries"].as_array().unwrap().len(), 1);
+    let mut outcomes = Vec::new();
+    for kind in ["to", "cc", "bcc"] {
+        for recipient in payload[kind].as_array().expect("captured recipient list") {
+            outcomes.push(
+                serde_json::json!({ "recipient": recipient, "kind": kind, "outcome": "delivered" }),
+            );
+        }
+    }
+    // Retain all fields allowed by RedactedSendMessageReceipt and
+    // RedactedReplyMessageReceipt (tools/src/messaging.rs). Session ownership
+    // changes verified_sender from the historical false value to true.
+    let mut secure = serde_json::json!({
+        "receipt_mode": "redacted", "project": delivery["project"],
+        "message_id": payload["id"], "project_id": payload["project_id"],
+        "sender_id": payload["sender_id"], "thread_id": payload["thread_id"],
+        "created_ts": payload["created_ts"], "verified_sender": true,
+        "sender_verification": "session", "target_outcomes": outcomes,
+    });
+    if tool_name == "reply_message" {
+        secure["reply_to"] = expected["reply_to"].clone();
+    }
+    let actual_fields: BTreeSet<_> = actual
+        .as_object()
+        .expect("secure receipt object")
+        .keys()
+        .collect();
+    let allowed_fields: BTreeSet<_> = secure.as_object().unwrap().keys().collect();
+    assert_eq!(
+        actual_fields, allowed_fields,
+        "secure {tool_name} receipt fields must be explicit"
+    );
+    assert!(actual["message_id"].as_i64().is_some_and(|id| id > 0));
+    // The same nondeterministic creation time moved out of the old payload.
+    normalization
+        .ignore_json_pointers
+        .push("/created_ts".to_string());
+    (actual, secure, normalization)
 }
 
 fn normalize_pair(mut actual: Value, mut expected: Value, norm: &Normalize) -> (Value, Value) {
@@ -1119,6 +1194,7 @@ fn load_rust_native_golden(path: &str) -> Value {
 fn execute_tool(
     router: &fastmcp::Router,
     cx: &Cx,
+    session: &SessionState,
     budget: &Budget,
     req_id: &mut u64,
     tool_name: &str,
@@ -1133,9 +1209,9 @@ fn execute_tool(
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fastmcp_core::block_on(router.handle_tools_call(
-            &McpContext::new(cx.clone(), *req_id),
+            &McpContext::with_state(cx.clone(), *req_id, session.clone()),
             params,
-            SessionState::new(),
+            session.clone(),
             None,
             None,
         ))
@@ -1200,6 +1276,7 @@ struct FixtureEnv {
     fixtures: Fixtures,
     router: fastmcp::Router,
     tokens: BTreeMap<String, String>,
+    session: SessionState,
 }
 
 impl Drop for FixtureEnv {
@@ -1379,6 +1456,14 @@ fn setup_fixture_env() -> FixtureEnv {
     let fixture_repos_root = tmp.path().join("agent-mail-fixtures");
     let repo_install_dir = fixture_repos_root.join("repo_install");
     let repo_uninstall_dir = fixture_repos_root.join("repo_uninstall");
+    let backend = tmp.path().join("backend");
+    let macro_session = tmp.path().join("macro-session");
+    std::fs::create_dir_all(&backend).expect("private backend project");
+    std::fs::create_dir_all(&macro_session).expect("private macro project");
+    let backend = backend.canonicalize().expect("canonical backend project");
+    let macro_session = macro_session
+        .canonicalize()
+        .expect("canonical macro project");
     let storage_root_str = storage_root
         .to_str()
         .expect("storage_root must be valid UTF-8");
@@ -1388,6 +1473,12 @@ fn setup_fixture_env() -> FixtureEnv {
         ("DATABASE_URL", &db_url),
         ("WORKTREES_ENABLED", "1"),
         ("STORAGE_ROOT", storage_root_str),
+        (
+            "PROJECT_ALLOWED_ROOTS",
+            tmp.path().to_str().expect("private fixture root"),
+        ),
+        ("MESSAGING_SESSION_IDENTITY", "true"),
+        ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "1"),
         ("TOOLS_FILTER_ENABLED", "0"),
         // Deterministic LLM paths for llm_mode=true conformance fixtures.
         ("LLM_ENABLED", "1"),
@@ -1419,7 +1510,7 @@ fn setup_fixture_env() -> FixtureEnv {
     let fixtures = Fixtures::load_default().expect("failed to load fixtures");
     let config = mcp_agent_mail_core::Config::from_env();
     let router = mcp_agent_mail_server::build_server(&config).into_router();
-    let tokens = BTreeMap::from([
+    let mut tokens = BTreeMap::from([
         (
             LEGACY_FIXTURE_REPO_INSTALL_PATH.to_string(),
             repo_install_dir.to_string_lossy().to_string(),
@@ -1429,6 +1520,27 @@ fn setup_fixture_env() -> FixtureEnv {
             repo_uninstall_dir.to_string_lossy().to_string(),
         ),
     ]);
+    for (captured, actual) in [
+        ("/abs/path/backend", &backend),
+        ("/abs/path/macro-session", &macro_session),
+    ] {
+        let actual = actual.to_str().expect("UTF-8 project fixture");
+        tokens.insert(captured.to_string(), actual.to_string());
+        tokens.insert(
+            mcp_agent_mail_core::compute_project_slug(captured),
+            mcp_agent_mail_core::compute_project_slug(actual),
+        );
+        let captured_uid = <sha1::Sha1 as sha1::Digest>::digest(captured.as_bytes());
+        let actual_uid = <sha1::Sha1 as sha1::Digest>::digest(actual.as_bytes());
+        tokens.insert(
+            format!("{captured_uid:x}")[..20].to_string(),
+            format!("{actual_uid:x}")[..20].to_string(),
+        );
+    }
+    tokens.insert(
+        "/data/projects/mcp_agent_mail_rust/abs-path-backend".to_string(),
+        backend.to_str().unwrap().to_string(),
+    );
 
     FixtureEnv {
         tmp,
@@ -1436,6 +1548,7 @@ fn setup_fixture_env() -> FixtureEnv {
         fixtures,
         router,
         tokens,
+        session: SessionState::new(),
     }
 }
 
@@ -1623,9 +1736,9 @@ fn run_fixtures_against_rust_server_router() {
 
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 fastmcp_core::block_on(router.handle_tools_call(
-                    &McpContext::new(cx.clone(), req_id),
+                    &McpContext::with_state(cx.clone(), req_id, env.session.clone()),
                     params,
-                    SessionState::new(),
+                    env.session.clone(),
                     None,
                     None,
                 ))
@@ -1665,8 +1778,10 @@ fn run_fixtures_against_rust_server_router() {
 
                     let actual = decode_json_from_tool_content(&call_result.content)
                         .unwrap_or_else(|e| panic!("tool {tool_name} case {}: {e}", case.name));
-                    let (actual, expected) =
-                        normalize_pair(actual, expected_ok.clone(), &case.normalize);
+                    let expected = resolved_value(expected_ok, &env.tokens);
+                    let (actual, expected, normalization) =
+                        security_receipt_expectation(tool_name, actual, expected, &case.normalize);
+                    let (actual, expected) = normalize_pair(actual, expected, &normalization);
                     if let Some(mismatch) =
                         supported_compatibility_mismatch(&actual, &expected, "$")
                     {
@@ -1710,13 +1825,13 @@ fn run_fixtures_against_rust_server_router() {
     for (uri, resource_fixture) in &fixtures.resources {
         for case in &resource_fixture.cases {
             let params = ReadResourceParams {
-                uri: uri.clone(),
+                uri: resolve_tokens_in_string(uri, &env.tokens),
                 meta: None,
             };
             let result = fastmcp_core::block_on(router.handle_resources_read(
-                &McpContext::new(cx.clone(), req_id),
+                &McpContext::with_state(cx.clone(), req_id, env.session.clone()),
                 &params,
-                SessionState::new(),
+                env.session.clone(),
                 None,
                 None,
             ));
@@ -1733,6 +1848,7 @@ fn run_fixtures_against_rust_server_router() {
                     let actual = decode_json_from_resource_contents(uri, &read_result.contents)
                         .unwrap_or_else(|e| panic!("resource {uri} case {}: {e}", case.name));
                     let expected = relocate_identity_fixture(uri, expected_ok.clone());
+                    let expected = resolved_value(&expected, &env.tokens);
                     let (actual, expected) = normalize_pair(actual, expected, &case.normalize);
                     if let Some(mismatch) =
                         supported_compatibility_mismatch(&actual, &expected, "$")
@@ -2246,6 +2362,7 @@ fn run_fixtures_against_rust_server_router() {
     let notif_signals_dir = notif_tmp.path().join("signals");
     let _env_guard = EnvVarGuard::set(&[
         ("DATABASE_URL", notif_db_url.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", notif_tmp.path().to_str().unwrap()),
         (
             "STORAGE_ROOT",
             notif_storage_root
@@ -2270,6 +2387,7 @@ fn run_fixtures_against_rust_server_router() {
     std::fs::create_dir_all(&project_dir).expect("create notification project dir");
     let project_key = project_dir.to_string_lossy().to_string();
     let project_slug = mcp_agent_mail_core::compute_project_slug(&project_key);
+    let notification_session = SessionState::new();
 
     let ensure_params = CallToolParams {
         name: "ensure_project".to_string(),
@@ -2277,9 +2395,9 @@ fn run_fixtures_against_rust_server_router() {
         meta: None,
     };
     let ensure_result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx.clone(), req_id),
+        &McpContext::with_state(cx.clone(), req_id, notification_session.clone()),
         ensure_params,
-        SessionState::new(),
+        notification_session.clone(),
         None,
         None,
     ))
@@ -2299,9 +2417,9 @@ fn run_fixtures_against_rust_server_router() {
             meta: None,
         };
         let register_result = fastmcp_core::block_on(router.handle_tools_call(
-            &McpContext::new(cx.clone(), req_id),
+            &McpContext::with_state(cx.clone(), req_id, notification_session.clone()),
             register_params,
-            SessionState::new(),
+            notification_session.clone(),
             None,
             None,
         ))
@@ -2329,9 +2447,9 @@ fn run_fixtures_against_rust_server_router() {
         meta: None,
     };
     let send_result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx.clone(), req_id),
+        &McpContext::with_state(cx.clone(), req_id, notification_session.clone()),
         send_params,
-        SessionState::new(),
+        notification_session.clone(),
         None,
         None,
     ))
@@ -2346,9 +2464,9 @@ fn run_fixtures_against_rust_server_router() {
     let send_json = decode_json_from_tool_content(&send_result.content)
         .expect("failed to decode send_message response");
     let message_id = send_json
-        .pointer("/deliveries/0/payload/id")
+        .get("message_id")
         .and_then(Value::as_i64)
-        .expect("send_message response missing deliveries[0].payload.id");
+        .expect("secure send_message response missing message_id");
 
     let signal_root = notif_signals_dir
         .join("projects")
@@ -2388,9 +2506,9 @@ fn run_fixtures_against_rust_server_router() {
         meta: None,
     };
     let fetch_result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx, req_id),
+        &McpContext::with_state(cx, req_id, notification_session.clone()),
         fetch_params,
-        SessionState::new(),
+        notification_session,
         None,
         None,
     ))
@@ -2500,11 +2618,10 @@ fn run_rust_native_fixtures_against_rust_server_router() {
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
     let mut req_id: u64 = 50_000;
-    let pool = mcp_agent_mail_db::create_pool(&mcp_agent_mail_db::DbPoolConfig::from_env())
-        .expect("create rust-native conformance pool");
 
     for fixture in fixtures {
         for case in fixture.cases {
+            let session = SessionState::new();
             let case_root = env
                 .tmp
                 .path()
@@ -2568,6 +2685,13 @@ fn run_rust_native_fixtures_against_rust_server_router() {
 
             for tool_call in &case.setup.tool_calls {
                 let resolved_input = resolved_value(&tool_call.input, &tokens);
+                if tool_call.name == "ensure_project"
+                    && let Some(key) = resolved_input.get("human_key").and_then(Value::as_str)
+                    && Path::new(key).starts_with(&case_root)
+                {
+                    std::fs::create_dir_all(key)
+                        .expect("materialize authorized native fixture project");
+                }
                 if tool_call.name == "register_agent" && fixture.tool != "list_agents" {
                     let project_key = resolved_input
                         .get("project_key")
@@ -2578,26 +2702,6 @@ fn run_rust_native_fixtures_against_rust_server_router() {
                                 fixture.tool, case.name
                             )
                         });
-                    let project = fastmcp_core::block_on(
-                        mcp_agent_mail_db::queries::get_project_by_human_key(
-                            &cx,
-                            &pool,
-                            project_key,
-                        ),
-                    )
-                    .into_result()
-                    .unwrap_or_else(|e| {
-                        panic!(
-                            "rust-native tool {} case {} setup register_agent project lookup failed for {}: {e}",
-                            fixture.tool, case.name, project_key
-                        )
-                    });
-                    let project_id = project.id.unwrap_or_else(|| {
-                        panic!(
-                            "rust-native tool {} case {} setup register_agent project {} missing id",
-                            fixture.tool, case.name, project_key
-                        )
-                    });
                     let agent_name = resolved_input
                         .get("name")
                         .and_then(Value::as_str)
@@ -2607,27 +2711,30 @@ fn run_rust_native_fixtures_against_rust_server_router() {
                                 fixture.tool, case.name
                             )
                         });
-                    let program = resolved_input
-                        .get("program")
-                        .and_then(Value::as_str)
-                        .unwrap_or("test");
-                    let model = resolved_input
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .unwrap_or("test-model");
-                    let task_description = resolved_input
-                        .get("task_description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Rust-native fixture register_agent setup");
-                    insert_open_contact_test_agent(
+                    execute_tool(
+                        router,
                         &cx,
-                        &pool,
-                        project_id,
-                        agent_name,
-                        program,
-                        model,
-                        task_description,
-                    );
+                        &session,
+                        &budget,
+                        &mut req_id,
+                        "register_agent",
+                        args_from_value(&resolved_input),
+                    )
+                    .expect("native actor registration router")
+                    .expect("native actor registration owns identity");
+                    execute_tool(
+                        router,
+                        &cx,
+                        &session,
+                        &budget,
+                        &mut req_id,
+                        "set_contact_policy",
+                        Some(serde_json::json!({
+                            "project_key": project_key, "agent_name": agent_name, "policy": "open",
+                        })),
+                    )
+                    .expect("native actor policy router")
+                    .expect("native actor owns its contact policy");
                     continue;
                 }
 
@@ -2635,6 +2742,7 @@ fn run_rust_native_fixtures_against_rust_server_router() {
                 match execute_tool(
                     router,
                     &cx,
+                    &session,
                     &budget,
                     &mut req_id,
                     &tool_call.name,
@@ -2658,6 +2766,7 @@ fn run_rust_native_fixtures_against_rust_server_router() {
                     let actual = match execute_tool(
                         router,
                         &cx,
+                        &session,
                         &budget,
                         &mut req_id,
                         &fixture.tool,
@@ -2682,8 +2791,15 @@ fn run_rust_native_fixtures_against_rust_server_router() {
                     );
                 }
                 (None, Some(expected_err)) => {
-                    match execute_tool(router, &cx, &budget, &mut req_id, &fixture.tool, arguments)
-                    {
+                    match execute_tool(
+                        router,
+                        &cx,
+                        &session,
+                        &budget,
+                        &mut req_id,
+                        &fixture.tool,
+                        arguments,
+                    ) {
                         Ok(Ok(value)) => panic!(
                             "rust-native tool {} case {} expected error, got ok: {value}",
                             fixture.tool, case.name
@@ -2710,10 +2826,12 @@ fn assert_self_contact_router_rejection(tool_name: &str) {
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
     let mut req_id = 20_000;
+    let session = SessionState::new();
     let invoke = |tool: &str, input: Value, req_id: &mut u64| {
         execute_tool(
             &env.router,
             &cx,
+            &session,
             &budget,
             req_id,
             tool,
@@ -2855,10 +2973,12 @@ fn self_contact_guard_preserves_same_name_cross_project_contacts_and_self_messag
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
     let mut req_id = 30_000;
+    let session = SessionState::new();
     let invoke = |tool: &str, input: Value, req_id: &mut u64| {
         execute_tool(
             &env.router,
             &cx,
+            &session,
             &budget,
             req_id,
             tool,
@@ -2997,11 +3117,13 @@ fn lifecycle_tools_preserve_authorization_roster_and_permanent_deregistration_co
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
     let mut req_id = 10_000;
+    let session = SessionState::new();
 
     let invoke = |tool: &str, input: Value, req_id: &mut u64| {
         execute_tool(
             &env.router,
             &cx,
+            &session,
             &budget,
             req_id,
             tool,
@@ -3142,10 +3264,12 @@ fn credential_tools_rotate_and_revoke_through_the_router_without_exposing_secret
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
     let mut req_id = 15_000;
+    let session = SessionState::new();
     let invoke = |tool: &str, input: Value, req_id: &mut u64| {
         execute_tool(
             &env.router,
             &cx,
+            &session,
             &budget,
             req_id,
             tool,
@@ -3284,11 +3408,13 @@ fn topic_tools_persist_filter_and_inherit_topics_through_the_router() {
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
     let mut req_id = 20_000;
+    let session = SessionState::new();
 
     let invoke = |tool: &str, input: Value, req_id: &mut u64| {
         execute_tool(
             &env.router,
             &cx,
+            &session,
             &budget,
             req_id,
             tool,
@@ -4015,6 +4141,7 @@ fn handwritten_tool_failure_cases_match_rust_router() {
         match execute_tool(
             &env.router,
             &cx,
+            &env.session,
             &budget,
             &mut req_id,
             case.tool_name,
@@ -4072,6 +4199,7 @@ fn force_release_file_reservation_happy_path_is_covered() {
     let _env_guard = EnvVarGuard::set(&[
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage.to_str().unwrap_or_default()),
+        ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
         ("TOOLS_FILTER_ENABLED", "0"),
         ("AGENT_NAME_ENFORCEMENT_MODE", "coerce"),
         ("FILE_RESERVATION_INACTIVITY_SECONDS", "0"),
@@ -4085,9 +4213,11 @@ fn force_release_file_reservation_happy_path_is_covered() {
     let budget = Budget::INFINITE;
     let mut req_id: u64 = 1;
 
+    let session = SessionState::new();
     execute_tool(
         &router,
         &cx,
+        &session,
         &budget,
         &mut req_id,
         "ensure_project",
@@ -4100,6 +4230,7 @@ fn force_release_file_reservation_happy_path_is_covered() {
         execute_tool(
             &router,
             &cx,
+            &session,
             &budget,
             &mut req_id,
             "register_agent",
@@ -4117,6 +4248,7 @@ fn force_release_file_reservation_happy_path_is_covered() {
     let reservation = execute_tool(
         &router,
         &cx,
+        &session,
         &budget,
         &mut req_id,
         "file_reservation_paths",
@@ -4139,6 +4271,7 @@ fn force_release_file_reservation_happy_path_is_covered() {
     let released = execute_tool(
         &router,
         &cx,
+        &session,
         &budget,
         &mut req_id,
         "force_release_file_reservation",
@@ -4207,6 +4340,7 @@ fn generated_non_object_arguments_are_rejected_for_every_tool() {
                 let result = execute_tool(
                     &env.router,
                     &cx,
+                    &env.session,
                     &budget,
                     &mut next_req_id,
                     tool_name,
