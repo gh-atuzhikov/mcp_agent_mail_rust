@@ -472,6 +472,23 @@ mod route_regressions {
         initialized_test_pool(label)
     }
 
+    fn dispatch_fixture_runtime() -> asupersync::runtime::Runtime {
+        asupersync::runtime::RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("owned mail UI dispatch runtime")
+    }
+
+    fn dispatch_on_owned_runtime(
+        runtime: &asupersync::runtime::Runtime,
+        path: &str,
+        query: &str,
+        method: &str,
+        body: &str,
+    ) -> Result<Option<String>, (u16, String)> {
+        runtime.block_on(async { dispatch(path, query, method, body) })
+    }
+
     fn write_archive_ahead_fixture(base: &Path) -> (PathBuf, PathBuf) {
         let storage_root = base.join("storage");
         let db_path = base.join("mail-ui-stale.sqlite3");
@@ -517,6 +534,7 @@ first body
     }
 
     fn with_mail_ui_env<T>(storage_root: &Path, database_path: &Path, f: impl FnOnce() -> T) -> T {
+        let runtime = dispatch_fixture_runtime();
         let database_url = format!("sqlite:///{}", database_path.display());
         let storage_root_str = storage_root
             .to_str()
@@ -527,12 +545,13 @@ first body
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root_str.as_str()),
             ],
-            f,
+            || runtime.block_on(async { f() }),
         )
     }
 
     #[test]
     fn archive_dispatch_reads_committed_content_without_database() {
+        let runtime = dispatch_fixture_runtime();
         let dir = tempdir().expect("private archive directory");
         let storage_root = dir.path().join("archive");
         let storage_root_text = storage_root.to_string_lossy().into_owned();
@@ -562,11 +581,15 @@ first body
                 std::fs::write(archive.root.join("notes.txt"), "uncommitted working copy")
                     .expect("change working copy after commit");
 
-                let (status, _) = dispatch("/mail/projects", "", "GET", "")
-                    .expect_err("database-backed route must still reject the unavailable index");
+                let (status, _) =
+                    dispatch_on_owned_runtime(&runtime, "/mail/projects", "", "GET", "")
+                        .expect_err(
+                            "database-backed route must still reject the unavailable index",
+                        );
                 assert_eq!(status, 500);
 
-                let payload = dispatch(
+                let payload = dispatch_on_owned_runtime(
+                    &runtime,
                     "/mail/archive/browser/demo/file",
                     "path=notes.txt",
                     "GET",
@@ -594,17 +617,18 @@ first body
                     ("/mail/archive/network", "project=demo"),
                     ("/mail/archive/time-travel", ""),
                 ] {
-                    let html = dispatch(path, query, "GET", "")
+                    let html = dispatch_on_owned_runtime(&runtime, path, query, "GET", "")
                         .unwrap_or_else(|error| panic!("{path} failed without SQLite: {error:?}"))
                         .expect("archive route must be handled");
                     assert!(!html.is_empty(), "{path} must render an archive page");
                 }
                 assert_eq!(
-                    dispatch("/mail/archive/unknown", "", "GET", "").unwrap(),
+                    dispatch_on_owned_runtime(&runtime, "/mail/archive/unknown", "", "GET", "")
+                        .unwrap(),
                     None
                 );
                 assert_eq!(
-                    dispatch("/mail/archive/guide", "", "POST", "")
+                    dispatch_on_owned_runtime(&runtime, "/mail/archive/guide", "", "POST", "")
                         .expect_err("archive writes remain forbidden")
                         .0,
                     405
@@ -954,6 +978,7 @@ first body
 
     #[test]
     fn dispatch_project_get_fails_closed_when_archive_snapshot_setup_fails() {
+        let runtime = dispatch_fixture_runtime();
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
         let tmpdir_file = dir.path().join("tmpdir-file");
@@ -975,7 +1000,7 @@ first body
                 ("TMPDIR", tmpdir.as_str()),
             ],
             || {
-                let err = dispatch("/mail/ahead-project", "", "GET", "")
+                let err = dispatch_on_owned_runtime(&runtime, "/mail/ahead-project", "", "GET", "")
                     .expect_err("dispatch should fail closed when archive snapshot setup fails");
                 assert_eq!(err.0, 500);
                 assert!(err.1.contains("Mail UI read pool unavailable"), "{}", err.1);

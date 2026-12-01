@@ -27726,16 +27726,13 @@ first body
 
     #[test]
     fn mail_api_locks_returns_json() {
-        let storage_root = std::env::temp_dir().join(format!(
-            "mcp-agent-mail-mail-locks-test-{}",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().expect("private mailbox");
         let config = mcp_agent_mail_core::Config {
-            storage_root,
-            ..Default::default()
+            storage_root: dir.path().join("archive"),
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/api/locks", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/api/locks", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         let payload: serde_json::Value =
@@ -27748,16 +27745,13 @@ first body
 
     #[test]
     fn mail_api_locks_trailing_slash_returns_json() {
-        let storage_root = std::env::temp_dir().join(format!(
-            "mcp-agent-mail-mail-locks-test-trailing-{}",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().expect("private mailbox");
         let config = mcp_agent_mail_core::Config {
-            storage_root,
-            ..Default::default()
+            storage_root: dir.path().join("archive"),
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/api/locks/", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/api/locks/", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         let payload: serde_json::Value =
@@ -27792,7 +27786,7 @@ first body
         let config = mcp_agent_mail_core::Config {
             storage_root: dir.path().join("archive"),
             database_url: format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = Arc::new(build_state(config));
         state
@@ -27803,13 +27797,14 @@ first body
             .map(|_| DispatchPermit::try_acquire().expect("fresh process admission slot"))
             .collect();
 
-        let req = make_request(Http1Method::Get, "/mail/ws-state?system_health=1", &[]);
+        let req =
+            authenticated_routing_request(Http1Method::Get, "/mail/ws-state?system_health=1", &[]);
         assert_eq!(block_on(state.handle(req)).status, 503);
         let req = make_request(Http1Method::Get, "/health/liveness", &[]);
         assert_eq!(block_on(state.handle(req)).status, 200);
-        let req = make_request(Http1Method::Post, "/mail/ws-state", &[]);
+        let req = authenticated_routing_request(Http1Method::Post, "/mail/ws-state", &[]);
         assert_eq!(block_on(state.handle(req)).status, 405);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/ws-state",
             &[("upgrade", "websocket")],
@@ -27817,7 +27812,7 @@ first body
         assert_eq!(block_on(state.handle(req)).status, 501);
 
         drop(permits);
-        let req = make_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("snapshot JSON");
@@ -27828,9 +27823,9 @@ first body
 
     #[test]
     fn mail_ws_state_returns_http_poll_snapshot() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         assert_eq!(
