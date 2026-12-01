@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::recovery_state::{
     PendingStateCursor, PendingStateReport, try_reconcile_pending_state_for_pool,
@@ -124,7 +126,7 @@ fn run_batch(
     stop: &AtomicBool,
     turn: &MaintenanceTurn,
 ) -> Result<PendingStateReport, String> {
-    let conn = match block_on(pool.acquire(cx)) {
+    let conn = match poll_on_cx(cx, pool.acquire(cx)) {
         Outcome::Ok(conn) => conn,
         Outcome::Err(error) => return Err(source_error(&DbError::Sqlite(error.to_string()))),
         Outcome::Cancelled(_) => return Err("recovery state source acquisition cancelled".into()),

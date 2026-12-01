@@ -28,13 +28,15 @@ const SUPERVISION_INTERVAL: Duration = Duration::from_secs(1);
 /// A later server-start call can retry, but cannot silently retarget one lane.
 pub(super) struct Service {
     pub(super) config: Config,
+    runtime: asupersync::runtime::Runtime,
     supervisor: Option<Supervisor>,
 }
 
 impl Service {
-    pub(super) fn new(config: &Config) -> Self {
+    pub(super) fn new(config: &Config, runtime: &asupersync::runtime::Runtime) -> Self {
         Self {
             config: config.clone(),
+            runtime: runtime.clone(),
             supervisor: None,
         }
     }
@@ -50,7 +52,10 @@ impl Service {
         // A failed supervisor drops and joins its group during unwinding. Join
         // that supervisor before creating another owner of this mailbox pair.
         drop(self.supervisor.take());
-        self.supervisor = Some(Supervisor::spawn(&self.config, ReplayWorker::spawn)?);
+        let runtime = self.runtime.clone();
+        self.supervisor = Some(Supervisor::spawn(&self.config, move |config, kind| {
+            ReplayWorker::spawn(config, kind, &runtime)
+        })?);
         Ok(())
     }
 
@@ -527,13 +532,16 @@ mod tests {
             let (applied_tx, applied_rx) = std::sync::mpsc::channel();
             let (crash_tx, crash_rx) = std::sync::mpsc::channel();
             let mut crash_rx = Some(crash_rx);
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("owned replay supervisor test runtime");
             let supervisor = Supervisor::spawn(&config, move |selected, kind| {
                 if matches!(kind, Kind::Release) {
                     release_count.fetch_add(1, Ordering::SeqCst);
-                    return ReplayWorker::spawn(selected, kind);
+                    return ReplayWorker::spawn(selected, kind, &runtime);
                 }
                 if ack_count.fetch_add(1, Ordering::SeqCst) != 0 {
-                    return ReplayWorker::spawn(selected, kind);
+                    return ReplayWorker::spawn(selected, kind, &runtime);
                 }
                 let selected = selected.clone();
                 let applied = applied_tx.clone();

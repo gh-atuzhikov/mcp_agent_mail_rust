@@ -67,7 +67,9 @@ mod state_catch_up;
 mod supervisor;
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{
     DbPool, DbPoolConfig, create_pool, now_micros, queries::count_prunable_messages,
@@ -147,7 +149,7 @@ fn next_poll_interval(poll_interval: Duration, repair_backlog: bool) -> Duration
 /// Start the retention/quota/message-reconciliation worker when needed.
 ///
 /// Must be called at most once. Subsequent calls are no-ops.
-pub fn start(config: &Config) {
+pub fn start(config: &Config, runtime: &asupersync::runtime::Runtime) {
     if !maintenance_worker_enabled(config) {
         return;
     }
@@ -164,6 +166,7 @@ pub fn start(config: &Config) {
     }
     if worker.is_none() {
         let config = config.clone();
+        let runtime = runtime.clone();
         // Anchored before this process serves any write and kept for its life
         // (a restarted worker does not restart the write-behind queue): older
         // rows cannot be in flight here, so crash-lost mail is repairable on
@@ -174,16 +177,19 @@ pub fn start(config: &Config) {
             .name("retention-quota".into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
             .spawn(move || {
-                supervisor::run(
-                    &SHUTDOWN,
-                    |last_report| retention_loop(&config, settled_before_us, last_report),
-                    sleep_with_shutdown,
-                    |restart| {
-                        warn!(target: "maintenance", event = "archive_maintenance_restarted",
-                            panicked = restart.panicked, retry_in_secs = restart.delay.as_secs(),
-                            "archive maintenance exited unexpectedly; restarting from authoritative storage");
-                    },
-                );
+                let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+                fastmcp_core::runtime::with_caller_context(&cx, || {
+                    supervisor::run(
+                        &SHUTDOWN,
+                        |last_report| retention_loop(&config, settled_before_us, last_report),
+                        sleep_with_shutdown,
+                        |restart| {
+                            warn!(target: "maintenance", event = "archive_maintenance_restarted",
+                                panicked = restart.panicked, retry_in_secs = restart.delay.as_secs(),
+                                "archive maintenance exited unexpectedly; restarting from authoritative storage");
+                        },
+                    );
+                });
             }) {
             Ok(handle) => {
                 *worker = Some(handle);
@@ -669,13 +675,9 @@ fn horizon_older_than_us(days: u64) -> i64 {
     now_micros().saturating_sub(retention_us)
 }
 
-/// Borrow the runtime-installed ambient Cx (see `cleanup.rs` for rationale:
-/// this worker thread has no parent Cx; `block_on` installs one with an
-/// INFINITE budget, which is correct for a never-cancelled worker).
+/// Borrow the context installed by this joined worker's retained server runtime.
 fn worker_cx() -> Cx {
-    block_on(async {
-        Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
-    })
+    Cx::current().expect("retained server runtime supplies the maintenance worker context")
 }
 
 /// Verify durable archive copies before pruning each age-eligible message.
@@ -701,7 +703,7 @@ fn message_retention_prune(
 fn message_retention_would_prune(config: &Config, pool: &DbPool) -> Result<u64, String> {
     let cx = worker_cx();
     let older_than_us = horizon_older_than_us(config.retention_max_age_days);
-    match block_on(async { count_prunable_messages(&cx, pool, older_than_us).await }) {
+    match poll_on_cx(&cx, count_prunable_messages(&cx, pool, older_than_us)) {
         asupersync::Outcome::Ok(count) => Ok(count),
         other => Err(format!("count_prunable_messages failed: {other:?}")),
     }
@@ -1929,11 +1931,16 @@ mod tests {
             messages_retention_days: 0,
             ..Config::default()
         };
-        let would_prune = message_retention_would_prune(&config, &pool).expect("would-prune count");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("owned retention test runtime");
+        let would_prune = runtime
+            .block_on(async { message_retention_would_prune(&config, &pool) })
+            .expect("would-prune count");
         assert_eq!(would_prune, 1, "only the settled old message is eligible");
 
         let mut cursor = ArchivePruneCursor::default();
-        run_message_retention_phase(&config, &pool, &mut cursor);
+        runtime.block_on(async { run_message_retention_phase(&config, &pool, &mut cursor) });
         let check_conn = mcp_agent_mail_db::DbConn::open_file(db_path.to_string_lossy().as_ref())
             .expect("open check conn");
         let count = check_conn
@@ -1948,7 +1955,9 @@ mod tests {
 
         // Knob on cannot delete a DB-only message after a lost archive write.
         config.messages_retention_days = 30;
-        let deferred = message_retention_prune(&config, &pool, &mut cursor).unwrap();
+        let deferred = runtime
+            .block_on(async { message_retention_prune(&config, &pool, &mut cursor) })
+            .unwrap();
         assert_eq!(deferred.pruned.deleted_messages, 0);
         assert_eq!(deferred.deferred, 1);
         let repaired = message_archive_reconcile::reconcile_message_batch(
@@ -1964,7 +1973,7 @@ mod tests {
 
         // Once real archive repair commits every copy, the settled message is
         // pruned while the unread message remains in the live mailbox.
-        run_message_retention_phase(&config, &pool, &mut cursor);
+        runtime.block_on(async { run_message_retention_phase(&config, &pool, &mut cursor) });
         let check_conn = mcp_agent_mail_db::DbConn::open_file(db_path.to_string_lossy().as_ref())
             .expect("reopen check conn");
         let rows = check_conn
