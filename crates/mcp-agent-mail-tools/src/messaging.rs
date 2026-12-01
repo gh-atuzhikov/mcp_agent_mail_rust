@@ -7952,7 +7952,11 @@ mod tests {
             let cfg = DbPoolConfig::from_env();
             assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
             if warm {
-                drop(get_db_pool().expect("warm authoritative write pool"));
+                drop(
+                    runtime
+                        .block_on(async { get_db_pool() })
+                        .expect("warm authoritative write pool"),
+                );
             }
             let read_pool = crate::tool_util::get_live_read_db_pool().expect("live read pool");
             assert!(queries::agent_touch_due(&read_pool, recipient_id));
@@ -8040,7 +8044,11 @@ mod tests {
 
             // A later read still records activity once ordinary write
             // admission and a hot authoritative pool are both available.
-            drop(get_db_pool().expect("normal writer can warm the pool"));
+            drop(
+                runtime
+                    .block_on(async { get_db_pool() })
+                    .expect("normal writer can warm the pool"),
+            );
             let ctx =
                 McpContext::with_state(Cx::for_testing(), 2, fastmcp_core::SessionState::new());
             crate::session_identity::bind(&ctx, &recipient);
@@ -10321,7 +10329,11 @@ mod tests {
                     let project_id = project.id.unwrap();
                     let recipient_state = fastmcp_core::SessionState::new();
                     let actor = McpContext::with_state(cx.clone(), 1, recipient_state.clone());
-                    let recipient = register_actor(&actor, &project, "BlueLake").await;
+                    // Admission/read-lane fixture, not an issuance test. Bind
+                    // this exact seeded incarnation without warming the global
+                    // writer cache; real registration is covered by HTTP tests.
+                    let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    crate::session_identity::bind(&actor, &recipient);
                     let sender = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
                     let recipient_id = recipient.id.unwrap();
                     let mut messages = [0; 2];
@@ -10354,8 +10366,12 @@ mod tests {
                 });
                 let cfg = DbPoolConfig::from_env();
                 assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
-                let warm_pool =
-                    warm.then(|| (*get_db_pool().expect("warm authoritative pool")).clone());
+                let warm_pool = warm.then(|| {
+                    (*runtime
+                        .block_on(async { get_db_pool() })
+                        .expect("warm authoritative pool"))
+                    .clone()
+                });
                 let persisted_state = || {
                     let conn = mcp_agent_mail_db::DbConn::open_file(
                         mailbox.database_path.to_str().unwrap(),
@@ -10656,8 +10672,13 @@ mod tests {
                     let recipient_ctx =
                         McpContext::with_state(cx.clone(), 1, recipient_state.clone());
                     let peer_ctx = McpContext::with_state(cx.clone(), 2, peer_state.clone());
-                    let recipient = register_actor(&recipient_ctx, &project, "BlueLake").await;
-                    let peer = register_actor(&peer_ctx, &project, "GreenStone").await;
+                    // Preserve the genuinely cold global writer registry. These
+                    // exact-row bindings model already-established ownership;
+                    // authenticated HTTP tests cover actual registration.
+                    let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    crate::session_identity::bind(&recipient_ctx, &recipient);
+                    let peer = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
+                    crate::session_identity::bind(&peer_ctx, &peer);
                     let recipient_id = recipient.id.unwrap();
                     let peer_id = peer.id.unwrap();
                     let mut messages = [0; 4];
@@ -10724,8 +10745,12 @@ mod tests {
                 assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
                 // The registry is weak. Retain the actual pool without the
                 // wrapper's writer guard so recovery can still take admission.
-                let warm_pool =
-                    warm.then(|| (*get_db_pool().expect("warm authoritative pool")).clone());
+                let warm_pool = warm.then(|| {
+                    (*runtime
+                        .block_on(async { get_db_pool() })
+                        .expect("warm authoritative pool"))
+                    .clone()
+                });
                 let config = Config::get();
                 queued_ack_intent_response(
                     &config,
@@ -14024,10 +14049,11 @@ mod tests {
                 project_id: 20,
                 ..own.clone()
             };
+            let error = verify_sender(&ctx, &elsewhere, &elsewhere.name, None, false)
+                .expect_err("an unrelated project never grants tokenless ownership");
             assert_eq!(
-                verify_sender(&ctx, &elsewhere, &elsewhere.name, None, false).unwrap(),
-                SenderProof::Unverified,
-                "trusted-local permission in another project is not verified ownership"
+                crate::tool_error_code(&error),
+                Some("SESSION_IDENTITY_MISMATCH")
             );
             let error = verify_sender(&ctx, &own, &own.name, Some("wrong-token"), false)
                 .expect_err("session proof must never bypass a supplied mismatched token");

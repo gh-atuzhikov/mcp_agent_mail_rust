@@ -8875,7 +8875,7 @@ body
                 // Bootstrap a real mailbox explicitly; health itself must not
                 // create the database or initialize storage workers.
                 let runtime = RuntimeBuilder::current_thread().build().unwrap();
-                let pool = get_db_pool().unwrap();
+                let pool = runtime.block_on(async { get_db_pool() }).unwrap();
                 let conn = match runtime.block_on(pool.acquire(ctx.cx())) {
                     Outcome::Ok(conn) => conn,
                     Outcome::Err(error) => panic!("bootstrap acquire failed: {error}"),
@@ -9034,7 +9034,9 @@ body
                 let runtime = RuntimeBuilder::current_thread()
                     .build()
                     .expect("test runtime");
-                let pool = get_db_pool().expect("bootstrap live pool");
+                let pool = runtime
+                    .block_on(async { get_db_pool() })
+                    .expect("bootstrap live pool");
                 let conn = match runtime.block_on(pool.acquire(&cx)) {
                     Outcome::Ok(conn) => conn,
                     Outcome::Err(error) => panic!("bootstrap acquire failed: {error}"),

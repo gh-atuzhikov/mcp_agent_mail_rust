@@ -315,6 +315,20 @@ pub const TOOL_META_MAP: &[(&str, ToolMeta)] = &[
         },
     ),
     (
+        "rotate_agent_token",
+        ToolMeta {
+            capabilities: &["identity", "write"],
+            complexity: "medium",
+        },
+    ),
+    (
+        "revoke_agent_token",
+        ToolMeta {
+            capabilities: &["identity", "write"],
+            complexity: "medium",
+        },
+    ),
+    (
         "unretire_agent",
         ToolMeta {
             capabilities: &["identity", "write"],

@@ -1859,7 +1859,7 @@ mod tests {
                     conn.execute_raw("BEGIN IMMEDIATE").expect("begin corpus");
                     conn.execute_sync(
                         "INSERT INTO projects (id,slug,human_key,created_at) VALUES
-                            (1,'kind-search',?,1), (2,'other-search',?,1)",
+                            (1,'kind-search',?1,1), (2,'other-search',?2,1)",
                         &[
                             mcp_agent_mail_db::sqlmodel_core::Value::Text(
                                 crate::test_support::project_key("kind-search"),

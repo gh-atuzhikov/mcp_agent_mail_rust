@@ -180,7 +180,11 @@ mod issue353_bootstrap_tests {
         // The archive reconstruction really acquires the recovery barrier.
         // It cannot succeed if this request is already a counted writer when
         // lazy initialization reaches that nested promotion.
-        let request = get_db_pool_for_config(&config)
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let request = runtime
+            .block_on(async { get_db_pool_for_config(&config) })
             .expect("cold tool bootstrap must not drain its own write lease");
         assert!(request.is_initialized());
         assert_eq!(request.engine_identity_key(), lazy.engine_identity_key());
@@ -188,7 +192,7 @@ mod issue353_bootstrap_tests {
             .expect("recovered initializer remains published in the cache");
         assert!(cached.is_initialized());
         assert_eq!(cached.engine_identity_key(), request.engine_identity_key());
-        fastmcp_core::block_on(async {
+        runtime.block_on(async {
             let cx = asupersync::Cx::current().expect("real runtime context");
             let conn = request.acquire(&cx).await.into_result().unwrap();
             let rows = conn
@@ -214,13 +218,20 @@ mod issue353_bootstrap_tests {
     fn gh353_hot_requests_bypass_initializer_gate() {
         let _serial = TEST_LOCK.lock().unwrap();
         let (_scratch, config) = mailbox();
-        let first = get_db_pool_for_config(&config).unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let first = runtime
+            .block_on(async { get_db_pool_for_config(&config) })
+            .unwrap();
         let engine = first.engine_identity_key();
         drop(first);
         let before = DB_POOL_BOOTSTRAP_PROMOTIONS.load(Ordering::Relaxed);
         let _initializer = DB_POOL_BOOTSTRAP_GATE.lock().unwrap();
         for _ in 0..64 {
-            let request = get_db_pool_for_config(&config).unwrap();
+            let request = runtime
+                .block_on(async { get_db_pool_for_config(&config) })
+                .unwrap();
             assert_eq!(request.engine_identity_key(), engine);
         }
         assert_eq!(DB_POOL_BOOTSTRAP_PROMOTIONS.load(Ordering::Relaxed), before);
@@ -238,10 +249,13 @@ mod issue353_bootstrap_tests {
                 let start = Arc::clone(&start);
                 let config = config.clone();
                 tasks.push(scope.spawn(move || {
+                    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                        .build()
+                        .unwrap();
                     let deadline = Instant::now() + Duration::from_secs(60);
                     start.wait();
                     loop {
-                        match get_db_pool_for_config(&config) {
+                        match runtime.block_on(async { get_db_pool_for_config(&config) }) {
                             Ok(pool) => return pool.engine_identity_key(),
                             Err(error) => {
                                 assert_eq!(crate::tool_error_code(&error), Some("RESOURCE_BUSY"));
@@ -3626,11 +3640,20 @@ body
             let temp = tempfile::tempdir().expect("tempdir");
             let db_path = temp.path().join("live.sqlite3");
             let database_url = format!("sqlite:///{}", db_path.display());
+            let storage_root = temp.path().join("archive");
             mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-                &[("DATABASE_URL", database_url.as_str())],
+                &[
+                    ("DATABASE_URL", database_url.as_str()),
+                    ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+                ],
                 || {
                     Config::reset_cached();
-                    let _pool = get_db_pool().expect("live pool");
+                    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                        .build()
+                        .unwrap();
+                    let _pool = runtime
+                        .block_on(async { get_db_pool() })
+                        .expect("live pool");
 
                     let err = db_error_to_mcp_error(DbError::Schema(
                         "database disk image is malformed".into(),

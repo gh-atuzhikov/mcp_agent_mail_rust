@@ -1208,7 +1208,7 @@ mod tests {
                     conn.execute_raw("BEGIN IMMEDIATE").expect("begin product corpus");
                     conn.execute_sync(
                         "INSERT INTO projects (id,slug,human_key,created_at) VALUES
-                            (1,'cursor-alpha',?,1), (2,'cursor-beta',?,1), (3,'cursor-outside',?,1)",
+                            (1,'cursor-alpha',?1,1), (2,'cursor-beta',?2,1), (3,'cursor-outside',?3,1)",
                         &[Value::Text(alpha_key.clone()), Value::Text(beta_key), Value::Text(outside_key)],
                     ).expect("approved product project roots");
                     conn.execute_raw(

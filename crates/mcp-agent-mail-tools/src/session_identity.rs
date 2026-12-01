@@ -474,6 +474,7 @@ mod tests {
             id: Some(id),
             project_id,
             name: name.to_string(),
+            inception_ts: 0,
             ..mcp_agent_mail_db::AgentRow::default()
         }
     }
