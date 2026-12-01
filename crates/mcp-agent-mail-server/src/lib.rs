@@ -24155,7 +24155,92 @@ mod tests {
                 .await
                 .expect("seed real mailbox schema");
         });
+        drop(runtime);
+        prepared_http_seed_lock_diagnostics(&config);
         config
+    }
+
+    fn prepared_http_seed_lock_diagnostics(config: &mcp_agent_mail_core::Config) {
+        let status = startup_checks::check_db_lock_status(config);
+        if status == startup_checks::DbLockStatus::Available {
+            return;
+        }
+        let Some(path) = resolve_server_database_url_sqlite_path(&config.database_url) else {
+            eprintln!("prepared seed lock diagnostic: private database path unavailable");
+            return;
+        };
+        eprintln!(
+            "prepared seed lock diagnostic: path={} status={status:?}",
+            path.display()
+        );
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                if let Ok(metadata) = file.metadata() {
+                    use std::os::unix::fs::MetadataExt;
+                    eprintln!(
+                        "prepared seed identity: dev={} ino={}",
+                        metadata.dev(),
+                        metadata.ino()
+                    );
+                }
+                #[cfg(windows)]
+                eprintln!(
+                    "prepared seed identity: {:?}",
+                    mcp_agent_mail_core::disk::windows_file_identity(&file)
+                );
+                match fs2::FileExt::try_lock_exclusive(&file) {
+                    Ok(()) => {
+                        eprintln!("prepared seed lock retry: available");
+                        let _ = fs2::FileExt::unlock(&file);
+                    }
+                    Err(error) => eprintln!("prepared seed lock error: {error:?}"),
+                }
+            }
+            Err(error) => eprintln!("prepared seed open error: {error:?}"),
+        }
+        let activity = mailbox_activity_lock_path(&path);
+        if let Ok(mut file) = fs::File::open(activity)
+            && let Some(metadata) = read_mailbox_activity_lock_metadata(&mut file)
+        {
+            eprintln!("prepared seed advisory owner pid={}", metadata.pid);
+        }
+        // Field output is limited to PID, descriptor, device and inode. Never
+        // request command arguments, environment, or full configuration.
+        let Ok(mut child) = std::process::Command::new("lsof")
+            .args(["-nP", "-FpfDi", "--"])
+            .arg(&path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            eprintln!("prepared seed descriptor inventory: lsof unavailable");
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    if let Ok(output) = child.wait_with_output() {
+                        let bounded = &output.stdout[..output.stdout.len().min(16 * 1024)];
+                        eprintln!(
+                            "prepared seed descriptors: {}",
+                            String::from_utf8_lossy(bounded)
+                        );
+                    }
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!("prepared seed descriptor inventory unavailable within 2s");
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
