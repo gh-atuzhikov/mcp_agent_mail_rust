@@ -31753,6 +31753,7 @@ first body
             assert!(!mcp_agent_mail_core::ephemeral::ephemeral_project_roots_allowed());
             let config = mcp_agent_mail_core::Config::from_env();
             let state = build_state(config);
+            assert_dispatch_runtime_makes_blocking_progress(&state);
             // Reuse the actual session bag populated by registration. Each
             // dispatch still receives its normal fresh request Cx and cancel.
             let session = SessionState::new();
@@ -31841,10 +31842,29 @@ first body
                 "request_contact should accept documented from_agent/to_agent fields unchanged: {request_contact:?}"
             );
         };
-        let runtime = RuntimeBuilder::current_thread()
+        // Synchronous dispatch parks its bridge while the first message's
+        // archive scan spawns an async task before entering the blocking pool.
+        // Retain an independent driver, as the actual serving runtime does.
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .blocking_threads(1, 1)
             .build()
             .expect("owned contact dispatch runtime");
         runtime.block_on(async { with_serialized_tool_dispatch_env(&overrides, exercise) });
+    }
+
+    fn assert_dispatch_runtime_makes_blocking_progress(state: &HttpState) {
+        let cx = state.request_cx().expect("actual dispatch request context");
+        let caller = std::thread::current().id();
+        let worker = poll_on_cx(&cx, async {
+            let mut task = cx
+                .spawn_blocking(|_| std::thread::current().id())
+                .expect("actual runtime admits archive-scan style work");
+            task.join(&cx)
+                .await
+                .expect("independent driver runs the child")
+        });
+        assert_ne!(worker, caller, "a real blocking pool runs the closure");
     }
 
     #[test]
@@ -31883,6 +31903,13 @@ first body
     /// Stateless requests do not share bindings, and `DELETE` ends the session.
     #[test]
     fn opt_in_http_sessions_carry_identity_across_requests() {
+        // The synchronous HTTP fallback joins its dispatch worker. A retained
+        // background driver must still run that worker's request-owned tasks.
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .blocking_threads(1, 1)
+            .build()
+            .expect("owned HTTP session runtime");
         with_serialized_tool_dispatch_env(
             &[
                 ("MESSAGING_SESSION_IDENTITY", "true"),
@@ -31905,6 +31932,7 @@ first body
                     .expect("test owns the router")
                     .add_tool(SessionStateProbeTool)
                     .expect("admit the state probe");
+                runtime.block_on(async { assert_dispatch_runtime_makes_blocking_progress(&state) });
                 let post =
                     |method: &str, params: serde_json::Value, id: i64, session: Option<&str>| {
                         let mut headers = vec![(
@@ -31918,7 +31946,7 @@ first body
                         req.body =
                             serde_json::to_vec(&JsonRpcRequest::new(method, Some(params), id))
                                 .expect("serialize json-rpc");
-                        block_on(state.handle(req))
+                        runtime.block_on(state.handle(req))
                     };
                 let tool =
                     |name: &str, arguments: serde_json::Value, id: i64, session: Option<&str>| {
@@ -32181,7 +32209,7 @@ first body
                     ],
                 );
                 end.body = Vec::new();
-                assert_eq!(block_on(state.handle(end)).status, 204);
+                assert_eq!(runtime.block_on(state.handle(end)).status, 204);
                 let refused = post(
                     "tools/call",
                     serde_json::json!({
