@@ -3256,8 +3256,8 @@ fn prepare_http_startup_with_cancellation(
     cancelled: &mut impl FnMut() -> bool,
 ) -> std::io::Result<PreparedHttpStartup> {
     config.validate_user_env_authority()?;
-    validate_http_security(config)?;
     ensure_startup_not_cancelled(cancelled)?;
+    validate_http_security(config)?;
     install_crash_marker_panic_hook(config.storage_root.clone());
     let probe_report = startup_checks::run_startup_probes_with_cancellation(config, cancelled);
     // The report preserves probe diagnostics; retain cancellation's IO kind so
@@ -13333,7 +13333,7 @@ impl HttpState {
         resp
     }
 
-    async fn handle_inner(&self, mut req: Http1Request) -> Http1Response {
+    async fn handle_inner(&self, req: Http1Request) -> Http1Response {
         if let Some(origin) = header_value(&req, "origin")
             && !origin_is_trusted(&req, origin, &self.config.http_cors_origins)
         {
@@ -13431,12 +13431,6 @@ impl HttpState {
 
         let base_no_slash = normalize_base_path(&self.config.http_path);
         let canonical_path = canonicalize_mcp_path_for_handler(&path, &base_no_slash);
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &self.config,
-            &mut req,
-            &canonical_path,
-            &base_no_slash,
-        );
 
         // Legacy parity: direct POST handler for `/base` forwards to the mounted `/base/` app.
         let effective_path = if base_no_slash == "/" || canonical_path != base_no_slash {
@@ -13886,9 +13880,6 @@ impl HttpState {
         if let Some(rejection) = self.mail_csrf_rejection(req) {
             return Some(rejection);
         }
-        if !self.config.http_rbac_enabled || self.allow_local_unauthenticated(req) {
-            return None;
-        }
         let Ok((roles, _)) = self.resolve_rbac_identity_with_cx(cx, req, true).await else {
             return Some(self.error_response(req, 401, "Unauthorized"));
         };
@@ -14105,29 +14096,6 @@ impl HttpState {
         }
     }
 
-    /// Resolve the role for a request that has no configured authentication.
-    ///
-    /// A fresh `am serve-http` (and the service unit it installs) binds to
-    /// loopback and configures neither bearer nor JWT auth. That local control
-    /// plane must be able to use mutating MCP tools (GH#231). The writer grant
-    /// requires the REQUEST to actually be local, not just the bind host: a
-    /// loopback-bound backend behind a reverse proxy receives remote traffic
-    /// on 127.0.0.1, so forwarded headers or a non-loopback peer keep the
-    /// restrictive default role — otherwise this grant would hand writer
-    /// roles to unauthenticated remote callers.
-    fn unauthenticated_default_rbac_roles(&self, req: &Http1Request) -> Vec<String> {
-        let loopback_no_auth = self.config.http_bearer_token.is_none()
-            && !self.config.http_jwt_enabled
-            && is_loopback_bind_host(&self.config.http_host)
-            && !has_forwarded_headers(req)
-            && is_local_peer_addr(req.peer_addr);
-        if loopback_no_auth {
-            self.static_bearer_rbac_roles()
-        } else {
-            vec![self.config.http_rbac_default_role.clone()]
-        }
-    }
-
     fn request_cx(&self) -> Cx {
         let budget = if self.request_timeout_secs == 0 {
             Budget::INFINITE
@@ -14155,10 +14123,6 @@ impl HttpState {
             || path == "/web-dashboard/stream" // ubs:ignore — public route classification, not credential equality
             || path == "/web-dashboard/input"; // ubs:ignore — public route classification, not credential equality
         let is_browser_route = is_mail_route || is_web_dashboard_route;
-
-        if self.allow_local_unauthenticated(req) {
-            return None;
-        }
 
         // Legacy parity: static bearer checks compare the full header value
         // (no trimming/coercion).
@@ -14824,7 +14788,6 @@ document.getElementById('login').addEventListener('submit', async event => {
         req: &Http1Request,
         allow_browser_session: bool,
     ) -> Result<(Vec<String>, Option<String>), ()> {
-        let is_local_ok = self.allow_local_unauthenticated(req);
         if allow_browser_session
             && header_value(req, "authorization").is_none()
             && let Some(roles) = self.browser_roles(req)
@@ -14832,29 +14795,7 @@ document.getElementById('login').addEventListener('submit', async event => {
             return Ok((roles, None));
         }
         let has_static_bearer = self.has_expected_bearer_header(req);
-        let local_bypass_jwt_sub = if self.config.http_rate_limit_enabled
-            && is_local_ok
-            && self.config.http_jwt_enabled
-            && !has_static_bearer
-        {
-            self.decode_jwt_with_cx(cx, req)
-                .await
-                .ok()
-                .and_then(|ctx| ctx.sub)
-        } else {
-            None
-        };
-
-        let (roles, jwt_sub) = if is_local_ok {
-            // Localhost bypass is a full auth bypass for local development, so
-            // do not enforce JWT/static-token auth later in the path. When a
-            // valid JWT is present, still preserve its subject so localhost
-            // callers keep distinct rate-limit buckets.
-            (
-                vec![self.config.http_rbac_default_role.clone()],
-                local_bypass_jwt_sub,
-            )
-        } else if self.config.http_jwt_enabled {
+        let (roles, jwt_sub) = if self.config.http_jwt_enabled {
             if has_static_bearer {
                 (self.static_bearer_rbac_roles(), None)
             } else {
@@ -14864,7 +14805,7 @@ document.getElementById('login').addEventListener('submit', async event => {
         } else if has_static_bearer {
             (self.static_bearer_rbac_roles(), None)
         } else {
-            (self.unauthenticated_default_rbac_roles(req), None)
+            return Err(());
         };
         Ok((roles, jwt_sub))
     }
@@ -14876,18 +14817,13 @@ document.getElementById('login').addEventListener('submit', async event => {
         json_rpc: &JsonRpcRequest,
     ) -> Option<Http1Response> {
         let (kind, tool_name) = classify_request(json_rpc);
-        let is_local_ok = self.allow_local_unauthenticated(req);
-        // Query-token authentication is deliberately limited to browser
-        // routes; it must not grant MCP calls a static token's writer role.
+        // Browser session cookies never grant MCP roles.
         let Ok((roles, jwt_sub)) = self.resolve_rbac_identity_with_cx(cx, req, false).await else {
             return Some(self.error_response(req, 401, "Unauthorized"));
         };
 
         // RBAC (mirrors legacy python behavior)
-        if self.config.http_rbac_enabled
-            && !is_local_ok
-            && matches!(kind, RequestKind::Tools | RequestKind::Resources)
-        {
+        if matches!(kind, RequestKind::Tools | RequestKind::Resources) {
             let is_reader = roles
                 .iter()
                 .any(|r| self.config.http_rbac_reader_roles.contains(r));
@@ -15447,16 +15383,6 @@ document.getElementById('login').addEventListener('submit', async event => {
                 format!("Method not found: {}", request.method),
             )),
         }
-    }
-
-    fn allow_local_unauthenticated(&self, req: &Http1Request) -> bool {
-        if !self.config.http_allow_localhost_unauthenticated {
-            return false;
-        }
-        if has_forwarded_headers(req) {
-            return false;
-        }
-        is_local_peer_addr(req.peer_addr)
     }
 
     fn cors_origin(&self, req: &Http1Request) -> Option<String> {
@@ -19693,30 +19619,6 @@ fn split_path_query(uri: &str) -> (String, Option<String>) {
     (path, query)
 }
 
-fn maybe_inject_localhost_authorization_for_base_passthrough(
-    config: &mcp_agent_mail_core::Config,
-    req: &mut Http1Request,
-    path: &str,
-    base_no_slash: &str,
-) {
-    if path != base_no_slash {
-        return;
-    }
-    if !config.http_allow_localhost_unauthenticated {
-        return;
-    }
-    if !is_local_peer_addr(req.peer_addr) {
-        return;
-    }
-    if header_value(req, "authorization").is_some() {
-        return;
-    }
-    if let Some(token) = config.http_bearer_token.as_deref() {
-        req.headers
-            .push(("authorization".to_string(), format!("Bearer {token}")));
-    }
-}
-
 fn to_mcp_http_request(req: &Http1Request, path: &str) -> HttpRequest {
     let method = match req.method {
         Http1Method::Get => McpHttpMethod::Get,
@@ -23908,7 +23810,7 @@ mod tests {
             storage_root: isolated.storage_root,
             http_host: "127.0.0.1".to_string(),
             http_port: 0,
-            http_bearer_token: None,
+            http_bearer_token: Some("prepared-http-private-test-credential".to_string()),
             tui_enabled: false,
             atc_enabled: false,
             ..Default::default()

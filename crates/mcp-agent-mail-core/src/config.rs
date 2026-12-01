@@ -4457,6 +4457,9 @@ pub fn log_level_silences_dependency_warnings(level: &str) -> bool {
 /// infrastructure fallback.
 #[must_use]
 pub fn env_value(key: &str) -> Option<String> {
+    if key.starts_with("HTTP_") || key == "APP_ENVIRONMENT" {
+        return infra_env_value(key);
+    }
     if let Some(value) = process_env_value(key) {
         return Some(value);
     }
@@ -6759,6 +6762,53 @@ fn after() { var("KEEP_AFTER"); }
             Some("from-project".to_string()),
         );
         assert_eq!(process_wins.as_deref(), Some("from-process"));
+    }
+
+    #[test]
+    fn http_configuration_ignores_project_dotenv() {
+        if std::env::var_os("AM_SECURITY_ENV_PROBE").is_some() {
+            assert_eq!(dotenv_value("HTTP_JWT_ENABLED").as_deref(), Some("true"));
+            assert!(env_value("HTTP_JWT_ENABLED").is_none());
+            assert!(env_value("HTTP_JWT_SECRET").is_none());
+            assert!(env_value("HTTP_CORS_ORIGINS").is_none());
+            assert!(env_value("APP_ENVIRONMENT").is_none());
+            assert!(infra_env_value("PROJECT_ALLOWED_ROOTS").is_none());
+            assert_eq!(env_value("LOG_LEVEL").as_deref(), Some("debug"));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(".env"),
+            "HTTP_JWT_ENABLED=true\nHTTP_JWT_SECRET=project-controlled\n\
+             HTTP_CORS_ORIGINS=https://evil.example\nAPP_ENVIRONMENT=development\n\
+             PROJECT_ALLOWED_ROOTS=/\nLOG_LEVEL=debug\n",
+        )
+        .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        for name in ["PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "SystemRoot"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .args([
+                "--exact",
+                "config::tests::http_configuration_ignores_project_dotenv",
+                "--nocapture",
+            ])
+            .current_dir(temp.path())
+            .env("AM_SECURITY_ENV_PROBE", "1")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
     }
 
     #[test]
