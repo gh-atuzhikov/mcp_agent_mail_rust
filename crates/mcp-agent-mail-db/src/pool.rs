@@ -32749,6 +32749,28 @@ mod tests {
             .unwrap()[0]
             .get_named("agent_id")
             .unwrap();
+        // The shared seed infers Bob from message frontmatter. This success
+        // case needs a complete profile archive before sealing its numeric
+        // checkpoint; a checkpoint alone cannot recreate a missing profile.
+        let profiles = source.query_sync(
+            "SELECT id,project_id,name,program,model,inception_ts,last_active_ts FROM agents WHERE id = ?",
+            &[sqlmodel_core::Value::BigInt(recipient)],
+        ).unwrap();
+        let profile = &profiles[0];
+        let name = profile.get_named::<String>("name").unwrap();
+        let profile_dir = storage_root
+            .join("projects/ahead-project/agents")
+            .join(&name);
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        std::fs::write(profile_dir.join("profile.json"), serde_json::to_vec(&serde_json::json!({
+            "id": profile.get_named::<i64>("id").unwrap(),
+            "project_id": profile.get_named::<i64>("project_id").unwrap(),
+            "name": name,
+            "program": profile.get_named::<String>("program").unwrap(),
+            "model": profile.get_named::<String>("model").unwrap(),
+            "inception_ts": crate::micros_to_iso(profile.get_named::<i64>("inception_ts").unwrap()),
+            "last_active_ts": crate::micros_to_iso(profile.get_named::<i64>("last_active_ts").unwrap()),
+        })).unwrap()).unwrap();
         // Seal the intact mailbox's real identities, receipts and cursor
         // authority before losing the live primary. Archive-only salvage
         // without these witnesses must continue to refuse state loss.
