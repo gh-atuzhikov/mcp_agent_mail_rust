@@ -1,4 +1,4 @@
-//! Opt-in MCP session-bound agent identity (GH#279).
+//! MCP session-bound agent identity (GH#279), enabled by default.
 //!
 //! With `MESSAGING_SESSION_IDENTITY` on, an MCP session remembers the agent
 //! identities it established, so it can act as them without a registration
@@ -42,9 +42,8 @@
 //!   untouched. Retiring or deregistering an agent drops it from the calling
 //!   session.
 //! - **Capacity.** Keep at most 32 bindings and 32 evicted-project restrictions.
-//!   If eviction history exceeds that bound, disable trusted-local fallback
-//!   for the session instead of forgetting restrictions. Held identities and
-//!   verified registration tokens still work; a fresh session resets history.
+//!   Eviction removes session proof. Held identities and verified registration
+//!   tokens still work; a fresh session begins without actor authority.
 //!
 //! This is application identity context inside an already-authorized
 //! connection. It does not authenticate the model, the provider or the OS
@@ -676,11 +675,11 @@ mod tests {
             }
             assert!(!snapshot.permits_unresolved_actor(Some(10)));
             assert!(authorize_actor(&ctx, &agent(1, 20, "RedStone"), false, "ack").is_ok());
-            assert!(authorize_actor(&ctx, &agent(3, 30, "GreenCastle"), false, "ack").is_ok());
+            assert!(authorize_actor(&ctx, &agent(3, 30, "GreenCastle"), false, "ack").is_err());
             unbind(&ctx, 1);
             assert_eq!(session_bindings(&ctx).len(), 0);
             assert!(authorize_actor(&ctx, &agent(2, 10, "GreenCastle"), false, "ack").is_err());
-            assert!(authorize_actor(&ctx, &agent(2, 20, "GreenCastle"), false, "ack").is_ok());
+            assert!(authorize_actor(&ctx, &agent(2, 20, "GreenCastle"), false, "ack").is_err());
         });
     }
 
@@ -697,10 +696,9 @@ mod tests {
             assert_eq!(identity_state(&ctx).evicted_projects.len(), 0);
             assert!(authorize_actor(&ctx, &agent(1, 10, "BlueLake"), false, "ack").is_err());
             assert!(authorize_actor(&ctx, &agent(2, 10, "GreenCastle"), false, "ack").is_ok());
-            // The remaining proof is removed explicitly, not by displacement;
-            // this preserves the documented explicit-unbind fallback policy.
+            // Explicit removal also withdraws actor authority.
             unbind(&ctx, 2);
-            assert!(authorize_actor(&ctx, &agent(3, 10, "BlueLake"), false, "ack").is_ok());
+            assert!(authorize_actor(&ctx, &agent(3, 10, "BlueLake"), false, "ack").is_err());
         });
     }
 
@@ -945,7 +943,7 @@ mod tests {
                 assert!(authorize_actor(&ctx, &target, true, "send messages").is_ok());
             }
             assert!(authorize_actor(&ctx, &agent(2, 20, "RedStone"), false, "send").is_ok());
-            assert!(authorize_actor(&ctx, &agent(999, 30, "GreenCastle"), false, "send").is_ok());
+            assert!(authorize_actor(&ctx, &agent(999, 30, "GreenCastle"), false, "send").is_err());
 
             let snapshot = ActorAuthorizationSnapshot::capture(&ctx).unwrap();
             assert!(!snapshot.permits_unresolved_actor(None));
@@ -983,7 +981,7 @@ mod tests {
                     false,
                     "read"
                 )
-                .is_ok()
+                .is_err()
             );
         });
     }
@@ -1068,11 +1066,11 @@ mod tests {
             }
             assert_eq!(identity_state(&ctx).evicted_projects, Vec::<i64>::new());
             assert!(!identity_state(&ctx).eviction_history_saturated);
-            assert!(authorize_actor(&ctx, &agent(999, 20, "RedStone"), false, "send").is_ok());
+            assert!(authorize_actor(&ctx, &agent(999, 20, "RedStone"), false, "send").is_err());
             for binding in session_bindings(&ctx) {
                 unbind(&ctx, binding.agent_id);
             }
-            assert!(authorize_actor(&ctx, &agent(999, 10, "RedStone"), false, "send").is_ok());
+            assert!(authorize_actor(&ctx, &agent(999, 10, "RedStone"), false, "send").is_err());
         });
     }
 

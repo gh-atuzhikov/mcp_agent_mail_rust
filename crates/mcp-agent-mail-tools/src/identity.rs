@@ -4977,6 +4977,15 @@ mod tests {
                     // A row written by a trusted import must not turn its slug
                     // into an alternate route around the current operator policy.
                     let pool = get_db_pool_for_request(&ctx).unwrap();
+                    let missing =
+                        mcp_agent_mail_db::queries::get_project_by_human_key(&cx, &pool, denied)
+                            .await
+                            .into_result()
+                            .expect_err("denial precedes project insertion");
+                    assert!(matches!(
+                        missing,
+                        asupersync::OutcomeError::Err(mcp_agent_mail_db::DbError::NotFound { .. })
+                    ));
                     let imported = db_outcome_to_mcp_result(
                         mcp_agent_mail_db::queries::ensure_project(&cx, &pool, denied).await,
                     )
@@ -4987,6 +4996,47 @@ mod tests {
                     assert_eq!(
                         crate::tool_error_code(&error),
                         Some("PROJECT_ACCESS_DENIED")
+                    );
+                    let error = register_agent(
+                        &ctx,
+                        imported.slug.clone(),
+                        "codex".to_string(),
+                        "model".to_string(),
+                        Some("BlueLake".to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .expect_err("a forbidden slug cannot authorize agent creation");
+                    assert_eq!(
+                        crate::tool_error_code(&error),
+                        Some("PROJECT_ACCESS_DENIED")
+                    );
+                    let missing = mcp_agent_mail_db::queries::get_agent(
+                        &cx,
+                        &pool,
+                        imported.id.unwrap(),
+                        "BlueLake",
+                    )
+                    .await
+                    .into_result()
+                    .expect_err("slug refusal precedes agent insertion");
+                    assert!(matches!(
+                        missing,
+                        asupersync::OutcomeError::Err(mcp_agent_mail_db::DbError::NotFound { .. })
+                    ));
+                    assert!(
+                        !Config::get()
+                            .storage_root
+                            .join("projects")
+                            .join(imported.slug)
+                            .exists()
                     );
                 });
             },

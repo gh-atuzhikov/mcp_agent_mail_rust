@@ -27,6 +27,28 @@ mod tool_input_proptest;
 mod transcript_safe_identity;
 mod validation_error_parity;
 
+/// Materialize a project fixture inside the harness's explicit operator root.
+/// Tests of rejected paths call the production tools directly instead.
+fn project_fixture(label: &str) -> String {
+    let component = std::path::Path::new(label);
+    assert!(
+        component.components().count() == 1
+            && matches!(
+                component.components().next(),
+                Some(std::path::Component::Normal(_))
+            ),
+        "project fixture labels must be single directory names"
+    );
+    let config = mcp_agent_mail_core::Config::get();
+    let root = config
+        .project_allowed_roots
+        .first()
+        .expect("test harness must explicitly authorize its private project root");
+    let path = root.join(component);
+    std::fs::create_dir_all(&path).expect("materialize project fixture");
+    path.to_str().expect("UTF-8 project fixture").to_string()
+}
+
 #[test]
 fn every_test_file_is_linked() {
     let tests_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
