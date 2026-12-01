@@ -8081,6 +8081,7 @@ fn handle_serve_http(
     setup: bool,
 ) -> CliResult<()> {
     config.validate_user_env_authority()?;
+    mcp_agent_mail_server::validate_http_security(&config)?;
     if no_tui {
         config.tui_enabled = false;
     }

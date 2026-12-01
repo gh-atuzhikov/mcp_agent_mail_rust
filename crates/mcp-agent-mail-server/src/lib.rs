@@ -3193,7 +3193,11 @@ pub fn prepare_http_startup(
     prepare_http_startup_with_cancellation(config, &mut || false)
 }
 
-fn validate_http_security(config: &mcp_agent_mail_core::Config) -> std::io::Result<()> {
+/// Validate HTTP authority before startup can admit or repair mailbox state.
+///
+/// # Errors
+/// Returns permission denied when authentication or browser trust policy is invalid.
+pub fn validate_http_security(config: &mcp_agent_mail_core::Config) -> std::io::Result<()> {
     let reject = |message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message);
     if !config.http_jwt_enabled && config.http_bearer_token.is_none() {
         return Err(reject(
