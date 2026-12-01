@@ -35,6 +35,10 @@ impl EnvGuard {
         let vars = vec![
             ("DATABASE_URL".to_string(), db_url),
             (
+                "PROJECT_ALLOWED_ROOTS".to_string(),
+                temp_dir.path().to_str().unwrap().to_string(),
+            ),
+            (
                 "STORAGE_ROOT".to_string(),
                 storage_root.to_string_lossy().into_owned(),
             ),
@@ -86,6 +90,25 @@ impl Drop for EnvGuard {
         }
         mcp_agent_mail_core::Config::reset_cached();
     }
+}
+
+fn project_fixture(label: &str) -> String {
+    let component = std::path::Path::new(label);
+    assert!(
+        component.components().count() == 1
+            && matches!(
+                component.components().next(),
+                Some(std::path::Component::Normal(_))
+            )
+    );
+    let config = mcp_agent_mail_core::Config::get();
+    let root = config
+        .project_allowed_roots
+        .first()
+        .expect("explicit private fixture root");
+    let path = root.join(component);
+    std::fs::create_dir_all(&path).expect("existing authorized project directory");
+    path.to_str().unwrap().to_string()
 }
 
 const PLACEHOLDER_PATTERNS: &[&str] = &[
@@ -296,6 +319,8 @@ fn error_code_catalog_is_stable() {
         "NOT_FOUND",
         "PATH_TOO_LONG",
         "PAYLOAD_TOO_LARGE",
+        // Operator root policy is a Rust-native security extension.
+        "PROJECT_ACCESS_DENIED",
         "RECIPIENT_NOT_FOUND",
         // GH#404: a committed receipt whose recovery-state publication
         // failed must not claim archive-only recovery is complete.
@@ -310,6 +335,7 @@ fn error_code_catalog_is_stable() {
         "SENDER_TOKEN_MISMATCH",
         "SENDER_TOKEN_REQUIRED",
         "SENDER_TOKEN_UNAVAILABLE",
+        "SESSION_IDENTITY_MISMATCH",
         "SNAPSHOT_TIMEOUT",
         "SUSPICIOUS_PATTERN",
         "TOO_MANY_PATHS",
@@ -335,8 +361,8 @@ fn error_code_catalog_is_stable() {
 #[test]
 fn validation_and_lookup_errors_have_expected_envelope_shape() {
     run_serial_async(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/error-code-parity-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key = project_fixture(&format!("error-code-parity-{}", unique_suffix()));
         let scenario_prefix = "validation_lookup_envelope";
 
         eprintln!("[{scenario_prefix}] scenario=relative_human_key_invalid_argument start");
@@ -377,6 +403,7 @@ fn validation_and_lookup_errors_have_expected_envelope_shape() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect_err("empty program must fail");
@@ -390,6 +417,7 @@ fn validation_and_lookup_errors_have_expected_envelope_shape() {
             String::new(),
             Some("BlueLake".to_string()),
             Some("error code parity".to_string()),
+            None,
             None,
             None,
             None,
@@ -449,8 +477,8 @@ fn placeholder_patterns_emit_configuration_error_with_detected_placeholder() {
 #[test]
 fn project_not_found_with_suggestions_has_expected_shape() {
     run_serial_async(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let base = format!("/tmp/error-parity-project-alpha-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let base = project_fixture(&format!("error-parity-project-alpha-{}", unique_suffix()));
 
         let project_json = ensure_project(&ctx, base.clone(), None)
             .await
@@ -516,8 +544,8 @@ fn project_not_found_with_suggestions_has_expected_shape() {
 #[test]
 fn not_found_without_suggestions_and_missing_agent_have_expected_payload_fields() {
     run_serial_async(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/error-parity-agent-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key = project_fixture(&format!("error-parity-agent-{}", unique_suffix()));
         let random_key = format!("qzxw-unrelated-project-{}", unique_suffix());
 
         let project_json = ensure_project(&ctx, project_key.clone(), None)
@@ -531,6 +559,7 @@ fn not_found_without_suggestions_and_missing_agent_have_expected_payload_fields(
             "gpt-5".to_string(),
             Some("BlueLake".to_string()),
             Some("error code parity".to_string()),
+            None,
             None,
             None,
             None,
