@@ -926,9 +926,16 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
+        // Retained through child completion; isolate operator policy instead
+        // of mutating process-wide roots while sibling tests are running.
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, name)
+            .env("PROJECT_ALLOWED_ROOTS", &project)
+            .env("AM_TEST_REPLAY_PROJECT_ROOT", &project)
+            .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
             .output()
             .expect("run isolated replay worker test");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -968,8 +975,7 @@ mod tests {
                 ..Config::default()
             };
             std::fs::create_dir_all(&config.storage_root).unwrap();
-            let project_root = temp.path().join("project");
-            std::fs::create_dir_all(&project_root).unwrap();
+            let project_root = std::env::var("AM_TEST_REPLAY_PROJECT_ROOT").unwrap();
             let mut selected = pool_config(&config);
             selected.run_migrations = true;
             let pool = DbPool::new(&selected).unwrap();
@@ -977,7 +983,7 @@ mod tests {
             let conn = fastmcp_core::block_on(pool.acquire(&cx))
                 .into_result()
                 .unwrap();
-            let key = project_root.to_string_lossy().replace('\'', "''");
+            let key = project_root.replace('\'', "''");
             conn.execute_raw(&format!("INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'replay', '{key}', 1)")).unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(81, 71, 'BlueLake', 'test', 'test', 1, 1)").unwrap();
             drop(conn);
@@ -1150,11 +1156,11 @@ mod tests {
         });
     }
 
-    fn append_release_fixture(config: &Config, lease_id: i64) {
+    fn append_release_fixture(config: &Config, project_key: &str, lease_id: i64) {
         let mut record = json!({
             "schema_version": 1, "kind": journal::RELEASE_INTENT_KIND,
             "created_ts": mcp_agent_mail_db::now_micros(),
-            "project_key": "/replay", "agent_name": "BlueLake",
+            "project_key": project_key, "agent_name": "BlueLake",
             "paths": null, "file_reservation_ids": [lease_id],
             "failure": {"stage": "test", "error_detail": "busy"},
         });
@@ -1232,7 +1238,7 @@ mod tests {
             &json!({"schema_version": 99, "kind": journal::ACK_INTENT_KIND}),
         )
         .unwrap();
-        append_release_fixture(&config, 1);
+        append_release_fixture(&config, "/replay", 1);
         let now = Instant::now();
         let stop = AtomicBool::new(false);
         let mut readers = SnapshotReaders::new();
@@ -1265,6 +1271,10 @@ mod tests {
     #[test]
     fn late_unknown_ack_schema_cannot_mutate_db_while_release_lane_recovers() {
         use std::io::Write;
+        if isolate_replay_worker_test() {
+            return;
+        }
+        let project_key = std::env::var("AM_TEST_REPLAY_PROJECT_ROOT").unwrap();
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
             storage_root: temp.path().to_path_buf(),
@@ -1277,7 +1287,7 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
         rt.block_on(async {
             let cx = Cx::current().unwrap();
-            let project = queries::ensure_project(&cx, &pool, "/replay")
+            let project = queries::ensure_project(&cx, &pool, &project_key)
                 .await
                 .into_result()
                 .unwrap();
@@ -1327,10 +1337,10 @@ mod tests {
             .into_result()
             .unwrap();
             let lease_id = leases[0].id.unwrap();
-            append_release_fixture(&config, lease_id);
+            append_release_fixture(&config, &project_key, lease_id);
             journal::append_ack_intent(
                 &config,
-                "/replay",
+                &project_key,
                 "BlueLake",
                 message.id.unwrap(),
                 "test",
@@ -1465,6 +1475,10 @@ mod tests {
 
     #[test]
     fn queued_ack_lands_without_another_client_call_and_preserves_first_receipts() {
+        if isolate_replay_worker_test() {
+            return;
+        }
+        let project_key = std::env::var("AM_TEST_REPLAY_PROJECT_ROOT").unwrap();
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
             storage_root: temp.path().to_path_buf(),
@@ -1477,7 +1491,7 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
         rt.block_on(async {
             let cx = Cx::current().unwrap();
-            let project = queries::ensure_project(&cx, &pool, "/replay")
+            let project = queries::ensure_project(&cx, &pool, &project_key)
                 .await
                 .into_result()
                 .unwrap();
@@ -1523,7 +1537,7 @@ mod tests {
             };
             journal::append_ack_intent(
                 &config,
-                "/replay",
+                &project_key,
                 "BlueLake",
                 message.id.unwrap(),
                 "test",
@@ -1620,7 +1634,7 @@ mod tests {
             };
             journal::append_ack_intent(
                 &config,
-                "/replay",
+                &project_key,
                 "BlueLake",
                 second.id.unwrap(),
                 "test",
@@ -1660,6 +1674,10 @@ mod tests {
 
     #[test]
     fn damaged_journal_does_not_strand_the_other_kind_of_closeout() {
+        if isolate_replay_worker_test() {
+            return;
+        }
+        let project_key = std::env::var("AM_TEST_REPLAY_PROJECT_ROOT").unwrap();
         for broken_release in [true, false] {
             let temp = tempfile::tempdir().unwrap();
             let config = Config {
@@ -1676,7 +1694,7 @@ mod tests {
             let rt = RuntimeBuilder::current_thread().build().unwrap();
             rt.block_on(async {
                 let cx = Cx::current().unwrap();
-                let project = queries::ensure_project(&cx, &pool, "/replay")
+                let project = queries::ensure_project(&cx, &pool, &project_key)
                     .await
                     .into_result()
                     .unwrap();
@@ -1731,7 +1749,7 @@ mod tests {
                 if broken_release {
                     journal::append_ack_intent(
                         &config,
-                        "/replay",
+                        &project_key,
                         "BlueLake",
                         message.id.unwrap(),
                         "test",
@@ -1749,7 +1767,7 @@ mod tests {
                 } else {
                     let mut record = json!({
                         "schema_version": 1, "kind": journal::RELEASE_INTENT_KIND,
-                        "created_ts": cutoff, "project_key": "/replay", "agent_name": "BlueLake",
+                        "created_ts": cutoff, "project_key": project_key, "agent_name": "BlueLake",
                         "paths": null, "file_reservation_ids": [lease_id],
                         "failure": {"stage": "test", "error_detail": "busy"},
                     });
@@ -1827,6 +1845,10 @@ mod tests {
 
     #[test]
     fn failed_intents_are_bounded_fair_and_do_not_amplify_the_journal() {
+        if isolate_replay_worker_test() {
+            return;
+        }
+        let project_key = std::env::var("AM_TEST_REPLAY_PROJECT_ROOT").unwrap();
         let temp = tempfile::tempdir().unwrap();
         let config = Config {
             storage_root: temp.path().to_path_buf(),
@@ -1839,7 +1861,7 @@ mod tests {
         let rt = RuntimeBuilder::current_thread().build().unwrap();
         rt.block_on(async {
             let cx = Cx::current().unwrap();
-            let project = queries::ensure_project(&cx, &pool, "/replay")
+            let project = queries::ensure_project(&cx, &pool, &project_key)
                 .await
                 .into_result()
                 .unwrap();
@@ -1887,7 +1909,7 @@ mod tests {
             }
             journal::append_ack_intent(
                 &config,
-                "/replay",
+                &project_key,
                 "BlueLake",
                 message.id.unwrap(),
                 "test",

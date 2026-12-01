@@ -443,9 +443,14 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().canonicalize().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, name)
+            .env("PROJECT_ALLOWED_ROOTS", &project)
+            .env("AM_TEST_REPLAY_PROJECT_ROOT", &project)
+            .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
             .output()
             .expect("run isolated replay supervision test");
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -483,7 +488,10 @@ mod tests {
             let pool = DbPool::new(&selected).unwrap();
             let cx = Cx::for_testing();
             let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'supervision', '/supervision', 1)").unwrap();
+            let project_key = std::env::var("AM_TEST_REPLAY_PROJECT_ROOT")
+                .unwrap()
+                .replace('\'', "''");
+            conn.execute_raw(&format!("INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'supervision', '{project_key}', 1)")).unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(81, 71, 'BlueLake', 'test', 'test', 1, 1)").unwrap();
             drop(conn);
             let message = block_on(queries::create_message_with_recipients(
