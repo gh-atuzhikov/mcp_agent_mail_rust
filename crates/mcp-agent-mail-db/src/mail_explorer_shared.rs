@@ -219,7 +219,7 @@ mod tests {
             runtime.block_on(async {
                 let cx = Cx::current().expect("runtime context");
                 let conn = expect_ok(pool.acquire(&cx).await);
-                seed_legacy_shared_receipts(&conn);
+                super::seed_legacy_shared_receipts(&conn);
             });
             test(&runtime, &pool);
         });

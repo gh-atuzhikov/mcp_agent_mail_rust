@@ -42,9 +42,9 @@ Main-branch protection was configured and read back on 2026-11-30: strict
 freshness, both native platform checks and the qualified advisory check are
 required, including for administrators. Force pushes and branch deletion are
 disabled. This verifies configuration, not successful execution of those
-checks. PR #9 targets main; PR #10 carries the subsequent authenticated CLI
-and native-regression corrections. Qualification applies to the combined head,
-not an intermediate review slice.
+checks. PR #10 targets main with the complete candidate; drafts #1 through #9
+remain focused review slices. Qualification applies to the complete candidate
+head, not an intermediate review slice.
 
 Native evidence update, 2026-12-01: at `ebaea3e7`, both Linux and macOS passed
 locked production, portable and all-target compilation, strict clippy,
