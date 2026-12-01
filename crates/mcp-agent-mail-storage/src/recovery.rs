@@ -1765,7 +1765,16 @@ mod tests {
         let name = std::ffi::OsString::from_vec(b"invalid-\xff".to_vec());
         let path = repo.path().join("refs/heads").join(name);
         let before = format!("{}\n", missing_oid());
-        std::fs::write(&path, &before).unwrap();
+        if let Err(error) = std::fs::write(&path, &before) {
+            assert!(cfg!(target_os = "macos"));
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
+            assert!(
+                !path.exists(),
+                "native rejection cannot publish an invalid ref"
+            );
+            assert!(detect_missing_refs(tmp.path()).unwrap().is_empty());
+            return;
+        }
 
         assert!(detect_missing_refs(tmp.path()).is_err());
         assert_eq!(std::fs::read_to_string(path).unwrap(), before);

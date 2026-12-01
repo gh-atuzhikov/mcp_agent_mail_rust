@@ -356,6 +356,7 @@ mod runtime_tests {
                 "PI_CODING_AGENT_DIR",
                 "CASS_OMP_DATA_ROOT",
                 "CODEX_HOME",
+                "AM_TEST_NON_UTF8_PATH_REJECTED",
             ] {
                 command.env_remove(key);
             }
@@ -396,20 +397,31 @@ mod runtime_tests {
     }
 
     fn check_path_detection(case: &str) {
-        let available = !matches!(
-            case,
-            "absent"
-                | "non_executable"
-                | "directory"
-                | "dangling"
-                | "unset_path"
-                | "roots"
-                | "env_roots"
-                | "config_roots"
-                | "config_env_roots"
-                | "config_file"
-                | "config_dangling"
-        );
+        let native_rejection = std::env::var_os("AM_TEST_NON_UTF8_PATH_REJECTED").is_some();
+        if native_rejection {
+            assert!(cfg!(target_os = "macos"));
+            assert_eq!(case, "non_utf8");
+            let path = std::env::var_os("PATH").unwrap();
+            let bin = std::env::split_paths(&path).next().unwrap();
+            let error = std::fs::create_dir_all(&bin).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
+            assert!(!bin.exists());
+        }
+        let available = !native_rejection
+            && !matches!(
+                case,
+                "absent"
+                    | "non_executable"
+                    | "directory"
+                    | "dangling"
+                    | "unset_path"
+                    | "roots"
+                    | "env_roots"
+                    | "config_roots"
+                    | "config_env_roots"
+                    | "config_file"
+                    | "config_dangling"
+            );
         for include_undetected in [false, true] {
             for selectors in [
                 vec!["codex", "omp"],
@@ -567,7 +579,17 @@ mod runtime_tests {
         } else {
             project.join("bin")
         };
-        std::fs::create_dir_all(&bin).unwrap();
+        if let Err(error) = std::fs::create_dir_all(&bin) {
+            assert!(cfg!(target_os = "macos"));
+            assert_eq!(case, "non_utf8");
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
+            assert!(!bin.exists());
+            assert_eq!(std::fs::read_dir(project).unwrap().count(), 0);
+            command
+                .env("PATH", &bin)
+                .env("AM_TEST_NON_UTF8_PATH_REJECTED", "1");
+            return;
+        }
         for slug in ["codex", "omp"] {
             write_path_candidate(case, project, &bin, slug);
         }

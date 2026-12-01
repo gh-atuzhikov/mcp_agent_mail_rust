@@ -330,11 +330,17 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let (repo, finding) = fixture(&temp);
         let name = std::ffi::OsString::from_vec(b"bad-\xff".to_vec());
-        std::fs::write(
-            repo.path().join("refs/temp").join(name),
-            format!("{}\n", finding.target_sha),
-        )
-        .unwrap();
+        let source = repo.path().join("refs/temp").join(name);
+        if let Err(error) = std::fs::write(&source, format!("{}\n", finding.target_sha)) {
+            assert!(cfg!(target_os = "macos"));
+            assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
+            assert!(
+                !source.exists(),
+                "native rejection cannot publish an invalid ref"
+            );
+            assert!(!temp.path().join("backups").exists());
+            return;
+        }
         let destination = temp.path().join("backups/refs.txt");
         assert!(write_snapshot(repo.workdir().unwrap(), &destination, &[finding]).is_err());
         assert!(!temp.path().join("backups").exists());
