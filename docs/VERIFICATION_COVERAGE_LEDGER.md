@@ -20,7 +20,7 @@ every control listed here.
 | S08 archive permissions | Implemented on Unix creation paths and existing-file doctor diagnostics/repair | Native isolated umask `022`, Git/content/tempfile and symlink tests; existing directories detect-only; Windows ACL isolation unclosed |
 | S09 vulnerable dependency inventory | Dependency/runtime-family remediation implemented in the dependency stack; qualification pending | Native locked production and test feature graphs, cargo audit/deny, target crypto-backend containment, DB recovery/import and release-platform regression coverage |
 | S10 upstream installation/update trust | Implemented: reviewed tag plus full source commit required, binary installation and self-update refused | Installer/update refusal and pinned-build acceptance on supported platforms; internal signing/release authority remains unestablished |
-| S11 audit not gated on PRs | Implemented: PR audit policy and pinned workflow/tool inputs in the controls stack | Successful native checks on the final head and verified required status checks; source inspection alone does not establish branch protection |
+| S11 audit not gated on PRs | Implemented: every-PR qualification with explicit prerequisite failure; main requires both native checks and the qualification check, with administrator enforcement and GitHub Actions app provenance verified by API readback | Successful eligible PR checks on the final head; the integrated candidate remains a draft while qualification is pending |
 
 Source owners are
 [`server/src/lib.rs`](../crates/mcp-agent-mail-server/src/lib.rs)
@@ -35,6 +35,12 @@ the [archive permission doctor](../crates/mcp-agent-mail-cli/src/doctor/fixers/w
 [supply-chain workflow](../.github/workflows/supply-chain-audit.yml).
 Tests added or migrated alongside these controls are acceptance targets, not
 proof they have run.
+
+Main-branch protection was configured and read back on 2026-11-30: strict
+freshness, both native platform checks and the qualified advisory check are
+required, including for administrators. Force pushes and branch deletion are
+disabled. This verifies configuration, not successful execution of those
+checks; PR #9 targets main and contains the complete candidate.
 
 At the local documentation pass, the required Rust 1.100 nightly toolchain and
 pinned dependencies were unavailable; the installed compiler was 1.96.1.
