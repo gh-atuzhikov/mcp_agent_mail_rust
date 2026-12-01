@@ -8227,7 +8227,12 @@ mod tests {
         reset_lexical_bootstrap_tracking();
         let root = tempfile::tempdir().expect("foreign mailbox fixture");
         let owner_pool = temp_file_pool(root.path(), "owner.sqlite3");
-        let foreign_pool = temp_file_pool(root.path(), "foreign.sqlite3");
+        // Separate mailboxes must not share durable recovery-state evidence.
+        let foreign_root = tempfile::tempdir().expect("independent foreign mailbox fixture");
+        let foreign_path = foreign_root.path().canonicalize().unwrap();
+        let foreign_pool = temp_file_pool(&foreign_path, "foreign.sqlite3");
+        assert_ne!(owner_pool.sqlite_path(), foreign_pool.sqlite_path());
+        assert_ne!(owner_pool.storage_root(), foreign_pool.storage_root());
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("search runtime");
