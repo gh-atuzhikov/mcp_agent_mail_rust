@@ -29842,6 +29842,25 @@ first body
         }
     }
 
+    fn authenticated_rate_limit_config() -> mcp_agent_mail_core::Config {
+        mcp_agent_mail_core::Config {
+            http_bearer_token: Some("rate-limit-test-authentication-secret".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn authenticated_rate_limit_request(peer: Option<SocketAddr>) -> Http1Request {
+        make_request_with_peer_addr(
+            Http1Method::Post,
+            "/api/",
+            &[(
+                "Authorization",
+                "Bearer rate-limit-test-authentication-secret",
+            )],
+            peer,
+        )
+    }
+
     fn scoped_jwt_claims(subject: &str, role: &str) -> serde_json::Value {
         let now = chrono::Utc::now().timestamp();
         serde_json::json!({
@@ -32430,7 +32449,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32441,7 +32460,13 @@ first body
         let req1 = make_request_with_peer_addr(
             Http1Method::Post,
             "/api/",
-            &[("X-Forwarded-For", "1.2.3.4")],
+            &[
+                (
+                    "Authorization",
+                    "Bearer rate-limit-test-authentication-secret",
+                ),
+                ("X-Forwarded-For", "1.2.3.4"),
+            ],
             Some(peer),
         );
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
@@ -32449,7 +32474,13 @@ first body
         let req2 = make_request_with_peer_addr(
             Http1Method::Post,
             "/api/",
-            &[("X-Forwarded-For", "5.6.7.8")],
+            &[
+                (
+                    "Authorization",
+                    "Bearer rate-limit-test-authentication-secret",
+                ),
+                ("X-Forwarded-For", "5.6.7.8"),
+            ],
             Some(peer),
         );
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
@@ -32491,8 +32522,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32500,10 +32530,10 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(serde_json::json!({})), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger via wildcard endpoint bucket");
         assert_eq!(resp.status, 429);
@@ -32517,8 +32547,7 @@ first body
             http_rate_limit_tools_burst: 1,
             http_rate_limit_resources_per_minute: 1,
             http_rate_limit_resources_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32527,18 +32556,18 @@ first body
         let res_rpc = JsonRpcRequest::new("resources/list", None, 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req_tool1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_tool1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_tool1, &tool_rpc)).is_none());
 
-        let req_res1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_res1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_res1, &res_rpc)).is_none());
 
-        let req_tool2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_tool2 = authenticated_rate_limit_request(Some(peer));
         let tool_resp = block_on(state.check_rbac_and_rate_limit(&req_tool2, &tool_rpc))
             .expect("tool rate limit should trigger on second tool request");
         assert_eq!(tool_resp.status, 429);
 
-        let req_res2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_res2 = authenticated_rate_limit_request(Some(peer));
         let res_resp = block_on(state.check_rbac_and_rate_limit(&req_res2, &res_rpc))
             .expect("resource rate limit should trigger on second resource request");
         assert_eq!(res_resp.status, 429);
@@ -33104,8 +33133,7 @@ first body
             http_rate_limit_redis_url: Some("not-a-url".to_string()),
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -33113,10 +33141,10 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(params), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger via memory fallback");
         if resp.status != 429 {
@@ -33163,8 +33191,7 @@ first body
             http_rate_limit_redis_url: Some("redis://127.0.0.1:1/0".to_string()),
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let now = rate_limit_now();
@@ -33178,7 +33205,7 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(params), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
         assert!(
             !state
@@ -33190,7 +33217,7 @@ first body
             "Redis command failures must not disable memory fallback cleanup"
         );
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger via memory fallback");
         if resp.status != 429 {
@@ -33242,8 +33269,7 @@ first body
             http_rate_limit_redis_url: Some(redis_url.clone()),
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -33253,7 +33279,7 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(params), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
         // Assert the Redis key exists so we know the EVAL path ran (not memory fallback).
@@ -33264,7 +33290,7 @@ first body
         let tokens = block_on(redis.hget(&cx, &redis_key, "tokens")).expect("hget tokens");
         assert!(tokens.is_some(), "expected redis hash key to be created");
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger on second request");
         assert_eq!(resp.status, 429);
@@ -33713,8 +33739,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33730,18 +33755,18 @@ first body
             1,
         );
 
-        let req_a1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_a1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_a1, &tool_a_rpc)).is_none());
 
-        let req_b1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_b1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_b1, &tool_b_rpc)).is_none());
 
-        let req_a2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_a2 = authenticated_rate_limit_request(Some(peer));
         let resp_a = block_on(state.check_rbac_and_rate_limit(&req_a2, &tool_a_rpc))
             .expect("tool_a bucket should rate-limit on second request");
         assert_eq!(resp_a.status, 429);
 
-        let req_b2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_b2 = authenticated_rate_limit_request(Some(peer));
         let resp_b = block_on(state.check_rbac_and_rate_limit(&req_b2, &tool_b_rpc))
             .expect("tool_b bucket should rate-limit on second request");
         assert_eq!(resp_b.status, 429);
@@ -33754,8 +33779,7 @@ first body
             http_rate_limit_per_minute: 1,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33767,21 +33791,21 @@ first body
             2,
         );
 
-        let other_req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let other_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&other_req1, &other_rpc)).is_none());
 
-        let other_req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let other_req2 = authenticated_rate_limit_request(Some(peer));
         let other_resp = block_on(state.check_rbac_and_rate_limit(&other_req2, &other_rpc))
             .expect("other request bucket should rate-limit on second request");
         assert_eq!(other_resp.status, 429);
 
-        let tool_req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let tool_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&tool_req1, &tool_rpc)).is_none(),
             "tools bucket should remain independent from other requests"
         );
 
-        let tool_req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let tool_req2 = authenticated_rate_limit_request(Some(peer));
         let tool_resp = block_on(state.check_rbac_and_rate_limit(&tool_req2, &tool_rpc))
             .expect("tool bucket should rate-limit on second request");
         assert_eq!(tool_resp.status, 429);
@@ -33793,8 +33817,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33810,24 +33833,22 @@ first body
             2,
         );
 
-        let wildcard_req1 =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let wildcard_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&wildcard_req1, &wildcard_rpc)).is_none());
 
-        let wildcard_req2 =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let wildcard_req2 = authenticated_rate_limit_request(Some(peer));
         let wildcard_resp =
             block_on(state.check_rbac_and_rate_limit(&wildcard_req2, &wildcard_rpc))
                 .expect("wildcard endpoint should rate-limit on second request");
         assert_eq!(wildcard_resp.status, 429);
 
-        let named_req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let named_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&named_req1, &named_rpc)).is_none(),
             "named tools must not share wildcard endpoint bucket"
         );
 
-        let named_req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let named_req2 = authenticated_rate_limit_request(Some(peer));
         let named_resp = block_on(state.check_rbac_and_rate_limit(&named_req2, &named_rpc))
             .expect("named endpoint should rate-limit on second request");
         assert_eq!(named_resp.status, 429);
@@ -33839,8 +33860,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let json_rpc = JsonRpcRequest::new(
@@ -33849,10 +33869,10 @@ first body
             1,
         );
 
-        let req1 = make_request(Http1Method::Post, "/api/", &[]);
+        let req1 = authenticated_rate_limit_request(None);
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request(Http1Method::Post, "/api/", &[]);
+        let req2 = authenticated_rate_limit_request(None);
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("ip-unknown fallback bucket should rate-limit on second request");
         assert_eq!(resp.status, 429);
@@ -33950,8 +33970,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33961,10 +33980,10 @@ first body
             1,
         );
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("should be rate limited");
         assert_jsonrpc_error_response(
@@ -33982,8 +34001,7 @@ first body
             http_rate_limit_enabled: false,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33995,7 +34013,7 @@ first body
 
         // Even with rpm=1 burst=1, disabling rate limiting should allow all requests.
         for _ in 0..10 {
-            let req = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+            let req = authenticated_rate_limit_request(Some(peer));
             assert!(
                 block_on(state.check_rbac_and_rate_limit(&req, &json_rpc)).is_none(),
                 "rate limiting disabled should never block"
@@ -34114,8 +34132,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let json_rpc = JsonRpcRequest::new(
@@ -34128,28 +34145,24 @@ first body
         let peer_b = SocketAddr::from(([10, 0, 0, 2], 1234));
 
         // Each identity gets its own burst independently.
-        let office_network_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_a));
+        let office_network_request = authenticated_rate_limit_request(Some(peer_a));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&office_network_request, &json_rpc)).is_none()
         );
 
-        let home_wifi_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_b));
+        let home_wifi_request = authenticated_rate_limit_request(Some(peer_b));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&home_wifi_request, &json_rpc)).is_none(),
             "different IP should have independent rate limit bucket"
         );
 
         // Both should be exhausted now.
-        let office_retry_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_a));
+        let office_retry_request = authenticated_rate_limit_request(Some(peer_a));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&office_retry_request, &json_rpc)).is_some()
         );
 
-        let wifi_retry_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_b));
+        let wifi_retry_request = authenticated_rate_limit_request(Some(peer_b));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&wifi_retry_request, &json_rpc)).is_some()
         );
@@ -34219,8 +34232,7 @@ first body
             http_rate_limit_tools_burst: 100,
             http_rate_limit_resources_per_minute: 1,
             http_rate_limit_resources_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -34228,11 +34240,11 @@ first body
         let resource_rpc = JsonRpcRequest::new("resources/list", None, 1);
 
         // First resource request should pass.
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &resource_rpc)).is_none());
 
         // Second should fail (resources rpm=1, burst=1).
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &resource_rpc))
             .expect("resource rate limit should trigger");
         assert_eq!(resp.status, 429);
@@ -34243,7 +34255,7 @@ first body
             Some(serde_json::json!({ "name": "health_check", "arguments": {} })),
             2,
         );
-        let req3 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req3 = authenticated_rate_limit_request(Some(peer));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&req3, &tool_rpc)).is_none(),
             "tools should use separate config with higher limit"
