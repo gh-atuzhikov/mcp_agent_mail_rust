@@ -27,19 +27,17 @@ e2e_init_artifacts
 e2e_banner "JWT (HS256) E2E Test Suite"
 
 if ! command -v curl >/dev/null 2>&1; then
-    e2e_log "curl not found; skipping suite"
-    e2e_skip "curl required"
+    e2e_fail "curl required"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
     e2e_summary
-    exit 0
+    exit 1
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    e2e_log "python3 not found; skipping suite"
-    e2e_skip "python3 required"
+    e2e_fail "python3 required"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
     e2e_summary
-    exit 0
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -101,10 +99,14 @@ jwt_server_start() {
     local jwt_env_vars=(
         "HTTP_BEARER_TOKEN="
         "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0"
-        "HTTP_RBAC_ENABLED=0"
+        "HTTP_RBAC_ENABLED=1"
         "HTTP_RATE_LIMIT_ENABLED=0"
         "HTTP_JWT_ENABLED=1"
-        "HTTP_JWT_SECRET=e2e-secret"
+        "HTTP_JWT_SECRET=${JWT_SECRET}"
+        "HTTP_JWT_ISSUER=issuer-expected"
+        "HTTP_JWT_AUDIENCE=aud-expected"
+        "HTTP_JWT_ALGORITHMS=HS256"
+        "PROJECT_ALLOWED_ROOTS=${WORK}/project"
     )
 
     # Start server with base env vars plus any extras passed in
@@ -135,10 +137,13 @@ jwt_rpc_call() {
 WORK="$(e2e_mktemp "e2e_jwt")"
 DB_PATH="${WORK}/db.sqlite3"
 STORAGE_ROOT="${WORK}/storage_root"
-mkdir -p "${STORAGE_ROOT}"
+mkdir -p "${STORAGE_ROOT}" "${WORK}/project"
+JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+JWT_NOW="$(date +%s)"
+JWT_EXP=$((JWT_NOW + 1800))
 
 # ---------------------------------------------------------------------------
-# Run 1: base JWT secret (no aud/iss configured)
+# Run 1: base JWT secret with explicit issuer and audience
 # ---------------------------------------------------------------------------
 
 if ! jwt_server_start "base"; then
@@ -172,16 +177,16 @@ e2e_assert_contains "detail Unauthorized" "$(e2e_rpc_read_response "case3_malfor
 e2e_mark_case_end "case3_malformed_header"
 fail_fast_if_needed
 
-VALID_TOKEN="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer"}')"
+VALID_TOKEN="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":\"aud-expected\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
 e2e_save_artifact "token_valid_meta.json" "$(token_meta_json "$VALID_TOKEN")"
 
-BAD_SIG_TOKEN="$(make_jwt_hs256 "wrong-secret" '{"sub":"user-123","role":"writer"}')"
+BAD_SIG_TOKEN="$(make_jwt_hs256 "wrong-secret" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":\"aud-expected\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
 e2e_save_artifact "token_bad_sig_meta.json" "$(token_meta_json "$BAD_SIG_TOKEN")"
 
-EXPIRED_TOKEN="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","exp":1}')"
+EXPIRED_TOKEN="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":\"aud-expected\",\"iat\":$((JWT_NOW - 3600)),\"exp\":$((JWT_NOW - 1800))}")"
 e2e_save_artifact "token_expired_meta.json" "$(token_meta_json "$EXPIRED_TOKEN")"
 
-FUTURE_NBF_TOKEN="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","nbf":4102444800}')"
+FUTURE_NBF_TOKEN="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":\"aud-expected\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP},\"nbf\":4102444800}")"
 e2e_save_artifact "token_future_nbf_meta.json" "$(token_meta_json "$FUTURE_NBF_TOKEN")"
 
 e2e_case_banner "Invalid signature -> 401"
@@ -229,8 +234,8 @@ if ! jwt_server_start "aud" "HTTP_JWT_AUDIENCE=aud-expected"; then
     exit 1
 fi
 trap 'e2e_stop_server || true' EXIT
-AUD_OK="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","aud":"aud-expected"}')"
-AUD_BAD="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","aud":"aud-wrong"}')"
+AUD_OK="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":\"aud-expected\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
+AUD_BAD="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":\"aud-wrong\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
 e2e_save_artifact "token_aud_ok_meta.json" "$(token_meta_json "$AUD_OK")"
 e2e_save_artifact "token_aud_bad_meta.json" "$(token_meta_json "$AUD_BAD")"
 
@@ -263,8 +268,8 @@ if ! jwt_server_start "iss" "HTTP_JWT_ISSUER=issuer-expected"; then
     exit 1
 fi
 trap 'e2e_stop_server || true' EXIT
-ISS_OK="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","iss":"issuer-expected"}')"
-ISS_BAD="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","iss":"issuer-wrong"}')"
+ISS_OK="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":\"aud-expected\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
+ISS_BAD="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-wrong\",\"aud\":\"aud-expected\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
 e2e_save_artifact "token_iss_ok_meta.json" "$(token_meta_json "$ISS_OK")"
 e2e_save_artifact "token_iss_bad_meta.json" "$(token_meta_json "$ISS_BAD")"
 
@@ -299,21 +304,14 @@ fi
 trap 'e2e_stop_server || true' EXIT
 
 # Token with iat set to year 2100 (future issued-at)
-FUTURE_IAT_TOKEN="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","iat":4102444800}')"
+FUTURE_IAT_TOKEN="$(make_jwt_hs256 "${JWT_SECRET}" '{"sub":"user-123","role":"writer","iss":"issuer-expected","aud":"aud-expected","iat":4102444800,"exp":4102446600}')"
 e2e_save_artifact "token_future_iat_meta.json" "$(token_meta_json "$FUTURE_IAT_TOKEN")"
 
-e2e_case_banner "Future iat (issued-at year 2100) -> behavior documented"
+e2e_case_banner "Future iat (issued-at year 2100) -> 401"
 e2e_mark_case_start "case12_future_iat"
 jwt_rpc_call "case12_future_iat" "Authorization: Bearer ${FUTURE_IAT_TOKEN}"
-# Note: jsonwebtoken crate does NOT validate iat by default.
-# The server MAY accept this token. We document actual behavior.
 IAT_STATUS="$(e2e_rpc_read_status "case12_future_iat")"
-if [ "$IAT_STATUS" = "401" ]; then
-    e2e_pass "Future iat correctly rejected (401)"
-else
-    # Document that future iat is allowed (default jsonwebtoken behavior)
-    e2e_skip "Future iat allowed (status=$IAT_STATUS) - jsonwebtoken default behavior"
-fi
+e2e_assert_eq "Future iat correctly rejected" "401" "${IAT_STATUS}"
 e2e_mark_case_end "case12_future_iat"
 fail_fast_if_needed
 
@@ -332,23 +330,18 @@ fi
 trap 'e2e_stop_server || true' EXIT
 
 # Token with audience as JSON array containing the expected value
-MULTI_AUD_OK="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","aud":["aud-expected","aud-other"]}')"
+MULTI_AUD_OK="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":[\"aud-expected\",\"aud-other\"],\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
 e2e_save_artifact "token_multi_aud_ok_meta.json" "$(token_meta_json "$MULTI_AUD_OK")"
 
 # Token with audience as JSON array NOT containing the expected value
-MULTI_AUD_BAD="$(make_jwt_hs256 "e2e-secret" '{"sub":"user-123","role":"writer","aud":["aud-wrong","aud-other"]}')"
+MULTI_AUD_BAD="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"issuer-expected\",\"aud\":[\"aud-wrong\",\"aud-other\"],\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
 e2e_save_artifact "token_multi_aud_bad_meta.json" "$(token_meta_json "$MULTI_AUD_BAD")"
 
 e2e_case_banner "Multi-audience array containing expected -> 200"
 e2e_mark_case_start "case13_multi_aud_ok"
 jwt_rpc_call "case13_multi_aud_ok" "Authorization: Bearer ${MULTI_AUD_OK}"
 MULTI_AUD_OK_STATUS="$(e2e_rpc_read_status "case13_multi_aud_ok")"
-if [ "$MULTI_AUD_OK_STATUS" = "200" ]; then
-    e2e_pass "Multi-audience array with match -> 200"
-else
-    # Document actual behavior if different
-    e2e_skip "Multi-audience array behavior: status=$MULTI_AUD_OK_STATUS"
-fi
+e2e_assert_eq "Multi-audience array with match" "200" "${MULTI_AUD_OK_STATUS}"
 e2e_mark_case_end "case13_multi_aud_ok"
 fail_fast_if_needed
 
@@ -376,14 +369,15 @@ trap 'e2e_stop_server || true' EXIT
 
 # Token with algorithm "none" (should be rejected)
 NONE_ALG_TOKEN="$(python3 - <<'PY'
-import base64, json
+import base64, json, time
 
 def b64url(data: bytes) -> bytes:
     return base64.urlsafe_b64encode(data).rstrip(b"=")
 
 # Create JWT with alg: none (no signature)
 header = {"alg":"none","typ":"JWT"}
-payload = {"sub":"user-123","role":"writer"}
+now = int(time.time())
+payload = {"sub":"user-123","role":"writer","iss":"issuer-expected","aud":"aud-expected","iat":now,"exp":now+1800}
 header_b64 = b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
 payload_b64 = b64url(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
 # alg:none means no signature segment
