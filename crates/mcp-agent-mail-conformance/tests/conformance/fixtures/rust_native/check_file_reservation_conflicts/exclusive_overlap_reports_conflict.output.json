@@ -5,7 +5,7 @@
       "path": "src/lib.rs",
       "holders": [
         {
-          "agent": "StoneOwl",
+          "agent": "SilverOwl",
           "path_pattern": "src/**",
           "exclusive": true,
           "expires_ts": "__EXPIRES_TS__"
