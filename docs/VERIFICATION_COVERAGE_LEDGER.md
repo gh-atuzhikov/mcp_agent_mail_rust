@@ -153,6 +153,18 @@ assertions and the one-second p95 gate are unchanged. This admits successful
 bounded critical requests and rejects exhausted requests; it is an oracle
 correction, not a performance win. Its native execution remains pending.
 
+Foreign semantic and lexical mailbox fixtures now retain independent archive
+roots instead of asking a new database to adopt another mailbox's recovery
+checkpoint. A live-reader fixture materializes its private archive before
+retaining the filesystem-authority cache key. Foreign-source rejection,
+lexical syntax, privacy, freshness and exact engine-identity assertions remain.
+The pinned engine's PASSIVE checkpoint can report zero busy while publishing
+zero frames; its fixture now requires that precise incomplete result and still
+checks drain latency, backoff, held rows and no reset before commit. Production
+reset gates are unchanged. The unresolved writer-storm timeout retains its
+240-second watchdog; CI enables its existing phase trace to distinguish slow
+contention from a blocked phase, without changing the workload or retry policy.
+
 Legacy optional console/TUI, archive and API-parity shell adapters still contain
 startup fixtures that the hardened server rejects. Their non-strict adapter
 results or missing terminal-tool skips cannot qualify those live surfaces.
