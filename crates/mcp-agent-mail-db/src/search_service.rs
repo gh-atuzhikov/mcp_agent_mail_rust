@@ -11874,7 +11874,13 @@ mod tests {
                     let response = execute_search(&cx, &pool, &query, &SearchOptions::default())
                         .await
                         .into_result()
-                        .unwrap();
+                        .unwrap_or_else(|error| {
+                            let plan = plan_search(&query);
+                            panic!(
+                                "scope search failed: doc_kind={doc_kind:?} allowed={allowed} scope={:?} sql={:?} params={:?} error={error:?}",
+                                query.scope, plan.sql, plan.params,
+                            );
+                        });
                     assert_eq!(!response.results.is_empty(), allowed, "{doc_kind:?}");
                     assert_eq!(response.sql_row_count > 0, allowed, "{doc_kind:?}");
                 }
@@ -11892,6 +11898,7 @@ mod tests {
             let (_root, pool, _) = query_hint_mailbox(&cx).await;
             let options = SearchOptions::default();
             let unscoped = SearchQuery {
+                text: "commonmail".to_string(),
                 ranking: RankingMode::Recency,
                 ..Default::default()
             };
@@ -11905,7 +11912,7 @@ mod tests {
                 &cx,
                 &pool,
                 &SearchQuery {
-                    text: "project:no-such-hint-project".to_string(),
+                    text: "project:no-such-hint-project commonmail".to_string(),
                     ..unscoped
                 },
                 &options,

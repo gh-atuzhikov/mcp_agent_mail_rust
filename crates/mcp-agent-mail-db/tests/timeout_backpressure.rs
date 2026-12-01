@@ -791,11 +791,8 @@ fn search_with_cost_quota_budget() {
             )
             .await
             {
-                Outcome::Err(mcp_agent_mail_db::DbError::Sqlite(message)) => {
-                    assert!(
-                        message.contains("acquire timeout: budget deadline reached"),
-                        "expected deadline admission failure, got: {message}"
-                    );
+                Outcome::Cancelled(reason) => {
+                    assert_eq!(reason.kind, asupersync::CancelKind::Deadline);
                 }
                 other => panic!("expired deadline search must be refused: {other:?}"),
             }
