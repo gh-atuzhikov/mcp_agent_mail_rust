@@ -44,7 +44,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     steps:
@@ -70,6 +74,11 @@ jobs:
       - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           cache-on-failure: true
+
+      - name: Verify native host matches the reviewed platform
+        env:
+          REVIEWED_TARGET: ${{ matrix.target }}
+        run: rustc -vV | grep -Fx "host: $REVIEWED_TARGET"
 
       - name: Verify transitive curve backend containment
         if: runner.os == 'Linux'
