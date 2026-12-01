@@ -11894,7 +11894,14 @@ fn ensure_dir(dir: &Path) -> std::io::Result<()> {
             ),
         ));
     }
-    fs::create_dir_all(dir)?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
     {
         let mut cache = DIR_CACHE
             .lock()
@@ -12277,13 +12284,20 @@ fn ensure_repo(root: &Path, config: &Config) -> Result<bool> {
         return Ok(false);
     }
 
-    // Initialize new repository
-    let repo = Repository::init(root)?;
+    // Keep newly initialized Git history inside a private directory hierarchy.
+    // Existing archives are inspected by doctor, never recursively chmodded here.
+    let mut options = git2::RepositoryInitOptions::new();
+    options.bare(false);
+    #[cfg(unix)]
+    options.mode(git2::RepositoryInitMode::from_bits_retain(0o700));
+    let repo = Repository::init_opts(root, &options)?;
 
     // Configure gpgsign = false
     {
         let mut repo_config = repo.config()?;
         let _ = repo_config.set_bool("commit.gpgsign", false);
+        #[cfg(unix)]
+        repo_config.set_str("core.sharedRepository", "0600")?;
     }
 
     // Apply archive-specific gc/maintenance tuning.
@@ -16356,9 +16370,7 @@ pub fn emit_notification_signal(
         return SignalEmitOutcome::InvalidTarget;
     };
     let parent = signal_path.parent().unwrap_or(Path::new("."));
-    if path_existing_prefix_has_symlink(parent).unwrap_or(true)
-        || fs::create_dir_all(parent).is_err()
-    {
+    if path_existing_prefix_has_symlink(parent).unwrap_or(true) || ensure_dir(parent).is_err() {
         return SignalEmitOutcome::WriteFailed;
     }
     let Ok(_guard) = lock_notification_signal(&signal_path, SIGNAL_EMIT_LOCK_WAIT) else {
@@ -18844,10 +18856,7 @@ fn reclaim_index_sync_lock_with_owner(repo_root: &Path, owner_file: fs::File) ->
 }
 
 fn create_index_lock(path: &Path) -> std::io::Result<fs::File> {
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    mcp_agent_mail_core::disk::create_new_private_file_no_follow(path)
 }
 
 fn write_index_sync_lock_witness(
@@ -19682,7 +19691,7 @@ fn archive_append_open_options() -> fs::OpenOptions {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options
-            .mode(0o644)
+            .mode(0o600)
             .custom_flags(nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW);
     }
     options
@@ -20034,10 +20043,7 @@ fn stage_atomic_write_unsynced(path: &Path, data: &[u8]) -> Result<(PathBuf, fs:
         let tmp_path = atomic_write_tmp_path(parent, path, seq);
 
         let result: std::io::Result<fs::File> = (|| {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
+            let mut f = mcp_agent_mail_core::disk::create_new_private_file_no_follow(&tmp_path)?;
             f.write_all(data)?;
             Ok(f)
         })();
@@ -20670,6 +20676,106 @@ mod tests {
             storage_root: root.to_path_buf(),
             ..Config::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_archive_content_is_private_with_permissive_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const CHILD: &str = "AM_PRIVATE_ARCHIVE_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new("sh")
+                .arg("-c")
+                .arg("umask 022; exec \"$@\"")
+                .arg("archive-permission-test")
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::new_archive_content_is_private_with_permissive_umask",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated umask test failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("mailbox");
+        let config = test_config(&root);
+        let archive = ensure_archive(&config, "private-project").unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for dir in [
+            root.clone(),
+            root.join("projects"),
+            archive.root.clone(),
+            root.join(".git"),
+            root.join(".git/objects"),
+        ] {
+            assert_eq!(mode(&dir), 0o700, "{}", dir.display());
+        }
+        let content = archive.root.join("messages/2026/11/private.md");
+        write_text(&content, "private body", false).unwrap();
+        assert_eq!(mode(&content), 0o600);
+        assert_eq!(mode(content.parent().unwrap()), 0o700);
+
+        let (staged_path, staged) =
+            stage_atomic_write_unsynced(&archive.root.join("pending.json"), b"private").unwrap();
+        assert_eq!(
+            staged.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(mode(&staged_path), 0o600);
+        let append_path = archive.root.join("attachments/_audit/private.log");
+        drop(create_new_archive_append_file(&append_path).unwrap());
+        assert_eq!(mode(&append_path), 0o600);
+        let lock_path = root.join(".git/private-test.lock");
+        drop(create_index_lock(&lock_path).unwrap());
+        assert_eq!(mode(&lock_path), 0o600);
+        assert_eq!(
+            Repository::open(&root)
+                .unwrap()
+                .config()
+                .unwrap()
+                .get_string("core.sharedRepository")
+                .unwrap(),
+            "0600"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_creation_preserves_existing_permissions_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = TempDir::new().unwrap();
+        let existing = tmp.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir(&existing.join("new/private")).unwrap();
+        assert_eq!(
+            fs::metadata(&existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(existing.join("new/private"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let link = tmp.path().join("alias");
+        symlink(&existing, &link).unwrap();
+        assert!(ensure_dir(&link.join("must-not-exist")).is_err());
+        assert!(!existing.join("must-not-exist").exists());
     }
 
     fn block_on<F, Fut, T>(f: F) -> T

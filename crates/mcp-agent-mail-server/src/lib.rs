@@ -43080,6 +43080,7 @@ first body
             None,
             None,
             Some(false),
+            None,
         ))
         .expect("real registration generates an agent name");
         let agent: serde_json::Value = serde_json::from_str(&registration).unwrap();

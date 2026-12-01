@@ -26,9 +26,9 @@
 //!   `SESSION_IDENTITY_MISMATCH` unless the call presents that agent's
 //!   registration token. `register_agent` of
 //!   another existing agent is refused too, so its profile and token are not
-//!   rewritten. A session that holds no identity in the project keeps the
-//!   trusted-local behavior, unless its last binding there was evicted by the
-//!   session's capacity limit. Automatic eviction withdraws proof, never the
+//!   rewritten. A session that holds no identity in the project has no actor
+//!   authority until it creates an identity or presents a registration token.
+//!   Automatic eviction withdraws proof, never the
 //!   project's identity restriction.
 //!   Rebinding a reused numeric id in a different project follows the same
 //!   rule when it displaces the old project's last proof.
@@ -138,18 +138,6 @@ impl SessionIdentityState {
 
     fn eviction_restricts(&self, project_id: i64) -> bool {
         self.eviction_history_saturated || self.evicted_projects.contains(&project_id)
-    }
-
-    fn permits_unresolved_actor(&self, project_id: Option<i64>) -> bool {
-        !self.eviction_history_saturated
-            && !self
-                .evicted_projects
-                .iter()
-                .any(|project| project_id.is_none_or(|id| *project == id))
-            && !self
-                .held
-                .iter()
-                .any(|binding| project_id.is_none_or(|id| binding.project_id == id))
     }
 }
 
@@ -306,10 +294,14 @@ impl ActorAuthorizationSnapshot {
         Ok(Self { state })
     }
 
-    /// Before resolving the project, any binding or eviction could constrain
-    /// the call. Unknown actors never receive proof from eviction history.
-    pub(crate) fn permits_unresolved_actor(&self, project_id: Option<i64>) -> bool {
-        self.state.permits_unresolved_actor(project_id)
+    /// An unresolved actor cannot be compared with a canonical incarnation.
+    /// Do not queue an intent on the basis of an empty session or project.
+    #[allow(
+        clippy::unused_self,
+        reason = "unresolved actors never establish identity proof"
+    )]
+    pub(crate) const fn permits_unresolved_actor(&self, _project_id: Option<i64>) -> bool {
+        false
     }
 
     pub(crate) fn authorize(
@@ -354,9 +346,7 @@ fn authorize_actor_from_state(
         .iter()
         .filter(|binding| binding.project_id == agent.project_id)
         .collect();
-    if (held.is_empty() && !state.eviction_restricts(agent.project_id))
-        || held.iter().any(|binding| binding.matches_agent(agent))
-    {
+    if held.iter().any(|binding| binding.matches_agent(agent)) {
         return Ok(());
     }
     let names: Vec<&str> = held
@@ -365,14 +355,15 @@ fn authorize_actor_from_state(
         .collect();
     let restriction = if state.eviction_history_saturated {
         "eviction_history_saturated"
-    } else if names.is_empty() {
+    } else if names.is_empty() && state.eviction_restricts(agent.project_id) {
         "binding_evicted"
+    } else if names.is_empty() {
+        "unbound_session"
     } else {
         "bound_to_other_agent"
     };
     let explanation = if names.is_empty() {
-        "This MCP session lost identity proof through automatic binding removal; its project restrictions remain"
-            .to_string()
+        "This MCP session holds no identity proof for this agent".to_string()
     } else {
         format!(
             "This MCP session holds the identity of {} in this project",
@@ -628,9 +619,7 @@ mod tests {
                 assert!(authorize_actor(&ctx, &other, true, "read inbox").is_ok());
             }
             assert!(authorize_actor(&ctx, &own, false, "read inbox").is_ok());
-            // This policy still permits genuinely unbound projects; permission
-            // through that fallback is not a canonical binding match.
-            assert!(authorize_actor(&ctx, &agent(2, 20, "RedStone"), false, "read").is_ok());
+            assert!(authorize_actor(&ctx, &agent(2, 20, "RedStone"), false, "read").is_err());
             assert!(!holds(&ctx, &agent(1, 20, "BlueLake")));
             unbind(&ctx, 1);
             assert!(
@@ -837,7 +826,7 @@ mod tests {
             let authorization = ActorAuthorizationSnapshot::capture(&ctx).expect("live snapshot");
             assert!(!authorization.permits_unresolved_actor(None));
             assert!(!authorization.permits_unresolved_actor(Some(10)));
-            assert!(authorization.permits_unresolved_actor(Some(20)));
+            assert!(!authorization.permits_unresolved_actor(Some(20)));
             unbind(&ctx, 1);
             assert_eq!(session_bindings(&ctx), Vec::<SessionBinding>::new());
             authorization
@@ -869,8 +858,12 @@ mod tests {
             let other = agent(2, 10, "RedStone");
             let elsewhere = agent(3, 20, "GreenCastle");
 
-            // Unbound: trusted-local behavior.
-            assert!(authorize_actor(&ctx, &other, false, "send messages").is_ok());
+            let unbound = authorize_actor(&ctx, &other, false, "send messages")
+                .expect_err("a fresh session has no identity authority");
+            assert_eq!(
+                unbound.data.unwrap()["error"]["data"]["restriction"],
+                "unbound_session"
+            );
 
             bind(&ctx, 10, 1, "BlueLake");
             assert!(holds(&ctx, &own));
@@ -886,24 +879,25 @@ mod tests {
                 "the agent's own token always authorizes"
             );
             assert!(
-                authorize_actor(&ctx, &elsewhere, false, "send messages").is_ok(),
-                "no identity held in that project"
+                authorize_actor(&ctx, &elsewhere, false, "send messages").is_err(),
+                "an unrelated project does not grant identity ownership"
             );
 
             unbind(&ctx, 1);
             assert!(!holds(&ctx, &own));
-            assert!(authorize_actor(&ctx, &other, false, "send messages").is_ok());
+            assert!(authorize_actor(&ctx, &other, false, "send messages").is_err());
         });
     }
 
     #[test]
-    fn disabled_feature_never_binds_or_refuses() {
+    fn disabled_feature_requires_explicit_token_authority() {
         with_feature(false, || {
             let ctx = session_ctx();
             bind(&ctx, 10, 1, "BlueLake");
             assert!(!holds(&ctx, &agent(1, 10, "BlueLake")));
             assert_eq!(identity_state(&ctx), SessionIdentityState::default());
-            assert!(authorize_actor(&ctx, &agent(2, 10, "RedStone"), false, "send").is_ok());
+            assert!(authorize_actor(&ctx, &agent(2, 10, "RedStone"), false, "send").is_err());
+            assert!(authorize_actor(&ctx, &agent(2, 10, "RedStone"), true, "send").is_ok());
         });
     }
 
@@ -957,7 +951,7 @@ mod tests {
             assert!(!snapshot.permits_unresolved_actor(None));
             assert!(!snapshot.permits_unresolved_actor(Some(10)));
             assert!(!snapshot.permits_unresolved_actor(Some(20)));
-            assert!(snapshot.permits_unresolved_actor(Some(30)));
+            assert!(!snapshot.permits_unresolved_actor(Some(30)));
             assert!(
                 snapshot
                     .authorize(&ctx, &agent(1, 10, "BlueLake"), "ack")
@@ -980,7 +974,7 @@ mod tests {
             let snapshot = ActorAuthorizationSnapshot::capture(&ctx).unwrap();
             assert!(!snapshot.permits_unresolved_actor(None));
             assert!(!snapshot.permits_unresolved_actor(Some(10)));
-            assert!(snapshot.permits_unresolved_actor(Some(20)));
+            assert!(!snapshot.permits_unresolved_actor(Some(20)));
             assert!(authorize_actor(&ctx, &agent(999, 10, "GreenCastle"), false, "read").is_err());
             assert!(
                 authorize_actor(

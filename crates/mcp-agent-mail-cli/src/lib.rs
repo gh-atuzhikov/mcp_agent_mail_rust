@@ -24892,6 +24892,10 @@ const DEFAULT_SELF_UPDATE_API_URL: &str =
 const DEFAULT_SELF_UPDATE_RELEASES_BASE_URL: &str =
     "https://github.com/Dicklesworthstone/mcp_agent_mail_rust/releases/download";
 
+const PINNED_FORK_BUILDS_ONLY: bool = true;
+const PINNED_FORK_UPDATE_REFUSAL: &str =
+    "Self-update is disabled in this fork. Install a reviewed, pinned fork source build.";
+
 fn self_update_api_url() -> String {
     std::env::var("AM_SELF_UPDATE_API_URL")
         .ok()
@@ -24910,6 +24914,11 @@ fn self_update_releases_base_url() -> String {
 
 /// Check for updates against the GitHub releases API.
 fn check_for_update() -> UpdateCheckResult {
+    if PINNED_FORK_BUILDS_ONLY {
+        return UpdateCheckResult::CheckFailed {
+            reason: PINNED_FORK_UPDATE_REFUSAL.to_string(),
+        };
+    }
     let current = env!("CARGO_PKG_VERSION");
 
     // Respect NO_UPDATE_CHECK
@@ -26185,6 +26194,9 @@ fn refuse_symlink_replacement_target(target_path: &Path) -> Result<(), String> {
 ///
 /// Supports `--force` (reinstall current version) and `--version X` (specific version).
 fn handle_self_update_full(force: bool, target_version: Option<String>) -> CliResult<()> {
+    if PINNED_FORK_BUILDS_ONLY {
+        return Err(CliError::Other(PINNED_FORK_UPDATE_REFUSAL.to_string()));
+    }
     let current = env!("CARGO_PKG_VERSION");
 
     let version_to_install = if let Some(ref v) = target_version {
@@ -42102,6 +42114,7 @@ fn build_server_register_agent_arguments(
     name: Option<&str>,
     task: Option<&str>,
     attachments_policy: &str,
+    registration_token: Option<&str>,
 ) -> serde_json::Value {
     let mut arguments = serde_json::Map::from_iter([
         ("project_key".to_string(), serde_json::json!(project_key)),
@@ -42122,6 +42135,9 @@ fn build_server_register_agent_arguments(
     }
     if let Some(task) = task {
         arguments.insert("task_description".to_string(), serde_json::json!(task));
+    }
+    if let Some(token) = registration_token {
+        arguments.insert("registration_token".to_string(), serde_json::json!(token));
     }
     serde_json::Value::Object(arguments)
 }
@@ -42218,6 +42234,7 @@ fn build_server_macro_start_session_arguments(
     reserve_reason: Option<&str>,
     reserve_ttl: i64,
     inbox_limit: usize,
+    registration_token: Option<&str>,
 ) -> serde_json::Value {
     let mut arguments = serde_json::Map::from_iter([
         ("human_key".to_string(), serde_json::json!(human_key)),
@@ -42230,6 +42247,9 @@ fn build_server_macro_start_session_arguments(
     }
     if let Some(task) = task {
         arguments.insert("task_description".to_string(), serde_json::json!(task));
+    }
+    if let Some(token) = registration_token {
+        arguments.insert("registration_token".to_string(), serde_json::json!(token));
     }
     if !reserve_paths.is_empty() {
         arguments.insert(
@@ -42514,6 +42534,9 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             if model.is_empty() {
                 return Err(CliError::InvalidArgument("model cannot be empty".into()));
             }
+            let registration_token = name.as_deref().and_then(|agent_name| {
+                load_sender_identity_token(&server_config, &project_key, agent_name)
+            });
 
             match try_call_server_tool(
                 &server_url,
@@ -42526,6 +42549,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                     name.as_deref(),
                     task.as_deref(),
                     &attachments_policy,
+                    registration_token.as_deref(),
                 ),
             )
             .await
@@ -42571,7 +42595,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             // Preserve CLI slug/human-key resolution and absolute-path creation,
             // then use the native tool for token rotation and archived identity.
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
-            let mcp_ctx = McpContext::new(cx, 1);
+            let mcp_ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
             // Absolute-path registration may have just created this project;
             // persist its canonical archive metadata as the session macro does.
             mcp_agent_mail_tools::identity::ensure_project(&mcp_ctx, proj.human_key.clone(), None)
@@ -42590,6 +42614,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 None,
                 None,
                 Some(true),
+                registration_token,
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -44010,6 +44035,9 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             let model = parse_cli_macro_required_text("macros start-session", "model", model)?;
             let agent_name = normalize_cli_macro_optional_agent_name(agent_name)?;
             let inbox_limit = parse_cli_macro_inbox_limit("macros start-session", inbox_limit)?;
+            let registration_token = agent_name
+                .as_deref()
+                .and_then(|name| load_sender_identity_token(&server_config, &human_key, name));
 
             match try_call_server_tool(
                 &server_url,
@@ -44025,6 +44053,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     reserve_reason.as_deref(),
                     reserve_ttl,
                     inbox_limit,
+                    registration_token.as_deref(),
                 ),
             )
             .await
@@ -44065,7 +44094,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             let cx = asupersync::Cx::current().ok_or_else(|| {
                 CliError::Other("macros start-session requires an active async context".into())
             })?;
-            let ctx = McpContext::new(cx, 1);
+            let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
             let result = mcp_agent_mail_tools::macros::macro_start_session(
                 &ctx,
                 human_key.clone(),
@@ -44083,6 +44112,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 None,
                 None,
                 None,
+                registration_token,
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -44130,6 +44160,9 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     })?;
                 (program, model, Some(name))
             };
+            let registration_token = agent_name
+                .as_deref()
+                .and_then(|name| load_sender_identity_token(&server_config, &project_key, name));
             if let Some(payload) = call_contacts_tool_via_server(
                 &server_url,
                 bearer.as_deref(),
@@ -44149,6 +44182,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     "include_inbox_bodies": inbox_bodies,
                     "llm_mode": false,
                     "inbox_limit": inbox_limit,
+                    "registration_token": registration_token,
                 }),
             )
             .await?
@@ -44170,7 +44204,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             )?;
             let cx = asupersync::Cx::current()
                 .ok_or_else(|| CliError::Other("macro runtime did not install a context".into()))?;
-            let ctx = McpContext::new(cx, 1);
+            let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
             let result = mcp_agent_mail_tools::macros::macro_prepare_thread(
                 &ctx,
                 project_key.clone(),
@@ -44188,6 +44222,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     CliError::InvalidArgument("inbox limit exceeds supported range".into())
                 })?),
                 None,
+                registration_token,
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -45380,9 +45415,16 @@ mod mail_server_cli_bridge_tests {
             Some("BlueLake"),
             Some("Coordination"),
             "auto",
+            Some("retained-registration-proof"),
         );
 
         let object = args.as_object().expect("object arguments");
+        assert_eq!(
+            object
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str),
+            Some("retained-registration-proof")
+        );
         assert_eq!(
             object
                 .get("project_key")
@@ -45482,9 +45524,16 @@ mod mail_server_cli_bridge_tests {
             Some("br-123"),
             7200,
             20,
+            Some("retained-registration-proof"),
         );
 
         let object = args.as_object().expect("object arguments");
+        assert_eq!(
+            object
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str),
+            Some("retained-registration-proof")
+        );
         assert_eq!(
             object.get("human_key").and_then(serde_json::Value::as_str),
             Some("/tmp/project")
@@ -45534,12 +45583,14 @@ mod mail_server_cli_bridge_tests {
             None,
             3600,
             10,
+            None,
         );
 
         let object = args.as_object().expect("object arguments");
         assert!(!object.contains_key("file_reservation_paths"));
         assert!(!object.contains_key("file_reservation_ttl_seconds"));
         assert!(!object.contains_key("file_reservation_reason"));
+        assert!(!object.contains_key("registration_token"));
         // No --agent-name: the server picks (pane reuse or a collision-free
         // fresh name), so nothing may be sent in its place.
         assert!(!object.contains_key("agent_name"));
@@ -108364,6 +108415,23 @@ fn clap_parses_self_update_version() {
         }
         _ => panic!("expected SelfUpdate"),
     }
+}
+
+#[test]
+fn fork_self_update_refuses_all_replacement_modes() {
+    for (force, version) in [
+        (false, None),
+        (true, None),
+        (false, Some("0.3.41".to_string())),
+    ] {
+        let error = handle_self_update_full(force, version)
+            .expect_err("fork binaries require a reviewed pinned source build");
+        assert!(error.to_string().contains(PINNED_FORK_UPDATE_REFUSAL));
+    }
+    assert!(matches!(
+        check_for_update(),
+        UpdateCheckResult::CheckFailed { reason } if reason == PINNED_FORK_UPDATE_REFUSAL
+    ));
 }
 
 #[test]

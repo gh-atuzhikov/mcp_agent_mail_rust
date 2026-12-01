@@ -255,6 +255,7 @@ fn send_message_null_auto_contact_contract() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect("register_agent");
@@ -432,6 +433,7 @@ async fn register_credential_fixture(ctx: &McpContext, project: &str, name: &str
             None,
             None,
             Some(true),
+            None,
         )
         .await
         .unwrap(),

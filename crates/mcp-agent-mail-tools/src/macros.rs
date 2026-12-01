@@ -147,6 +147,7 @@ fn parse_macro_inbox_limit(inbox_limit: Option<i32>) -> McpResult<i32> {
 /// - `file_reservation_reason`: Reason for reservations
 /// - `file_reservation_ttl_seconds`: TTL for reservations
 /// - `inbox_limit`: Max inbox messages to fetch
+/// - `registration_token`: Current credential when resuming an existing identity
 ///
 /// # Conformance
 /// Python-parity.
@@ -173,6 +174,7 @@ pub async fn macro_start_session(
     // header and ignores any body value. Ignored when `pane_id` is absent.
     tmux_socket_path: Option<String>,
     registration_proof: Option<String>,
+    registration_token: Option<String>,
 ) -> McpResult<String> {
     let tmux_socket_path =
         crate::identity::validated_tmux_socket_path(tmux_socket_path.as_deref())?;
@@ -230,6 +232,7 @@ pub async fn macro_start_session(
         tmux_socket_path,
         registration_proof,
         None,
+        registration_token,
     )
     .await?;
     let agent: AgentResponse = parse_json(agent_json, "agent")?;
@@ -320,6 +323,7 @@ pub async fn macro_start_session(
 /// - `llm_mode`: Use LLM for summary refinement
 /// - `llm_model`: Override LLM model
 /// - `inbox_limit`: Max inbox messages
+/// - `registration_token`: Current credential when resuming an existing identity
 ///
 /// # Conformance
 /// Python-parity.
@@ -342,6 +346,7 @@ pub async fn macro_prepare_thread(
     llm_model: Option<String>,
     inbox_limit: Option<i32>,
     registration_proof: Option<String>,
+    registration_token: Option<String>,
 ) -> McpResult<String> {
     let thread_id_trimmed = thread_id.trim();
     if thread_id_trimmed.is_empty() {
@@ -403,6 +408,7 @@ pub async fn macro_prepare_thread(
             None,
             None,
             registration_proof,
+            registration_token,
             crate::identity::TokenPolicy::KeepExisting,
         )
         .await?;
@@ -416,6 +422,19 @@ pub async fn macro_prepare_thread(
                 serde_json::json!({ "field": "agent_name" }),
             )
         })?;
+        let pool = get_db_pool_for_request(ctx)?;
+        let actor = db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::get_agent(ctx.cx(), &pool, project_id, &agent_name).await,
+        )?;
+        let actor = crate::identity::refresh_credential_agent(ctx, &pool, &actor).await?;
+        if crate::identity::authorize_agent_registration(
+            ctx,
+            &actor,
+            registration_token.as_deref(),
+        )? {
+            crate::session_identity::bind(ctx, &actor);
+        }
+        drop(pool);
         let whois_json =
             crate::identity::whois(ctx, project.human_key.clone(), agent_name, None, None).await?;
         let whois: WhoisResponse = parse_json(whois_json, "agent")?;

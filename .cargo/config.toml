@@ -33,6 +33,12 @@ linker = "aarch64-linux-gnu-gcc"
 # Native Build Configuration
 # ──────────────────────────────────────────────────────────────────────────────
 
+[target.'cfg(target_arch = "x86_64")']
+# RUSTSEC-2026-0620: the transitive curve25519-dalek 4.x family has no fixed
+# compatible release. Its documented serial backend avoids the affected
+# AVX-512 arithmetic even on AVX-512 hosts and with native CPU tuning.
+rustflags = ["--cfg", "curve25519_dalek_backend=\"serial\""]
+
 [build]
 # The experimental parallel front-end (-Z threads=4, enabled 5d8bd0a6) reliably
 # DEADLOCKS rustc nightly-2026-08-25 while compiling the mcp-agent-mail binary

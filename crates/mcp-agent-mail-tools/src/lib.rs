@@ -626,6 +626,7 @@ pub mod tool_util {
                 | "CONTACT_BLOCKED"
                 | "CONTACTS_ONLY"
                 | "CROSS_PROJECT_RECIPIENT"
+                | "PROJECT_ACCESS_DENIED"
                 // Feature-disabled refusals.
                 | "BROADCAST_DISABLED"
                 | "FEATURE_DISABLED"
@@ -2538,6 +2539,21 @@ pub mod tool_util {
         suggestions
     }
 
+    pub(crate) fn authorize_project_path(project_key: &str) -> McpResult<std::path::PathBuf> {
+        mcp_agent_mail_core::Config::get()
+            .authorize_project_path(std::path::Path::new(project_key))
+            .map_err(|error| {
+                legacy_tool_error(
+                    "PROJECT_ACCESS_DENIED",
+                    format!(
+                        "Project directory is not authorized by PROJECT_ALLOWED_ROOTS: {error}"
+                    ),
+                    false,
+                    json!({ "project_key": project_key }),
+                )
+            })
+    }
+
     #[allow(clippy::too_many_lines)]
     pub async fn resolve_project(
         ctx: &McpContext,
@@ -2617,6 +2633,9 @@ pub mod tool_util {
         // the scoped path so the cache key matches the pool the SQL will
         // actually run against.
         let is_absolute = std::path::Path::new(raw_identifier).is_absolute();
+        if is_absolute {
+            authorize_project_path(raw_identifier)?;
+        }
         let out = if is_absolute && allow_create {
             mcp_agent_mail_db::queries::ensure_project(ctx.cx(), pool, raw_identifier).await
         } else if is_absolute {
@@ -2627,7 +2646,10 @@ pub mod tool_util {
         };
 
         match db_outcome_to_mcp_result(out) {
-            Ok(project) => Ok(project),
+            Ok(project) => {
+                authorize_project_path(&project.human_key)?;
+                Ok(project)
+            }
             Err(e) => {
                 // Only enhance NOT_FOUND errors with fuzzy suggestions
                 let is_not_found = e

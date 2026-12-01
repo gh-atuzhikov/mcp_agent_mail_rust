@@ -6425,6 +6425,20 @@ fn same_agent_incarnation(expected: &AgentRow, current: &AgentRow) -> bool {
         && expected.inception_ts == current.inception_ts
 }
 
+fn same_agent_registration_authority(expected: &AgentRow, current: &AgentRow) -> bool {
+    same_agent_incarnation(expected, current)
+        && match (
+            expected.registration_token.as_deref(),
+            current.registration_token.as_deref(),
+        ) {
+            (Some(expected), Some(current)) => {
+                mcp_agent_mail_core::setup::constant_time_str_eq(expected, current)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 fn changed_session_incarnation() -> DbError {
     DbError::invalid(
         "session_identity_mismatch",
@@ -6504,7 +6518,7 @@ pub async fn register_agent_guarded(
                 if let Some(expected) = expected_identity
                     && !existing
                         .as_ref()
-                        .is_some_and(|current| same_agent_incarnation(expected, current))
+                        .is_some_and(|current| same_agent_registration_authority(expected, current))
                 {
                     rollback_tx(cx, &tracked).await;
                     return Outcome::Err(changed_session_incarnation());
@@ -6710,7 +6724,7 @@ pub async fn update_agent_registration_token_guarded(
         if !rows
             .first()
             .map(decode_agent_row_indexed)
-            .is_some_and(|current| same_agent_incarnation(expected, &current))
+            .is_some_and(|current| same_agent_registration_authority(expected, &current))
         {
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(changed_session_incarnation());
@@ -26971,6 +26985,91 @@ mod tests {
             Outcome::Panicked(payload) => std::panic::resume_unwind(Box::new(payload)),
         }
         (cx, pool, dir)
+    }
+
+    #[test]
+    fn registration_cannot_reuse_a_credential_after_concurrent_rotation() {
+        let (cx, pool, _dir) = setup_test_pool("registration-stale-credential.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("registration runtime");
+        runtime.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/registration-stale-credential")
+                .await
+                .into_result()
+                .unwrap();
+            let agent = register_agent(
+                &cx,
+                &pool,
+                project.id.unwrap(),
+                "BlueLake",
+                "codex-cli",
+                "gpt-5",
+                Some("original profile"),
+                Some("file"),
+                None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            update_agent_registration_token(&cx, &pool, agent.id.unwrap(), "old-token")
+                .await
+                .into_result()
+                .unwrap();
+            let authorized = get_agent_by_id_fresh(&cx, &pool, agent.id.unwrap())
+                .await
+                .into_result()
+                .unwrap();
+            let rotated = compare_and_swap_agent_registration_token(
+                &cx,
+                &pool,
+                authorized.project_id,
+                authorized.id.unwrap(),
+                &authorized.name,
+                "old-token",
+                Some("new-token"),
+            )
+            .await
+            .into_result()
+            .unwrap()
+            .unwrap();
+
+            assert!(matches!(
+                register_agent_guarded(
+                    &cx,
+                    &pool,
+                    authorized.project_id,
+                    &authorized.name,
+                    "attacker",
+                    "attacker",
+                    Some("unauthorized profile"),
+                    None,
+                    None,
+                    Some(&authorized),
+                )
+                .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "session_identity_mismatch",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                update_agent_registration_token_guarded(&cx, &pool, &authorized, "stolen-token")
+                    .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "session_identity_mismatch",
+                    ..
+                })
+            ));
+            let current = get_agent_by_id_fresh(&cx, &pool, authorized.id.unwrap())
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(current).unwrap(),
+                serde_json::to_value(rotated).unwrap()
+            );
+        });
     }
 
     #[test]

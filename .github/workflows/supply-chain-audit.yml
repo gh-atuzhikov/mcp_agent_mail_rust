@@ -1,9 +1,26 @@
 name: Supply Chain Audit
 
 on:
+  pull_request:
+    paths:
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - 'deny.toml'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/dist.yml'
+      - '.github/workflows/supply-chain-audit.yml'
+      - 'crates/**'
+      - 'tests/**'
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact reviewed commit to validate (defaults to the workflow commit)
+        required: false
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -14,29 +31,109 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
+  native-security:
+    name: Native security (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - name: Validate requested source commit
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if [ -n "$SOURCE_SHA" ] && ! [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_sha must be a full lowercase commit SHA" >&2
+            exit 2
+          fi
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: nightly-2026-08-31
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
+        with:
+          cache-on-failure: true
+
+      - name: Verify transitive curve backend containment
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .slop/security
+          cargo rustc --locked -p curve25519-dalek@4.1.3 --lib -- --print cfg \
+            | tee .slop/security/curve-native.cfg
+          grep -Fx 'curve25519_dalek_backend="serial"' .slop/security/curve-native.cfg
+          RUSTFLAGS='--cfg curve25519_dalek_backend="serial" -C target-feature=+avx512ifma,+avx512vl' \
+            cargo rustc --locked --target x86_64-unknown-linux-gnu \
+              -p curve25519-dalek@4.1.3 --lib -- --print cfg \
+            | tee .slop/security/curve-avx512-target.cfg
+          grep -Fx 'curve25519_dalek_backend="serial"' .slop/security/curve-avx512-target.cfg
+          if grep -E 'curve25519_dalek_backend="(avx512|unstable_avx512)"' .slop/security/curve-*.cfg; then
+            echo "Affected curve backend is enabled" >&2
+            exit 1
+          fi
+
+      - name: Check production feature graph
+        run: cargo check --locked --workspace --lib --bins
+
+      - name: Check portable production binary
+        run: cargo check --locked -p mcp-agent-mail --no-default-features --features portable --bins
+
+      - name: Check all workspace targets
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Enforce workspace clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Install pinned orphan-safe test runner
+        run: cargo install --locked cargo-nextest --version 0.9.152
+
+      - name: Run native security regressions
+        run: >-
+          cargo nextest run --locked --workspace
+          -E 'test(security_) | test(jwt_) | test(fork_self_update_) | test(session_identity) | test(crypto::)'
+
   supply-chain-audit:
     name: cargo-audit + cargo-deny
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Clone sibling dependencies
+      - name: Validate requested source commit
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
         run: |
-          # 2026-08-22 registry universe: only frankensearch (path dep) and
-          # beads_rust (path patch) are sibling checkouts; everything else
-          # resolves from crates.io.
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for workspace-wide cargo metadata.
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-          git clone --depth 1 https://github.com/Dicklesworthstone/beads_rust ../beads_rust
+          if [ -n "$SOURCE_SHA" ] && ! [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_sha must be a full lowercase commit SHA" >&2
+            exit 2
+          fi
 
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: nightly-2026-08-31
+
+      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
         with:
           cache-on-failure: true
 
@@ -44,16 +141,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo install --locked cargo-audit cargo-deny
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo install --locked cargo-deny --version 0.22.2
 
       - name: Run cargo-audit baseline
         shell: bash
         run: |
           set -euo pipefail
-          cargo audit
+          cargo audit --deny warnings
 
-      - name: Enforce cargo-deny async/runtime policy
+      - name: Enforce cargo-deny advisory and async/runtime policies
         shell: bash
         run: |
           set -euo pipefail
-          cargo deny check bans -c deny.toml --hide-inclusion-graph
+          cargo deny --locked --all-features check advisories bans -c deny.toml --hide-inclusion-graph
