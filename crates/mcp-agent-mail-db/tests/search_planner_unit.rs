@@ -1242,7 +1242,9 @@ fn scope_empty_project_set_denies_all() {
     };
     let plan = plan_search(&q);
     assert!(plan.scope_enforced);
-    assert!(plan.sql.contains(" AND 0 "));
+    assert_eq!(plan.method, PlanMethod::Empty);
+    assert!(plan.sql.contains("WHERE 0"));
+    assert!(plan.params.is_empty());
     assert!(
         plan.facets_applied
             .contains(&"scope_project_set".to_string())

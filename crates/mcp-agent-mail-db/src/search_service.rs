@@ -6740,7 +6740,7 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let cx = Cx::for_testing();
+            let cx = Cx::current().expect("runtime installs the search caller context");
             let project = crate::queries::ensure_project(&cx, &pool, "/gh382-search")
                 .await
                 .into_result()
@@ -6767,14 +6767,16 @@ mod tests {
                 ],
             )
             .unwrap();
-            assert!(crate::queries::db_generation_id_conn(&conn).is_none());
+            let admitted_generation = crate::queries::db_generation_id_conn(&conn)
+                .expect("mailbox admission creates the durable generation identity");
             let before = probe_lexical_readiness(&cx, &pool)
                 .await
                 .into_result()
                 .unwrap();
-            assert!(
-                crate::queries::db_generation_id_conn(&conn).is_none(),
-                "readiness observation must not mint a database identity"
+            assert_eq!(
+                crate::queries::db_generation_id_conn(&conn).as_deref(),
+                Some(admitted_generation.as_str()),
+                "readiness observation must preserve the admitted database identity"
             );
             assert!(before.compiled);
             assert!(
@@ -8296,10 +8298,20 @@ mod tests {
             let metadata = owner_bridge.index_dir().join("meta.json");
             let marker_before = std::fs::read(&marker).expect("owner marker");
             let metadata_before = std::fs::read(&metadata).expect("owner metadata");
+            // R1: install a real foreign index copy in this mailbox's own
+            // archive root. Sharing recovery-state roots would incorrectly
+            // ask the second database to adopt the first mailbox's checkpoint.
+            let foreign_index = foreign_pool.storage_root().join("search_index");
+            std::fs::create_dir(&foreign_index).expect("foreign index directory");
+            for entry in std::fs::read_dir(owner_bridge.index_dir()).unwrap() {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file());
+                std::fs::copy(entry.path(), foreign_index.join(entry.file_name())).unwrap();
+            }
             let cache_epoch_before = global_search_cache().current_epoch();
             assert!(
                 lexical_index_is_foreign_to_pool(&foreign_pool),
-                "both existing mailboxes share an index owned by the first"
+                "the second mailbox retains a real index owned by the first"
             );
 
             let cases: &[(&str, Option<i64>, &[i64])] = &[
@@ -8395,6 +8407,15 @@ mod tests {
             assert_eq!(std::fs::read(&marker).expect("owner marker"), marker_before);
             assert_eq!(
                 std::fs::read(&metadata).expect("owner metadata"),
+                metadata_before
+            );
+            assert_eq!(
+                std::fs::read(foreign_index.join("backfill_state.json")).unwrap(),
+                marker_before,
+                "foreign source search must not adopt the copied index"
+            );
+            assert_eq!(
+                std::fs::read(foreign_index.join("meta.json")).unwrap(),
                 metadata_before
             );
             assert_eq!(global_search_cache().current_epoch(), cache_epoch_before);
@@ -10335,7 +10356,8 @@ mod tests {
                     let hidden = if hide_entire_page { 2 } else { 1 };
                     assert_eq!(
                         ids,
-                        (first_id + hidden..first_id + count).collect::<Vec<_>>()
+                        (first_id + hidden..first_id + count).collect::<Vec<_>>(),
+                        "engine={search_engine:?} hide_entire_page={hide_entire_page} pages={pages}"
                     );
                 }
             }

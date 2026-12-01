@@ -1172,6 +1172,16 @@ fn visit_like_conditions(
 /// agent-identity resolution that the pure planner cannot perform.
 #[must_use]
 pub fn plan_search(query: &SearchQuery) -> SearchPlan {
+    if matches!(&query.scope, ScopePolicy::ProjectSet { allowed_project_ids } if allowed_project_ids.is_empty())
+    {
+        // No document can be admitted. Keep the executable empty projection
+        // independent of text/LIMIT bindings that an engine may fold away.
+        let mut plan = SearchPlan::empty(scope_policy_label(&query.scope));
+        plan.sql = empty_plan_sql(query.doc_kind).to_string();
+        plan.scope_enforced = true;
+        plan.facets_applied.push("scope_project_set".to_string());
+        return plan;
+    }
     let mut plan = match query.doc_kind {
         DocKind::Message | DocKind::Thread => plan_message_search(query, None),
         DocKind::Agent => plan_agent_search(query),
@@ -1228,6 +1238,10 @@ const fn empty_plan_sql(kind: DocKind) -> &'static str {
 }
 
 pub(crate) fn plan_legacy_message_search(query: &SearchQuery) -> crate::DbResult<SearchPlan> {
+    if matches!(&query.scope, ScopePolicy::ProjectSet { allowed_project_ids } if allowed_project_ids.is_empty())
+    {
+        return Ok(plan_search(query));
+    }
     match crate::queries::message_candidate_predicate(&query.text)? {
         Some(predicate) => Ok(plan_message_search(query, Some(predicate))),
         None => Ok(SearchPlan::empty(scope_policy_label(&query.scope))),
@@ -3033,6 +3047,19 @@ mod tests {
     }
 
     // ── Plan with ProjectSet scope ────────────────────────────────
+
+    #[test]
+    fn empty_project_scope_produces_an_executable_unbound_denial_for_legacy_text() {
+        let mut query = SearchQuery::messages("needle", 1);
+        query.scope = ScopePolicy::ProjectSet {
+            allowed_project_ids: Vec::new(),
+        };
+        let plan = plan_legacy_message_search(&query).unwrap();
+        assert_eq!(plan.method, PlanMethod::Empty);
+        assert!(plan.scope_enforced);
+        assert_eq!(plan.sql, empty_plan_sql(DocKind::Message));
+        assert!(plan.params.is_empty());
+    }
 
     #[test]
     fn plan_message_with_project_set_scope() {
