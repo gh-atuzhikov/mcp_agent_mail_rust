@@ -30,7 +30,10 @@ impl NativeServer {
         // blocking TCP clients, exactly as the headless supervisor does.
         let runtime = build_http_runtime().expect("native HTTP runtime");
         let (config, instance) = runtime
-            .block_on(spawn_http_server_instance(&runtime.handle(), config))
+            .block_on(async {
+                let cx = runtime_request_cx(Budget::INFINITE)?;
+                spawn_http_server_instance(&cx, &runtime.handle(), config).await
+            })
             .expect("bind native HTTP server");
         Self {
             runtime,
