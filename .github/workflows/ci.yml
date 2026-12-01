@@ -79,7 +79,9 @@ jobs:
   test:
     name: Build & Test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Cold Clippy + binary builds exceed 30 minutes before the full suite starts.
+    # Match the native security job's finite budget; keep every test gate intact.
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
