@@ -40,10 +40,12 @@ where
     let db_path = format!("/tmp/agent-name-parity-{env_suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/agent-name-parity-storage-{env_suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
     with_process_env_overrides_for_test(
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
         ],
         || {
             Config::reset_cached();
@@ -161,8 +163,9 @@ fn test_unix_username_detection() {
 #[test]
 fn test_invalid_format_detection() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/agent-name-invalid-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key =
+            crate::project_fixture(&format!("agent-name-invalid-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
 
         ensure_project(&ctx, project_key.clone(), None)
             .await

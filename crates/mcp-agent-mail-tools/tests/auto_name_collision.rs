@@ -59,10 +59,12 @@ where
     let db_path = format!("/tmp/auto-name-collision-{env_suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/auto-name-collision-storage-{env_suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
     with_process_env_overrides_for_test(
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
         ],
         || {
             Config::reset_cached();
@@ -133,8 +135,9 @@ async fn register_explicit(
 #[test]
 fn auto_name_collision_redraws_without_touching_existing_agent() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/auto-name-collision-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key =
+            crate::project_fixture(&format!("auto-name-collision-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
 
         let project = parse_json(
             &ensure_project(&ctx, project_key.clone(), None)
@@ -204,8 +207,9 @@ fn auto_name_collision_redraws_without_touching_existing_agent() {
 #[test]
 fn auto_name_exhaustion_allocates_without_reviving_retired_agent() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/auto-name-exhaustion-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key =
+            crate::project_fixture(&format!("auto-name-exhaustion-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
 
         let project = parse_json(
             &ensure_project(&ctx, project_key.clone(), None)
@@ -292,8 +296,8 @@ fn auto_name_exhaustion_allocates_without_reviving_retired_agent() {
 #[test]
 fn explicit_name_reregistration_still_upserts() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/explicit-upsert-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("explicit-upsert-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
 
         ensure_project(&ctx, project_key.clone(), None)
             .await
@@ -319,8 +323,8 @@ fn explicit_name_reregistration_still_upserts() {
 #[test]
 fn register_agent_without_name_never_reuses_existing_row() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/no-name-e2e-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("no-name-e2e-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
 
         let project = parse_json(
             &ensure_project(&ctx, project_key.clone(), None)
@@ -390,8 +394,9 @@ fn register_agent_without_name_never_reuses_existing_row() {
 #[allow(clippy::too_many_lines)]
 fn identity_tools_work_after_full_short_name_exhaustion() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/exhausted-identities-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key =
+            crate::project_fixture(&format!("exhausted-identities-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let project = parse_json(
             &ensure_project(&ctx, project_key.clone(), None)
                 .await

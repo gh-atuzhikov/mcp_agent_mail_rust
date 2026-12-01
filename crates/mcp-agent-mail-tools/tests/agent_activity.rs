@@ -44,9 +44,11 @@ where
     let suffix = unique_suffix();
     let database_url = format!("sqlite:///tmp/agent-activity-{suffix}.sqlite3");
     let storage_root = format!("/tmp/agent-activity-storage-{suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
     let env = [
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
     ];
     with_process_env_overrides_for_test(&env, || {
         Config::reset_cached();
@@ -144,8 +146,8 @@ async fn listed_names(
 #[test]
 fn sending_and_reading_mail_mark_the_acting_agent_active() {
     run_with_storage(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project = format!("/tmp/agent-activity-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("agent-activity-{}", unique_suffix()));
         ensure_project(&ctx, project.clone(), None)
             .await
             .expect("ensure_project");
@@ -267,9 +269,9 @@ async fn send_ack_required(ctx: &McpContext, project: &str, from: &str, to: &str
 #[test]
 fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
     run_with_storage(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let operator = mcp_agent_mail_tools::tool_util::operator_context(cx.clone());
-        let project = format!("/tmp/agent-activity-{}", unique_suffix());
+        let project = crate::project_fixture(&format!("agent-activity-{}", unique_suffix()));
         ensure_project(&ctx, project.clone(), None)
             .await
             .expect("ensure_project");
@@ -364,8 +366,8 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
 #[test]
 fn read_tools_do_not_create_a_project_from_an_unknown_key() {
     run_with_storage(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let ghost = format!("/tmp/agent-activity-ghost-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let ghost = crate::project_fixture(&format!("agent-activity-ghost-{}", unique_suffix()));
         let errors = [
             mark_message_read(&ctx, ghost.clone(), "BlueLake".to_string(), 1)
                 .await

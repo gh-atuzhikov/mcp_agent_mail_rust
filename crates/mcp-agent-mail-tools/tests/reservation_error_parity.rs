@@ -34,10 +34,12 @@ where
     let db_path = format!("/tmp/reservation-error-parity-{env_suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/reservation-error-parity-storage-{env_suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
     with_process_env_overrides_for_test(
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
         ],
         || {
             Config::reset_cached();
@@ -89,10 +91,10 @@ async fn setup_project_and_agents(ctx: &McpContext, project_key: &str, agents: &
 fn test_empty_paths_error() {
     run_serial_async(|cx| async move {
         let scenario = "empty_paths_error";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing reservation error: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agents(&ctx, &project_key, &["BlueLake"]).await;
 
         let err = file_reservation_paths(
@@ -144,10 +146,10 @@ fn test_empty_paths_error() {
 fn test_reservation_conflict_response_structure() {
     run_serial_async(|cx| async move {
         let scenario = "conflict_response_structure";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing reservation error: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agents(&ctx, &project_key, &["BlueLake", "RedStone"]).await;
 
         // BlueLake reserves src/main.rs exclusively
@@ -258,10 +260,10 @@ fn test_reservation_conflict_response_structure() {
 fn test_glob_pattern_conflict() {
     run_serial_async(|cx| async move {
         let scenario = "glob_pattern_conflict";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing reservation error: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agents(&ctx, &project_key, &["BlueLake", "RedStone"]).await;
 
         // BlueLake reserves src/** exclusively
@@ -320,10 +322,10 @@ fn test_glob_pattern_conflict() {
 fn test_not_found_force_release() {
     run_serial_async(|cx| async move {
         let scenario = "not_found_force_release";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing reservation error: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agents(&ctx, &project_key, &["BlueLake"]).await;
 
         let err = force_release_file_reservation(
@@ -365,10 +367,10 @@ fn test_not_found_force_release() {
 fn test_granted_response_structure() {
     run_serial_async(|cx| async move {
         let scenario = "granted_response_structure";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing reservation error: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agents(&ctx, &project_key, &["BlueLake"]).await;
 
         let result_json = file_reservation_paths(

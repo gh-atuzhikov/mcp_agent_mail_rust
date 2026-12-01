@@ -36,10 +36,12 @@ where
     let db_path = format!("/tmp/contact-policy-parity-{env_suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/contact-policy-storage-{env_suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
     with_process_env_overrides_for_test(
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
         ],
         || {
             Config::reset_cached();
@@ -152,8 +154,8 @@ async fn send_basic_message(
 fn test_request_contact_uses_canonical_agent_names_in_intro() {
     run_serial_async(|cx| async move {
         let scenario = "request_contact_uses_canonical_agent_names_in_intro";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let _project_slug =
             setup_project_and_agents(&ctx, &project_key, &["BlueLake", "GreenCastle"]).await;
 
@@ -289,8 +291,8 @@ fn assert_only_approval_notice(
 fn test_auto_contact_send_leaves_no_pending_intro_and_names_the_approved_tuple() {
     run_serial_async(|cx| async move {
         let scenario = "auto_contact_send_no_pending_intro";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let _project_slug =
             setup_project_and_agents(&ctx, &project_key, &["GreenCastle", "RedStone"]).await;
 
@@ -406,8 +408,8 @@ fn test_auto_contact_send_leaves_no_pending_intro_and_names_the_approved_tuple()
 fn test_handshake_auto_accept_sends_approval_notice_not_pending_intro() {
     run_serial_async(|cx| async move {
         let scenario = "handshake_auto_accept_notice";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let _project_slug =
             setup_project_and_agents(&ctx, &project_key, &["BlueLake", "GreenCastle"]).await;
 
@@ -449,10 +451,10 @@ fn test_handshake_auto_accept_sends_approval_notice_not_pending_intro() {
 fn test_contact_blocked_message() {
     run_serial_async(|cx| async move {
         let scenario = "contact_blocked_message";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing contact violation: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let _project_slug =
             setup_project_and_agents(&ctx, &project_key, &["GreenCastle", "RedStone"]).await;
 
@@ -521,10 +523,10 @@ fn test_contact_blocked_message() {
 fn test_contact_required_message() {
     run_serial_async(|cx| async move {
         let scenario = "contact_required_message";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing contact violation: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let _project_slug =
             setup_project_and_agents(&ctx, &project_key, &["GreenCastle", "BlueLake"]).await;
 
@@ -618,10 +620,10 @@ fn test_contact_required_message() {
 fn test_mixed_recipients_partial_block() {
     run_serial_async(|cx| async move {
         let scenario = "mixed_recipients_partial_block";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
         eprintln!("Testing contact violation: scenario={scenario}...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let _project_slug =
             setup_project_and_agents(&ctx, &project_key, &["GreenCastle", "BlueLake", "RedStone"])
                 .await;
@@ -700,8 +702,8 @@ fn test_mixed_recipients_partial_block() {
 fn test_shared_reservation_allows_auto_but_not_contacts_only() {
     run_serial_async(|cx| async move {
         let scenario = "shared_reservation_evidence";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let _project_slug =
             setup_project_and_agents(&ctx, &project_key, &["GreenCastle", "BlueLake", "RedStone"])
                 .await;
@@ -763,8 +765,8 @@ fn test_shared_reservation_allows_auto_but_not_contacts_only() {
 fn test_contact_block_prevents_attachment_archive_artifacts() {
     run_serial_async(|cx| async move {
         let scenario = "contact_block_prevents_attachment_archive_artifacts";
-        let project_key = format!("/tmp/{scenario}-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("{scenario}-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let project_slug =
             setup_project_and_agents(&ctx, &project_key, &["GreenCastle", "BlueLake"]).await;
 
