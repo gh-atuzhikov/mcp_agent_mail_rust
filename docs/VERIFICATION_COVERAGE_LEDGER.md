@@ -95,6 +95,14 @@ session headers and fresh canonical profiles. All required actor proofs and
 privately retained rotations precede the requested mutation; auto-accepted
 contact handshakes require both actors. Missing-row credentials cannot create
 an identity. Real-daemon regression cases are added but still await execution.
+Sender identity saves now add Unix no-follow directory syncs after file sync
+and atomic rename, including newly created links through their existing anchor;
+barrier errors propagate before the following requested mutation. Focused real
+filesystem tests await native execution and do not establish power-loss
+recovery. Non-Unix directory-entry retention remains unqualified. Explicit
+credentials retain precedence over the private cache and become stale after a
+live bootstrap rotates them; the cookbook documents one-use environment proofs
+and independent proofs for two-actor auto-accept.
 Managed service definitions retain their admitted roots and XDG config scope;
 they support a primary bearer file and reject JWT/operator modes before writes.
 Renderer and mock-manager checks do not establish real systemd/launchd rollout.
