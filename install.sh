@@ -5428,7 +5428,9 @@ setup_single_toml_config() {
       return 2
     fi
     local create_result
-    create_result=$(python3 - "$config_path" "$section_header" "$desired_url" "$desired_startup_timeout_sec" "$desired_auth_header" <<'PY'
+    # Apple Bash stages large heredocs on disk. Set their private mode inside
+    # this existing subshell, without changing the caller's restrictive umask.
+    create_result=$(umask 077; python3 - "$config_path" "$section_header" "$desired_url" "$desired_startup_timeout_sec" "$desired_auth_header" <<'PY'
 import os
 import stat
 import sys
