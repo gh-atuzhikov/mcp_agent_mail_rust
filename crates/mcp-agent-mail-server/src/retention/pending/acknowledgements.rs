@@ -202,11 +202,16 @@ mod tests {
         if std::env::var(CHILD).as_deref() == Ok(name) {
             return false;
         }
+        let project_dir = tempfile::tempdir().unwrap();
+        let project = project_dir.path().canonicalize().unwrap();
         let output = tempfile::NamedTempFile::new().unwrap();
         let log = output.reopen().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, name)
+            .env("PROJECT_ALLOWED_ROOTS", &project)
+            .env("AM_TEST_ACK_PROJECT_ROOT", &project)
+            .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
             .stdout(log.try_clone().unwrap())
             .stderr(log)
             .spawn()
@@ -236,12 +241,15 @@ mod tests {
         pool: DbPool,
         cx: Cx,
         message: i64,
+        project_key: String,
         intents: Vec<QueuedAckIntent>,
         _temp: tempfile::TempDir,
     }
 
     impl Fixture {
         fn new(key: Option<&str>) -> Self {
+            let project_key = std::env::var("AM_TEST_ACK_PROJECT_ROOT")
+                .expect("isolated child owns its approved project directory");
             let temp = tempfile::tempdir().unwrap();
             let config = Config {
                 storage_root: temp.path().to_path_buf(),
@@ -255,7 +263,7 @@ mod tests {
             let pool = DbPool::new(&selected).unwrap();
             let cx = Cx::for_testing();
             let message = fastmcp_core::block_on(async {
-                let project = queries::ensure_project(&cx, &pool, "/replay")
+                let project = queries::ensure_project(&cx, &pool, &project_key)
                     .await
                     .into_result()
                     .unwrap();
@@ -295,7 +303,7 @@ mod tests {
             let claim = key.map(|key| claim(key, message));
             journal::append_ack_intent(
                 &config,
-                "/replay",
+                &project_key,
                 "BlueLake",
                 message,
                 "test",
@@ -309,6 +317,7 @@ mod tests {
                 pool,
                 cx,
                 message,
+                project_key,
                 intents,
                 _temp: temp,
             }
@@ -385,7 +394,7 @@ mod tests {
             .unwrap();
             journal::append_ack_intent(
                 &self.config,
-                "/replay",
+                &self.project_key,
                 "BlueLake",
                 message,
                 "test",
