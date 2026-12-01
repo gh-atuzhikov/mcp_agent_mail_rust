@@ -31679,10 +31679,10 @@ first body
 
     #[test]
     fn http_post_roundtrip_returns_json_rpc_response() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
