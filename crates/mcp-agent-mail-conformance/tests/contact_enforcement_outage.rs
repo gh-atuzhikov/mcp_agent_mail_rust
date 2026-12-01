@@ -426,14 +426,27 @@ fn contact_enforcement_db_outage_fail_open() {
             .is_some(),
         "outage send should have deliveries: {outage_result}"
     );
-    assert!(
-        outage_result
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-            > 0,
-        "outage send delivery count should be > 0: {outage_result}"
+    assert_eq!(outage_result["receipt_mode"], "redacted");
+    assert_eq!(
+        outage_result["target_outcomes"],
+        json!([{ "recipient": "BlueLake", "kind": "to", "outcome": "delivered" }]),
+        "the admitted recipient must actually receive the outage send"
     );
+    let message_id = outage_result["message_id"].as_i64().unwrap();
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("recipient witness runtime");
+    rt.block_on(async {
+        let witness_cx = Cx::current().expect("recipient witness context");
+        let conn = pool.acquire(&witness_cx).await.into_result().expect("recipient witness connection");
+        let rows = conn.query_sync(
+            "SELECT a.name, mr.kind FROM message_recipients mr JOIN agents a ON a.id=mr.agent_id WHERE mr.message_id=?",
+            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(message_id)],
+        ).expect("durable outage recipient witness");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<String>("name").unwrap(), "BlueLake");
+        assert_eq!(rows[0].get_named::<String>("kind").unwrap(), "to");
+    });
 
     // 4b. Bypass counter MUST have incremented
     let post_outage_counter = bypass_counter();
