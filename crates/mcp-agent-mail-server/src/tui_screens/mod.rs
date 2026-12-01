@@ -1031,7 +1031,11 @@ mod tests {
                 ),
             )
             .expect_err("a selected actor cannot borrow another actor's name");
-            assert!(denied.to_string().contains("SESSION_IDENTITY"), "{denied}");
+            assert_eq!(
+                denied.data.as_ref().map(|data| &data["error"]["type"]),
+                Some(&serde_json::json!("SESSION_IDENTITY_MISMATCH")),
+                "{denied}"
+            );
             let granted = fastmcp_core::runtime::poll_on_cx(
                 selected.cx(),
                 mcp_agent_mail_tools::reservations::file_reservation_paths(
