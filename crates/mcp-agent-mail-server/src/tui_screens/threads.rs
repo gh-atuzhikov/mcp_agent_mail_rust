@@ -5997,13 +5997,15 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn summarize_action_shows_key_points_and_actions_for_the_selected_thread() {
         use crate::tui_screens::{
-            complete_operator_task, expect_operator_result, seed_operator_test_project,
+            complete_operator_task, expect_operator_result, operator_tool_context_for,
+            seed_operator_test_project,
         };
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
             let slug = seed_operator_test_project(project_key, &["GreenCastle", "BlueLake"]);
             for body in ["- ship the parser first", "- [ ] write the migration"] {
                 block_on(mcp_agent_mail_tools::send_message(
-                    &operator_tool_context().expect("owned operator runtime"),
+                    &operator_tool_context_for(project_key, "GreenCastle")
+                        .expect("selected operator actor"),
                     project_key.to_string(),
                     "GreenCastle".to_string(),
                     vec!["BlueLake".to_string()],

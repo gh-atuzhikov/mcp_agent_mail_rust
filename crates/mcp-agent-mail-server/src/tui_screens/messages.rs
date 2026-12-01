@@ -55,7 +55,7 @@ use crate::tui_persist::{
 };
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context_for,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1801,7 +1801,7 @@ impl MessageBrowserScreen {
                     payload.thread_id = Some(format!("tui-{micros}"));
                 }
 
-                let ctx = operator_tool_context()?;
+                let ctx = operator_tool_context_for(&payload.project_slug, COMPOSE_SENDER_NAME)?;
                 poll_on_cx(
                     ctx.cx(),
                     mcp_agent_mail_tools::messaging::send_message(
@@ -1902,12 +1902,12 @@ impl MessageBrowserScreen {
                             .collect::<Result<Vec<_>, _>>()
                     })?
                 };
-                let ctx = operator_tool_context()?;
                 let mut receipts = 0_usize;
                 for plan in plans {
                     let id = plan.message_id;
                     for agent in plan.recipients {
                         let project = plan.project_key.clone();
+                        let ctx = operator_tool_context_for(&project, &agent)?;
                         let result = if acknowledge {
                             poll_on_cx(
                                 ctx.cx(),
@@ -2044,7 +2044,7 @@ impl MessageBrowserScreen {
                 verify_form_mailbox_source(&config, Some(displayed_source))?;
                 Self::ensure_compose_sender(&context.project_slug, &config)?;
 
-                let ctx = operator_tool_context()?;
+                let ctx = operator_tool_context_for(&context.project_slug, COMPOSE_SENDER_NAME)?;
                 poll_on_cx(
                     ctx.cx(),
                     mcp_agent_mail_tools::messaging::reply_message(
@@ -4486,18 +4486,6 @@ fn ensure_synthetic_project_row(
     project_id: i64,
     project_slug: &str,
 ) -> Result<i64, String> {
-    let now = unix_epoch_micros_now().unwrap_or(0);
-    conn.execute_sync(
-        "INSERT OR IGNORE INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
-        &[
-            Value::BigInt(project_id),
-            Value::Text(project_slug.to_string()),
-            Value::Text(project_slug.to_string()),
-            Value::BigInt(now),
-        ],
-    )
-    .map_err(|e| format!("Failed to ensure placeholder project: {e}"))?;
-
     let existing_slug = conn
         .query_sync(
             "SELECT slug FROM projects WHERE id = ? LIMIT 1",
@@ -6953,6 +6941,8 @@ first body
     fn ensure_compose_sender_uses_live_mailbox_when_screen_reads_archive_snapshot() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
+        let project_root = dir.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open db");
         live_conn
             .execute_sync(
@@ -6960,7 +6950,7 @@ first body
                 &[
                     Value::BigInt(1),
                     Value::Text("ahead-project".to_string()),
-                    Value::Text("/ahead-project".to_string()),
+                    Value::Text(project_root.to_string_lossy().into_owned()),
                     Value::BigInt(0),
                 ],
             )
@@ -6979,11 +6969,10 @@ first body
             "screen should be in archive-snapshot mode for this regression"
         );
 
-        MessageBrowserScreen::ensure_compose_sender(
-            "ahead-project",
-            &MessageBrowserScreen::runtime_config_from_state(Some(&state)),
-        )
-        .expect("ensure compose sender");
+        let mut config = MessageBrowserScreen::runtime_config_from_state(Some(&state));
+        config.project_allowed_roots = vec![project_root];
+        MessageBrowserScreen::ensure_compose_sender("ahead-project", &config)
+            .expect("ensure compose sender");
 
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
@@ -7017,7 +7006,7 @@ first body
     }
 
     #[test]
-    fn ensure_compose_sender_accepts_placeholder_project_identifier() {
+    fn ensure_compose_sender_refuses_to_create_placeholder_project_identity() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("compose-placeholder.db");
         let storage_root = dir.path().join("storage");
@@ -7049,11 +7038,15 @@ first body
             storage_root,
             ..Default::default()
         });
-        MessageBrowserScreen::ensure_compose_sender(
+        let error = MessageBrowserScreen::ensure_compose_sender(
             "[unknown-project-77]",
             &MessageBrowserScreen::runtime_config_from_state(Some(&state)),
         )
-        .expect("ensure compose sender");
+        .expect_err("a display placeholder cannot create an authorized project");
+        assert!(
+            error.contains("Failed to ensure placeholder project"),
+            "{error}"
+        );
 
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
@@ -7069,7 +7062,10 @@ first body
             .next()
             .and_then(|row| row.get_named::<i64>("c").ok())
             .unwrap_or_default();
-        assert_eq!(sender_count, 1, "compose sender should be created");
+        assert_eq!(
+            sender_count, 0,
+            "an unresolved project has no operator identity"
+        );
     }
 
     #[test]
@@ -11158,7 +11154,8 @@ first body
     fn send_to_bluelake_cc_redfox(project_key: &str, subject: &str) -> i64 {
         let sent: serde_json::Value = serde_json::from_str(
             &block_on(mcp_agent_mail_tools::messaging::send_message(
-                &operator_tool_context().expect("owned operator runtime"),
+                &operator_tool_context_for(project_key, "GreenCastle")
+                    .expect("selected operator actor"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 vec!["BlueLake".to_string()],
@@ -11180,9 +11177,7 @@ first body
             .expect("send_message"),
         )
         .expect("send_message JSON");
-        sent["deliveries"][0]["payload"]["id"]
-            .as_i64()
-            .expect("message id")
+        sent["message_id"].as_i64().expect("message id")
     }
 
     /// `(agent, read, acked)` for each recipient of one message, from the mailbox.
@@ -11331,7 +11326,8 @@ first body
         }
         let sent: serde_json::Value = serde_json::from_str(
             &block_on(mcp_agent_mail_tools::messaging::send_message(
-                &operator_tool_context().expect("owned operator runtime"),
+                &operator_tool_context_for(project_key, "GreenCastle")
+                    .expect("selected operator actor"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 recipients,
@@ -11353,9 +11349,7 @@ first body
             .expect("send shared message"),
         )
         .expect("shared send JSON");
-        sent["deliveries"][0]["payload"]["id"]
-            .as_i64()
-            .expect("shared message id")
+        sent["message_id"].as_i64().expect("shared message id")
     }
 
     fn shared_recipient_receipts(id: i64) -> Vec<(String, Option<i64>, Option<i64>)> {

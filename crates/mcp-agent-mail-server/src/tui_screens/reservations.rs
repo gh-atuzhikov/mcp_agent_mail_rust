@@ -32,6 +32,7 @@ use crate::tui_persist::{
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
     PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    operator_tool_context_for,
 };
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::{MetricTile, MetricTrend};
@@ -1418,7 +1419,7 @@ impl ReservationsScreen {
     fn create_reservation(payload: ReservationCreatePayload) -> Result<OperatorTaskResult, String> {
         // The operator reserves in the agent's name; that is not the agent's
         // own activity.
-        let ctx = operator_tool_context()?;
+        let ctx = operator_tool_context_for(&payload.project_key, &payload.agent_name)?;
         let raw_json = poll_on_cx(
             ctx.cx(),
             mcp_agent_mail_tools::reservations::file_reservation_paths(
@@ -1639,10 +1640,10 @@ impl ReservationsScreen {
         groups: BTreeMap<(String, String), Vec<i64>>,
         release: bool,
     ) -> Result<OperatorTaskResult, String> {
-        let ctx = operator_tool_context()?;
         let mut done = 0_i64;
         let mut done_ids = Vec::new();
         for ((project, agent), ids) in groups {
+            let ctx = operator_tool_context_for(&project, &agent)?;
             let result = if release {
                 poll_on_cx(
                     ctx.cx(),
@@ -1726,6 +1727,7 @@ impl ReservationsScreen {
         };
         let ctx = operator_tool_context()?;
         ensure_overseer(&ctx, &project)?;
+        let ctx = operator_tool_context_for(&project, OVERSEER_NAME)?;
         poll_on_cx(
             ctx.cx(),
             mcp_agent_mail_tools::reservations::force_release_file_reservation(
@@ -1754,22 +1756,55 @@ const OVERSEER_NAME: &str = "HumanOverseer";
 fn ensure_overseer(ctx: &McpContext, project_slug: &str) -> Result<(), String> {
     use asupersync::Outcome;
     let pool = mcp_agent_mail_tools::tool_util::get_db_pool().map_err(|err| err.to_string())?;
-    let project = match poll_on_cx(
+    let project = poll_on_cx(
         ctx.cx(),
-        mcp_agent_mail_db::queries::get_project_by_slug(ctx.cx(), &pool, project_slug),
+        mcp_agent_mail_tools::tool_util::resolve_existing_project(ctx, &pool, project_slug),
+    )
+    .map_err(|error| error.to_string())?;
+    let project_id = project
+        .id
+        .ok_or_else(|| "Project has no canonical identity".to_string())?;
+    match poll_on_cx(
+        ctx.cx(),
+        mcp_agent_mail_db::queries::get_agent_for_operator(
+            ctx.cx(),
+            &pool,
+            project_id,
+            OVERSEER_NAME,
+        ),
     ) {
-        Outcome::Ok(project) => project,
-        Outcome::Err(err) => return Err(format!("project {project_slug}: {err}")),
-        Outcome::Cancelled(_) | Outcome::Panicked(_) => {
-            return Err(format!("project {project_slug}: lookup did not complete"));
+        Outcome::Ok((agent, deregistered_at)) => {
+            if !super::console_overseer_profile_matches(
+                &agent.name,
+                &agent.program,
+                &agent.model,
+                &agent.task_description,
+                agent.registration_token.as_deref(),
+            ) {
+                return Err(
+                    "HumanOverseer identity collides with a non-console profile".to_string()
+                );
+            }
+            if agent.retired_at.is_some() || deregistered_at.is_some() {
+                return Err(
+                    "HumanOverseer is retired or deregistered; refresh its lifecycle before acting"
+                        .to_string(),
+                );
+            }
+            return Ok(());
         }
-    };
+        Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. }) => {}
+        Outcome::Err(error) => return Err(error.to_string()),
+        Outcome::Cancelled(_) | Outcome::Panicked(_) => {
+            return Err("HumanOverseer lookup did not complete".to_string());
+        }
+    }
     match poll_on_cx(
         ctx.cx(),
         mcp_agent_mail_db::queries::insert_system_agent(
             ctx.cx(),
             &pool,
-            project.id.unwrap_or(0),
+            project_id,
             OVERSEER_NAME,
             "am-tui",
             "human",
@@ -3523,7 +3558,8 @@ mod tests {
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
             let slug = seed_operator_test_project(project_key, &["BlueLake", "GoldFox"]);
             block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
-                &operator_tool_context().expect("owned operator runtime"),
+                &operator_tool_context_for(project_key, "GoldFox")
+                    .expect("selected operator actor"),
                 project_key.to_string(),
                 "GoldFox".to_string(),
                 vec!["src/**".to_string()],
@@ -4196,7 +4232,8 @@ mod tests {
             let slug = seed_operator_test_project(project_key, &["BlueLake"]);
             let granted: serde_json::Value = serde_json::from_str(
                 &block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
-                    &operator_tool_context().expect("owned operator runtime"),
+                    &operator_tool_context_for(project_key, "BlueLake")
+                        .expect("selected operator actor"),
                     project_key.to_string(),
                     "BlueLake".to_string(),
                     vec!["src/**".to_string(), "docs/**".to_string()],
@@ -4280,7 +4317,8 @@ mod tests {
             let slug = seed_operator_test_project(project_key, &["BlueLake"]);
             let granted: serde_json::Value = serde_json::from_str(
                 &block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
-                    &operator_tool_context().expect("owned operator runtime"),
+                    &operator_tool_context_for(project_key, "BlueLake")
+                        .expect("selected operator actor"),
                     project_key.to_string(),
                     "BlueLake".to_string(),
                     vec!["src/**".to_string(), "docs/**".to_string()],

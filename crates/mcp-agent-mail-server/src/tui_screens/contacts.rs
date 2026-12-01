@@ -30,7 +30,7 @@ use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
 use crate::tui_events::{ContactSummary, MailEvent};
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    operator_result, operator_task, operator_tool_context,
+    operator_result, operator_task, operator_tool_context_for,
 };
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::generate_contact_graph_mermaid;
@@ -653,7 +653,7 @@ impl ContactsScreen {
         });
         operator_task(MailScreenId::Contacts, operation, move || {
             task_guard.started();
-            let ctx = operator_tool_context()?;
+            let ctx = operator_tool_context_for(&link.to_project_slug, &link.to_agent)?;
             poll_on_cx(
                 ctx.cx(),
                 mcp_agent_mail_tools::respond_contact(
@@ -1967,7 +1967,8 @@ mod tests {
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
             let slug = seed_operator_test_project(project_key, &["BlueLake", "GreenCastle"]);
             block_on(mcp_agent_mail_tools::request_contact(
-                &operator_tool_context().expect("owned operator runtime"),
+                &operator_tool_context_for(project_key, "GreenCastle")
+                    .expect("selected operator actor"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 "BlueLake".to_string(),

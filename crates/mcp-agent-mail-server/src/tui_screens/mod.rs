@@ -98,6 +98,86 @@ pub(crate) fn operator_tool_context() -> Result<McpContext, String> {
     Ok(mcp_agent_mail_tools::tool_util::operator_context(cx))
 }
 
+/// Grant one trusted local console action the selected canonical actor only.
+/// This adapter is not registered as a tool and never accepts a wire context.
+pub(crate) fn operator_tool_context_for(
+    project_key: &str,
+    agent_name: &str,
+) -> Result<McpContext, String> {
+    let ctx = operator_tool_context()?;
+    fastmcp_core::runtime::poll_on_cx(ctx.cx(), async {
+        let pool =
+            mcp_agent_mail_tools::tool_util::get_db_pool().map_err(|error| error.to_string())?;
+        let project =
+            mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, project_key)
+                .await
+                .map_err(|error| error.to_string())?;
+        let (agent, deregistered_at) = mcp_agent_mail_db::queries::get_agent_for_operator(
+            ctx.cx(),
+            &pool,
+            project
+                .id
+                .ok_or_else(|| "Project has no canonical identity".to_string())?,
+            agent_name,
+        )
+        .await
+        .into_result()
+        .map_err(|error| error.to_string())?;
+        if agent_name.eq_ignore_ascii_case(crate::tui_compose::OVERSEER_AGENT_NAME) {
+            if !console_overseer_profile_matches(
+                &agent.name,
+                &agent.program,
+                &agent.model,
+                &agent.task_description,
+                agent.registration_token.as_deref(),
+            ) {
+                return Err(
+                    "HumanOverseer identity collides with a non-console profile".to_string()
+                );
+            }
+            if agent.retired_at.is_some() || deregistered_at.is_some() {
+                return Err(
+                    "HumanOverseer is retired or deregistered; refresh its lifecycle before acting"
+                        .to_string(),
+                );
+            }
+        }
+        mcp_agent_mail_tools::session_identity::bind(&ctx, &agent);
+        if !mcp_agent_mail_tools::session_identity::holds(&ctx, &agent) {
+            return Err("Could not establish the selected operator actor".to_string());
+        }
+        Ok(())
+    })?;
+    Ok(ctx)
+}
+
+pub(crate) fn console_overseer_profile_matches(
+    name: &str,
+    program: &str,
+    model: &str,
+    task_description: &str,
+    registration_token: Option<&str>,
+) -> bool {
+    name == crate::tui_compose::OVERSEER_AGENT_NAME
+        && registration_token.is_none()
+        && matches!(
+            (program, model, task_description),
+            (
+                "am-tui",
+                "human",
+                "Human operator composing messages in TUI"
+            ) | (
+                "am-tui",
+                "human",
+                "Human operator providing guidance and oversight to agents"
+            ) | (
+                "WebUI",
+                "Human",
+                "Human operator providing guidance and oversight to agents"
+            )
+        )
+}
+
 /// An operator task's human-readable outcome and screen-specific result data.
 #[derive(Debug, Clone)]
 pub struct OperatorTaskResult {
@@ -293,6 +373,8 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root.as_str()),
                 ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true"),
                 // The project root is a `.tmpXXXXXX` tempdir inside this isolated
                 // mailbox, which the ephemeral-root guard otherwise refuses.
                 ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
@@ -926,6 +1008,145 @@ mod tests {
     use super::*;
     use mcp_agent_mail_core::Config;
     use std::collections::HashSet;
+
+    #[test]
+    fn selected_console_context_does_not_authorize_another_actor() {
+        with_operator_test_mailbox(|project_key| {
+            assert!(Config::get().messaging_session_identity);
+            assert!(Config::get().messaging_fail_closed_send_profile);
+            let slug = seed_operator_test_project(project_key, &["BlueLake", "GreenCastle"]);
+            let selected = operator_tool_context_for(&slug, "BlueLake").unwrap();
+            let bindings = mcp_agent_mail_tools::session_identity::session_bindings(&selected);
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].agent_name, "BlueLake");
+            let denied = fastmcp_core::runtime::poll_on_cx(
+                selected.cx(),
+                mcp_agent_mail_tools::reservations::file_reservation_paths(
+                    &selected,
+                    slug.clone(),
+                    "GreenCastle".to_string(),
+                    vec!["private/**".to_string()],
+                    Some(3600),
+                    Some(true),
+                    None,
+                    None,
+                ),
+            )
+            .expect_err("a selected actor cannot borrow another actor's name");
+            assert!(denied.to_string().contains("SESSION_IDENTITY"), "{denied}");
+            let granted = fastmcp_core::runtime::poll_on_cx(
+                selected.cx(),
+                mcp_agent_mail_tools::reservations::file_reservation_paths(
+                    &selected,
+                    slug.clone(),
+                    "BlueLake".to_string(),
+                    vec!["private/**".to_string()],
+                    Some(3600),
+                    Some(true),
+                    None,
+                    None,
+                ),
+            )
+            .expect("the selected actor can reserve");
+            let granted: serde_json::Value = serde_json::from_str(&granted).unwrap();
+            let id = granted["granted"][0]["id"].as_i64().unwrap();
+            fastmcp_core::runtime::poll_on_cx(
+                selected.cx(),
+                mcp_agent_mail_tools::reservations::release_file_reservations(
+                    &selected,
+                    slug,
+                    "BlueLake".to_string(),
+                    None,
+                    Some(vec![id]),
+                ),
+            )
+            .expect("the selected actor can release its reservation");
+            with_operator_test_conn(|conn| {
+                let rows = conn
+                    .query_sync(
+                        "SELECT released_ts FROM file_reservations WHERE id = ?",
+                        &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(id)],
+                    )
+                    .unwrap();
+                assert!(
+                    rows[0]
+                        .get_named::<Option<i64>>("released_ts")
+                        .unwrap()
+                        .is_some()
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn console_overseer_binding_preserves_web_profile_and_refuses_collision_or_retirement() {
+        with_operator_test_mailbox(|project_key| {
+            let slug = seed_operator_test_project(project_key, &["BlueLake"]);
+            let ctx = operator_tool_context().unwrap();
+            let pool = mcp_agent_mail_tools::tool_util::get_db_pool().unwrap();
+            let project = fastmcp_core::runtime::poll_on_cx(
+                ctx.cx(),
+                mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, &slug),
+            )
+            .unwrap();
+            fastmcp_core::runtime::poll_on_cx(
+                ctx.cx(),
+                mcp_agent_mail_db::queries::insert_system_agent(
+                    ctx.cx(),
+                    &pool,
+                    project.id.unwrap(),
+                    "HumanOverseer",
+                    "WebUI",
+                    "Human",
+                    "Human operator providing guidance and oversight to agents",
+                ),
+            )
+            .into_result()
+            .unwrap();
+            let selected = operator_tool_context_for(&slug, "HumanOverseer").unwrap();
+            assert_eq!(
+                mcp_agent_mail_tools::session_identity::session_bindings(&selected).len(),
+                1
+            );
+            with_operator_test_conn(|conn| {
+                conn.execute_raw(
+                    "UPDATE agents SET program = 'agent-client' WHERE name = 'HumanOverseer'",
+                )
+                .unwrap();
+                let error = crate::tui_operator_message::ensure_compose_sender_on_connection(
+                    conn,
+                    &Config::get(),
+                    project.id.unwrap(),
+                    &slug,
+                )
+                .expect_err("compose must reject a collision before touching it");
+                assert!(error.contains("collides"), "{error}");
+                let rows = conn
+                    .query_sync(
+                        "SELECT program FROM agents WHERE name = 'HumanOverseer'",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rows[0].get_named::<String>("program").unwrap(),
+                    "agent-client"
+                );
+            });
+            assert!(
+                operator_tool_context_for(&slug, "HumanOverseer")
+                    .unwrap_err()
+                    .contains("collides")
+            );
+            with_operator_test_conn(|conn| {
+                conn.execute_raw("UPDATE agents SET program = 'WebUI', retired_at = 123 WHERE name = 'HumanOverseer'").unwrap();
+            });
+            assert!(
+                operator_tool_context_for(&slug, "HumanOverseer")
+                    .unwrap_err()
+                    .contains("retired")
+            );
+        });
+    }
 
     #[test]
     fn operator_task_defers_work_and_preserves_origin() {
