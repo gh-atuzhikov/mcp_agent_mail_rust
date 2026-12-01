@@ -193,3 +193,69 @@ under the same OS account. Previously exposed credentials should be rotated.
 See the [Configuration](README.md#configuration) and
 [Limitations](README.md#limitations) sections of the README for the full set of
 knobs.
+
+## Fork dependency advisory adjudication
+
+The raw `cargo-audit --deny warnings --json` result is preserved, including its
+failure exit status, stderr and all advisory entries. The independent raw
+cargo-deny advisory result is also retained; its preexisting exceptions remain
+visible in `deny.toml`. Neither raw result is described as patched or clean.
+The separate qualified policy depends on successful Linux and macOS native
+checks and security tests, plus a successful dependency inventory. Runtime bans
+remain unconditional. A failed or missing native job prevents qualification.
+
+`.github/security-advisory-policy.json` admits only the exact reviewed lockfile,
+15 advisory/package/version tuples and four normal/build graphs: default and
+portable on x86_64 Linux and aarch64 macOS. Sorted, deduplicated Cargo tree rows
+retain every observed feature context; source checkout paths alone are
+normalized. Any new advisory, warning category, version, registry source,
+checksum, caller source, feature context or profile requires a fresh review.
+The reviewed advisory document hashes are also pinned, so an updated affected
+function range or workaround on an existing advisory cannot be silently admitted.
+Even removal of a known advisory requires an explicit policy update. These
+preconditions do not cover Windows, custom features, dev-only consumers, or
+operator overrides of compiler flags.
+
+The reviewed dispositions are:
+
+- Four maintenance notices: basic-toml 0.1.10, chrono 0.4.45, paste 1.0.15 and
+  proc-macro-error2 2.0.1. These are reported as maintenance debt, not
+  vulnerability fixes.
+- Nine heapless 0.8.0 unsoundness notices (RUSTSEC-2026-0574 through 0582).
+  The reviewed production ingress is gix-hash 0.28.1 through faster-hex 0.10.1.
+  Its `std` feature enables `alloc`; `src/encode.rs` selects heapless only under
+  `cfg(not(feature = "alloc"))`. Every faster-hex context in all four graphs
+  must retain `alloc`. The affected function ranges in RUSTSEC-2026-0579
+  additionally exclude 0.8.0. The heapless lock entry remains present.
+- lru 0.16.4 (RUSTSEC-2026-0253), present in default/hybrid graphs through
+  Tantivy 0.26.2. Every production use is in `src/store/reader.rs`:
+  `LruCache<usize, Block>` calls `get`, `put` and `len`. The advisory requires
+  a key destructor panic during `pop` followed by cache reuse; these call sites
+  neither call `pop` nor use a key with a destructor. This disposition does
+  not apply to arbitrary lru consumers.
+- curve25519-dalek 4.1.3 (RUSTSEC-2026-0620) remains through Ed25519 v2 and
+  X25519 v2. The reviewed 4.x family has no compatible published fix.
+  `.cargo/config.toml` and release/CI flags select its supported `serial`
+  backend on x86_64. Native CI must compile the actual 4.1.3 package with
+  ordinary flags and explicit AVX-512 target features and produce only
+  `curve25519_dalek_backend="serial"` in both compiler cfg outputs.
+  Source-bound artifacts record their hashes, exact commit, policy and lockfile.
+  The separate 5.x instance is upgraded to 5.1.0.
+
+The checker verifies registry lock checksums and hashes the actual downloaded
+caller manifests, affected call-site files and curve backend selector before
+issuing its inventory receipt. The qualified job consumes only artifacts from
+the same workflow run and requires identical commit, lockfile and policy
+hashes. Parser regression tests reject unknown advisories, changed affected
+versions, changed source checksums, feature drift and missing or mixed backend
+proof. These tests exercise the policy parser; native jobs supply the compiler
+and application evidence. A source review plus parser tests alone cannot close
+the crypto containment finding.
+
+The admitted/denied split is deliberate: the qualified result can admit the
+four maintenance notices and eleven precisely bounded nonapplicability or
+containment dispositions above. The raw audit still fails on those 15 items.
+Any evidence mismatch remains a blocking failure; there is no global ignore or
+automatic exception generation. The dependency upgrade separately removes the
+old affected url, rustix and FrankenSQLite versions. It does not erase these
+residual lockfile findings.

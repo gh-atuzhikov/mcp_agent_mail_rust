@@ -11,6 +11,9 @@ on:
       - '.github/workflows/ci.yml'
       - '.github/workflows/dist.yml'
       - '.github/workflows/supply-chain-audit.yml'
+      - '.github/security-advisory-policy.json'
+      - 'scripts/check_security_advisories.py'
+      - 'SECURITY.md'
       - 'crates/**'
       - 'tests/**'
   schedule:
@@ -78,6 +81,9 @@ jobs:
             | tee .slop/security/curve-native.cfg
           grep -Fx 'curve25519_dalek_backend="serial"' .slop/security/curve-native.cfg
           RUSTFLAGS='--cfg curve25519_dalek_backend="serial" -C target-feature=+avx512ifma,+avx512vl' \
+            cargo check --locked --target x86_64-unknown-linux-gnu \
+              -p curve25519-dalek@4.1.3 --lib
+          RUSTFLAGS='--cfg curve25519_dalek_backend="serial" -C target-feature=+avx512ifma,+avx512vl' \
             cargo rustc --locked --target x86_64-unknown-linux-gnu \
               -p curve25519-dalek@4.1.3 --lib -- --print cfg \
             | tee .slop/security/curve-avx512-target.cfg
@@ -86,6 +92,17 @@ jobs:
             echo "Affected curve backend is enabled" >&2
             exit 1
           fi
+          python3 scripts/check_security_advisories.py record-backend
+
+      - name: Preserve native backend evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: security-native-backend
+          path: |
+            .slop/security/curve-*.cfg
+            .slop/security/backend.json
+          if-no-files-found: error
 
       - name: Check production feature graph
         run: cargo check --locked --workspace --lib --bins
@@ -105,14 +122,21 @@ jobs:
       - name: Install pinned orphan-safe test runner
         run: cargo install --locked cargo-nextest --version 0.9.152
 
-      - name: Run native security regressions
+      - name: Run full native workspace regressions with bounded concurrency
+        run: cargo nextest run --locked --workspace --profile ci --test-threads 2
+
+      - name: Build real transport binaries
+        run: cargo build --locked -p mcp-agent-mail -p mcp-agent-mail-cli --bins
+
+      - name: Run isolated stdio and HTTP security acceptance
+        timeout-minutes: 10
         run: >-
-          cargo nextest run --locked --workspace
-          -E 'test(security_) | test(jwt_) | test(fork_self_update_) | test(session_identity) | test(crypto::)'
+          python3 tests/e2e/test_security.py
+          --binary target/debug/mcp-agent-mail --am-binary target/debug/am
 
   supply-chain-audit:
-    name: cargo-audit + cargo-deny
-    runs-on: ubuntu-latest
+    name: Raw audits and reviewed dependency inventory
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
       - name: Validate requested source commit
@@ -145,13 +169,87 @@ jobs:
           cargo install --locked cargo-deny --version 0.22.2
 
       - name: Run cargo-audit baseline
+        id: raw-audit
+        continue-on-error: true
         shell: bash
         run: |
-          set -euo pipefail
-          cargo audit --deny warnings
+          mkdir -p .slop/security
+          set +e
+          cargo audit --db .slop/security/advisory-db --file Cargo.lock --deny warnings --json \
+            > .slop/security/cargo-audit.json 2> .slop/security/cargo-audit.stderr
+          result=$?
+          echo "$result" > .slop/security/cargo-audit.exit
+          echo "Raw cargo-audit exit: $result (unfiltered; qualification is a separate job)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
 
-      - name: Enforce cargo-deny advisory and async/runtime policies
+      - name: Preserve independent cargo-deny advisory result
+        continue-on-error: true
+        shell: bash
+        run: |
+          set +e
+          cargo deny --locked --all-features --format json check advisories -c deny.toml \
+            > .slop/security/cargo-deny-advisories.stdout 2> .slop/security/cargo-deny-advisories.jsonl
+          result=$?
+          echo "$result" > .slop/security/cargo-deny-advisories.exit
+          echo "Raw cargo-deny advisory exit: $result (existing deny.toml exceptions still apply)" >> "$GITHUB_STEP_SUMMARY"
+          exit "$result"
+
+      - name: Verify qualification parser regressions
+        run: python3 scripts/check_security_advisories.py self-test
+
+      - name: Verify reviewed source checksums and all four feature profiles
+        run: python3 scripts/check_security_advisories.py inventory
+
+      - name: Enforce async/runtime bans without exceptions
         shell: bash
         run: |
           set -euo pipefail
-          cargo deny --locked --all-features check advisories bans -c deny.toml --hide-inclusion-graph
+          cargo deny --locked --all-features check bans -c deny.toml --hide-inclusion-graph
+
+      - name: Preserve raw results even when qualification inventory fails
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: security-raw-audit
+          path: |
+            .slop/security/cargo-audit.*
+            .slop/security/cargo-deny-advisories.*
+            .slop/security/*-tree.txt
+            .slop/security/inventory.json
+          if-no-files-found: error
+
+  qualified-advisories:
+    name: Qualified advisory policy (raw audit remains visible)
+    needs: [native-security, supply-chain-audit]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ inputs.source_sha || github.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: security-raw-audit
+          path: .slop/security/
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: security-native-backend
+          path: .slop/security/
+
+      - name: Require exact reviewed advisory set and native containment evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_security_advisories.py qualify | tee .slop/security/qualification.txt
+          cat .slop/security/qualification.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Preserve qualification result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: security-qualified-advisories
+          path: .slop/security/qualification.txt
+          if-no-files-found: warn
