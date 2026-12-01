@@ -10560,7 +10560,8 @@ mod resource_shape_tests {
 
     async fn setup_populated_mailbox_fixture(cx: &Cx) -> PopulatedMailboxFixture {
         let pool = seed_pool();
-        let project_key = format!("/tmp/resources-populated-{}", unique_suffix());
+        let project_key =
+            crate::test_support::project_key(&format!("resources-populated-{}", unique_suffix()));
         let project = ensure_project(cx, &pool, &project_key).await;
         let project_id = project.id.unwrap_or(0);
         let sender = register_agent(cx, &pool, project_id, "SilverFox").await;
@@ -10706,7 +10707,8 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-bcc-{}", unique_suffix());
+                let project_key =
+                    crate::test_support::project_key(&format!("resources-bcc-{}", unique_suffix()));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -11017,7 +11019,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-empty-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-empty-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "BlueOtter").await;
@@ -11307,7 +11312,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-invalid-since-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-invalid-since-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -11344,7 +11352,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-urgent-read-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-urgent-read-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "SilverFox").await;
@@ -11400,8 +11411,11 @@ mod resource_shape_tests {
     fn tool_identity_success_is_immediately_visible_via_agents_resource() {
         with_serialized_resources(|| {
             run_async(|cx| async move {
-                let ctx = McpContext::new(cx.clone(), 1);
-                let project_key = format!("/tmp/resources-tool-identity-{}", unique_suffix());
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-tool-identity-{}",
+                    unique_suffix()
+                ));
 
                 crate::ensure_project(&ctx, project_key.clone(), None)
                     .await
@@ -11488,8 +11502,11 @@ mod resource_shape_tests {
     fn tool_send_and_reply_success_are_immediately_visible_via_inbox_reads() {
         with_serialized_resources(|| {
             run_async(|cx| async move {
-                let ctx = McpContext::new(cx.clone(), 1);
-                let project_key = format!("/tmp/resources-tool-messaging-{}", unique_suffix());
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-tool-messaging-{}",
+                    unique_suffix()
+                ));
 
                 crate::ensure_project(&ctx, project_key.clone(), None)
                     .await
@@ -11554,9 +11571,7 @@ mod resource_shape_tests {
                     .await
                     .expect("send_message"),
                 );
-                let sent_id = sent["deliveries"][0]["payload"]["id"]
-                    .as_i64()
-                    .expect("sent message id");
+                let sent_id = sent["message_id"].as_i64().expect("sent message id");
 
                 let recipient_inbox_tool = parse_json(
                     &crate::fetch_inbox(
@@ -11624,9 +11639,7 @@ mod resource_shape_tests {
                     .await
                     .expect("reply_message"),
                 );
-                let reply_id = reply["deliveries"][0]["payload"]["id"]
-                    .as_i64()
-                    .expect("reply message id");
+                let reply_id = reply["message_id"].as_i64().expect("reply message id");
 
                 let sender_inbox_tool = parse_json(
                     &crate::fetch_inbox(
@@ -11682,7 +11695,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-attachments-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-attachments-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -11823,7 +11839,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-shared-acks-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-shared-acks-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap();
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -11926,7 +11945,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-ack-metadata-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-ack-metadata-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap();
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -12108,7 +12130,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-malformed-metadata-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-malformed-metadata-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -12188,7 +12213,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-orphaned-sender-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-orphaned-sender-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -12249,7 +12277,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-case-insensitive-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-case-insensitive-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -12370,7 +12401,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-project-slug-case-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-project-slug-case-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -12691,7 +12725,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-thread-toggle-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-thread-toggle-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let sender = register_agent(&cx, &pool, project_id, "GrayPine").await;
@@ -12767,7 +12804,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-reservations-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-reservations-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "AmberRiver").await;
@@ -12857,7 +12897,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-page-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-page-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "AmberRiver").await;
@@ -12906,7 +12949,14 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-missing-workspace-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-missing-workspace-{}",
+                    unique_suffix()
+                ));
+                // Model disappearance after an approved producer created the
+                // workspace; retain it beside the original path for inspection.
+                std::fs::rename(&project_key, format!("{project_key}-unavailable"))
+                    .expect("make this private workspace unavailable without deleting it");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "AmberRiver").await;
@@ -13174,7 +13224,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-orphaned-holder-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-orphaned-holder-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let holder = register_agent(&cx, &pool, project_id, "AmberRiver").await;
@@ -13271,7 +13324,10 @@ mod resource_shape_tests {
         with_serialized_resources_env(&[("WORKTREES_ENABLED", "true")], || {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-orphaned-product-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-orphaned-product-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
 
@@ -13330,7 +13386,10 @@ mod resource_shape_tests {
                 mcp_agent_mail_storage::wbq_start();
 
                 let pool = seed_pool();
-                let project_key = format!("/tmp/resources-release-artifacts-{}", unique_suffix());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-release-artifacts-{}",
+                    unique_suffix()
+                ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "AmberRiver").await;
@@ -13724,8 +13783,11 @@ mod resource_shape_tests {
     fn tool_list_agents_returns_registered_agents() {
         with_serialized_resources(|| {
             run_async(|cx: Cx| async move {
-                let ctx = McpContext::new(cx.clone(), 1);
-                let project_key = format!("/tmp/resources-tool-list-agents-{}", unique_suffix());
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let project_key = crate::test_support::project_key(&format!(
+                    "resources-tool-list-agents-{}",
+                    unique_suffix()
+                ));
 
                 crate::ensure_project(&ctx, project_key.clone(), None)
                     .await
