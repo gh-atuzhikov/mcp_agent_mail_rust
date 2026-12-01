@@ -21,6 +21,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
+      # bench_atc_perf_gate.sh:14 reads this operator override into BENCH_TMPDIR_ROOT.
+      ATC_GATE_TMPDIR_ROOT: ${{ github.workspace }}/.slop/atc-perf-tmp
       GATE_OUTPUT_DIR: tests/artifacts/perf/atc_perf_gate/${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v4
