@@ -42177,14 +42177,20 @@ mod tests {
                 .set_bool("core.filemode", false)
                 .unwrap();
             let config = test_config(&root);
-            let raw_name = b"raw-\xff.sh";
+            // APFS refuses invalid UTF-8 worktree names. Keep every mode
+            // assertion there; Linux additionally exercises raw index bytes.
+            let raw_name: &[u8] = if cfg!(target_os = "linux") {
+                b"raw-\xff.sh"
+            } else {
+                b"raw-name.sh"
+            };
             let raw_path = root.join(std::ffi::OsString::from_vec(raw_name.to_vec()));
             fs::write(&raw_path, b"raw tracked bytes\n").unwrap();
             fs::write(root.join("tracked.sh"), b"original\n").unwrap();
             let mut builder = repo.treebuilder(None).unwrap();
             builder
                 .insert(
-                    raw_name.as_slice(),
+                    raw_name,
                     repo.blob(b"raw tracked bytes\n").unwrap(),
                     0o100755,
                 )
