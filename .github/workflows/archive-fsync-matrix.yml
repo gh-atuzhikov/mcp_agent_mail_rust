@@ -274,6 +274,18 @@ jobs:
       MATRIX_OUTPUT_DIR: ${{ github.workspace }}/tests/artifacts/perf/archive_fsync_matrix/${{ github.run_id }}-${{ github.run_attempt }}/apfs
     steps:
       - uses: actions/checkout@v4
+      - name: Use the existing canonical macOS temporary directory
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          raw = os.environ["TMPDIR"]
+          root = Path(raw).resolve(strict=True)
+          if not root.is_dir() or any(c in raw or c in str(root) for c in "\r\n"):
+              raise SystemExit("TMPDIR must name an existing directory without line breaks")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"TMPDIR={root}\n")
+          PY
 
       - uses: dtolnay/rust-toolchain@nightly
 

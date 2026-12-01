@@ -54,6 +54,20 @@ jobs:
           ref: ${{ inputs.source_sha || github.sha }}
           persist-credentials: false
 
+      - name: Use the existing canonical macOS temporary directory
+        if: runner.os == 'macOS'
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          raw = os.environ["TMPDIR"]
+          root = Path(raw).resolve(strict=True)
+          if not root.is_dir() or any(c in raw or c in str(root) for c in "\r\n"):
+              raise SystemExit("TMPDIR must name an existing directory without line breaks")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"TMPDIR={root}\n")
+          PY
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: nightly-2026-08-31
