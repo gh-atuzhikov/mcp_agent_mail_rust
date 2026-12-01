@@ -168,24 +168,97 @@ mod container_release_contract {
     fn assigned_value<'a>(text: &'a str, prefix: &str, separator: char) -> Option<&'a str> {
         text.lines().map(str::trim).find_map(|line| {
             line.strip_prefix(prefix)
-                .and_then(|rest| rest.strip_prefix(separator))
+                .and_then(|rest| rest.trim_start().strip_prefix(separator))
                 .map(str::trim)
         })
     }
 
-    /// Check Cargo's actual workspace declarations against the release pin.
-    /// The source container consumes these declarations with `--locked`.
+    /// The reviewed registry archives' .cargo_vcs_info.json all identify this
+    /// release commit. Bind their exact checksums, versions and declarations;
+    /// the source container consumes this graph with `--locked`.
     #[test]
     fn cargo_frankensearch_declarations_match_the_dist_commit() {
         let dist = read(".github/workflows/dist.yml");
         let dist_commit = assigned_value(&dist, "FRANKENSEARCH_COMMIT", ':')
             .expect("dist.yml declares FRANKENSEARCH_COMMIT");
-        assert_eq!(dist_commit.len(), 40, "dist.yml commit must be a full SHA");
-        assert!(
-            dist_commit
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "dist.yml commit must be lowercase hex"
+        assert_eq!(
+            dist_commit, "d1b9da15b384f587a0acaca3173756417aa557b4",
+            "registry archive provenance must be reviewed again when the release pin changes"
+        );
+        let reviewed = [
+            (
+                "frankensearch",
+                "0.8.0",
+                "a2049d321f164d3869ea2009cd812055ac21e65f0232d56a343fb85245c0cce7",
+            ),
+            (
+                "frankensearch-core",
+                "0.5.0",
+                "6efab8b9a03f2bc8aec22e74b8e06829bef993c1bd80fbd17412e62764fe9111",
+            ),
+            (
+                "frankensearch-embed",
+                "0.5.0",
+                "3cdf85a1ea68080476d6d8ba3184fa559653fb882f301fa36fd469cebc84810b",
+            ),
+            (
+                "frankensearch-fusion",
+                "0.5.0",
+                "4f2c2c141f41e90a91338ffee69cc3b8fdec4f74dd54a44112e0332348b1108c",
+            ),
+            (
+                "frankensearch-index",
+                "0.5.0",
+                "5d715d1d893f86f1cf1708fd8134a3826b90a12923cbcfd144f2b65595c69a86",
+            ),
+            (
+                "frankensearch-lexical",
+                "0.5.0",
+                "e74a4e000d0f3fd95cb538129c6a9476e9703feaf9aaf93bb6f1c86d9db1faf2",
+            ),
+            (
+                "frankensearch-quill",
+                "0.5.0",
+                "7a5b0b3050863d853455694c1a78e5d671c07a61d56b7a6d4722abfe5709b5ba",
+            ),
+            (
+                "frankensearch-rerank",
+                "0.6.0",
+                "88785122f9c3a3fd7bd094935b274f20ebe2cc9b6c99b7cf2c9facc8efa798de",
+            ),
+        ];
+        const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+        let lock = read("Cargo.lock");
+        let mut locked = std::collections::BTreeSet::new();
+        for package in lock.split("[[package]]").skip(1) {
+            let name = assigned_value(package, "name", '=').expect("locked package name");
+            let name = name.trim_matches('"');
+            if name != "frankensearch" && !name.starts_with("frankensearch-") {
+                continue;
+            }
+            let (_, version, checksum) = reviewed
+                .iter()
+                .find(|(known, _, _)| *known == name)
+                .unwrap_or_else(|| panic!("unreviewed FrankenSearch package {name}"));
+            assert!(locked.insert(name), "duplicate locked package {name}");
+            for (key, expected) in [
+                ("version", *version),
+                ("source", REGISTRY),
+                ("checksum", *checksum),
+            ] {
+                assert_eq!(
+                    assigned_value(package, key, '='),
+                    Some(format!("\"{expected}\"").as_str()),
+                    "locked {name} {key} drifted"
+                );
+            }
+        }
+        assert_eq!(
+            locked,
+            reviewed
+                .iter()
+                .map(|(name, _, _)| *name)
+                .collect::<std::collections::BTreeSet<_>>()
         );
         let result = std::process::Command::new("cargo")
             .args([
@@ -206,23 +279,38 @@ mod container_release_contract {
         );
         let metadata: serde_json::Value =
             serde_json::from_slice(&result.stdout).expect("Cargo emits valid metadata JSON");
-        let expected =
-            format!("git+https://github.com/Dicklesworthstone/frankensearch?rev={dist_commit}");
-        let mut declarations = 0;
+        let mut declarations = std::collections::BTreeSet::new();
         for package in metadata["packages"].as_array().expect("workspace packages") {
             for dependency in package["dependencies"].as_array().expect("dependencies") {
                 let name = dependency["name"].as_str().expect("dependency name");
                 if name == "frankensearch" || name.starts_with("frankensearch-") {
+                    let (_, version, _) = reviewed[..5]
+                        .iter()
+                        .find(|(known, _, _)| *known == name)
+                        .unwrap_or_else(|| {
+                            panic!("unreviewed direct FrankenSearch dependency {name}")
+                        });
                     assert_eq!(
                         dependency["source"].as_str(),
-                        Some(expected.as_str()),
-                        "Cargo declaration for {name} drifted from dist.yml"
+                        Some(REGISTRY),
+                        "Cargo declaration for {name} must use the reviewed registry source"
                     );
-                    declarations += 1;
+                    assert_eq!(
+                        dependency["req"].as_str(),
+                        Some(format!("={version}").as_str()),
+                        "Cargo declaration for {name} must stay exactly pinned"
+                    );
+                    declarations.insert(name);
                 }
             }
         }
-        assert!(declarations > 0, "no FrankenSearch declarations inspected");
+        assert_eq!(
+            declarations,
+            reviewed[..5]
+                .iter()
+                .map(|(name, _, _)| *name)
+                .collect::<std::collections::BTreeSet<_>>()
+        );
     }
 
     #[test]
