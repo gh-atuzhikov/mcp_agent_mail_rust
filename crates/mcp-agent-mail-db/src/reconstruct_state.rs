@@ -18,7 +18,7 @@ use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlmodel_core::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -696,6 +696,7 @@ pub(crate) fn restore(
         .ok()
         .flatten();
     let mut contact_versions = BTreeMap::new();
+    let mut receipt_keys = BTreeSet::new();
     let records = crate::recovery_state::visit_records_with_inventory(storage_root, |record| {
         match record {
             RecoveryRecord::Project(project) => {
@@ -722,11 +723,17 @@ pub(crate) fn restore(
             }
             RecoveryRecord::Receipt(receipt) => {
                 restore_receipt(conn, &receipt)?;
-                restored.receipts += 1;
+                // A baseline and its later per-key record can describe the
+                // same receipt. Replay both, but report restored identities.
+                receipt_keys.insert((
+                    receipt.shared,
+                    receipt.message_project.id,
+                    receipt.message_id,
+                    receipt.agent.id,
+                ));
             }
             RecoveryRecord::Contact(contact) => {
                 restore_contact(conn, contact, !reset_cursors, &mut contact_versions)?;
-                restored.contacts += 1;
             }
             RecoveryRecord::ThreadAssignment(assignment) => {
                 restore_thread_assignment(conn, assignment)?;
@@ -734,6 +741,8 @@ pub(crate) fn restore(
         }
         Ok(())
     })?;
+    restored.receipts = receipt_keys.len();
+    restored.contacts = contact_versions.len();
     let (manifest, inventory) = records.unzip();
     if manifest.as_ref() != expected_manifest {
         return Err(error(
@@ -1917,7 +1926,9 @@ mod tests {
         // make the only recovery authority the archive and its state records.
         std::fs::rename(&source, directory.path().join("quarantined.sqlite3")).unwrap();
         let rebuilt = directory.path().join("rebuilt.sqlite3");
-        crate::reconstruct::reconstruct_from_archive(&rebuilt, &root).unwrap();
+        let stats = crate::reconstruct::reconstruct_from_archive(&rebuilt, &root).unwrap();
+        assert_eq!(stats.archived_receipts, 2);
+        assert_eq!(stats.archived_contacts, 1);
         let conn = CanonicalDbConn::open_file(rebuilt.to_str().unwrap()).unwrap();
         let direct = conn.query_sync("SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=4000 AND agent_id=121", &[]).unwrap();
         assert_eq!(direct[0].get_named::<i64>("read_ts").unwrap(), 100);
