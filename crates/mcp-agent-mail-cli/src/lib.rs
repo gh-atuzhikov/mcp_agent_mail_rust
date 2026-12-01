@@ -18046,7 +18046,10 @@ fn require_inbox_events_read_schema(
             .query_sync(&format!("PRAGMA index_info({index})"), &[])
             .map_err(|error| unavailable(format!("inspect {index}: {error}")))?
             .iter()
-            .map(|row| row.get_named::<String>("name"))
+            .map(|row| {
+                row.get_named::<String>("name")
+                    .map_err(|error| error.to_string())
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| unavailable(format!("decode {index}: {error}")))?;
         if !columns
