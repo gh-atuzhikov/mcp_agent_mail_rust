@@ -7989,6 +7989,7 @@ first body
 
     #[test]
     fn quick_reply_snapshot_draft_stays_untrusted_after_browser_returns_to_live_database() {
+        let _runtime = crate::tui_screens::OperatorTestRuntime::new();
         let snapshot_root = tempdir().unwrap();
         let (storage_root, db_path) = write_archive_ahead_fixture(snapshot_root.path());
         let snapshot_state = TuiSharedState::new(&mcp_agent_mail_core::Config {
@@ -9181,6 +9182,20 @@ first body
         .collect()
     }
 
+    fn with_compose_lifecycle_roots<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let root = dir.canonicalize().expect("canonical lifecycle root");
+        let root = root.to_string_lossy();
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("PROJECT_ALLOWED_ROOTS", root.as_ref())],
+            || {
+                // Submission captures this actual runtime and the operator's
+                // configured roots before the scoped globals are restored.
+                let _runtime = crate::tui_screens::OperatorTestRuntime::new();
+                f()
+            },
+        )
+    }
+
     #[test]
     fn compose_roster_canonicalizes_before_lifecycle_filtering_and_preserves_history() {
         let (_dir, _config, conn) = compose_lifecycle_fixture();
@@ -9297,7 +9312,8 @@ first body
             ["BlueLake", "GreenStone"]
         );
 
-        let cmd = screen.submit_compose_form(Some(&state));
+        let cmd =
+            with_compose_lifecycle_roots(_dir.path(), || screen.submit_compose_form(Some(&state)));
         assert!(screen.compose_form.as_ref().unwrap().is_submitting());
         assert!(
             screen
@@ -9332,7 +9348,8 @@ first body
              CREATE TABLE agent_deregistrations (unexpected TEXT);",
         )
         .unwrap();
-        let cmd = screen.submit_compose_form(Some(&state));
+        let cmd =
+            with_compose_lifecycle_roots(_dir.path(), || screen.submit_compose_form(Some(&state)));
         let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
         assert_eq!(status, "error");
         let form = screen
@@ -9382,7 +9399,9 @@ first body
             .execute_raw("INSERT INTO agent_deregistrations VALUES (1, 30)")
             .unwrap();
 
-        let cmd = screen.submit_quick_reply_form(Some(&state));
+        let cmd = with_compose_lifecycle_roots(_dir.path(), || {
+            screen.submit_quick_reply_form(Some(&state))
+        });
         assert!(screen.quick_reply_form.as_ref().unwrap().is_submitting());
         assert!(
             screen
@@ -9509,7 +9528,9 @@ first body
             let admission = MessageBrowserScreen::live_quick_reply_recipient(&context, &config);
             if let Some(reason) = refusal {
                 assert!(admission.unwrap_err().contains(reason));
-                let cmd = screen.submit_quick_reply_form(Some(&state));
+                let cmd = with_compose_lifecycle_roots(_dir.path(), || {
+                    screen.submit_quick_reply_form(Some(&state))
+                });
                 let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
                 assert_eq!(status, "error");
                 let form = screen
@@ -9564,7 +9585,9 @@ first body
                 .execute_raw(change)
                 .unwrap();
             let before = compose_history_values(screen.db_conn.as_ref().unwrap());
-            let cmd = screen.submit_quick_reply_form(Some(&state));
+            let cmd = with_compose_lifecycle_roots(_dir.path(), || {
+                screen.submit_quick_reply_form(Some(&state))
+            });
             let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
             assert_eq!(status, "error");
             let form = screen
