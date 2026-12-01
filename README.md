@@ -653,7 +653,6 @@ am                                      # Start server + TUI (non-interactive: r
 am serve-http --port 9000               # Different port
 am serve-http --setup                   # Explicitly update detected MCP clients before serving
 am serve-http --host 0.0.0.0            # Bind to all interfaces
-am serve-http --no-auth                 # Skip authentication (local dev)
 am serve-http --path api                # Use /api/ transport instead of /mcp/
 am --help                               # Full operator CLI
 ```
@@ -841,8 +840,8 @@ reads the file directly without copying its contents into the process environmen
 Re-run `am service install` after upgrading to replace an older definition that
 embeds the token. Reinstallation preserves the configured credential, migrates
 an existing service's inline token when no newer token is configured, and repairs
-file permissions. Installations using `--no-auth` do not create or reference a
-credential file. Service installation does not rewrite your `config.env`.
+file permissions. Unauthenticated HTTP service installation is unsupported.
+Service installation does not rewrite your `config.env`.
 
 `HTTP_BEARER_TOKEN_FILE` can also be set in the process environment or user-global
 `config.env`. It takes precedence over `HTTP_BEARER_TOKEN` and must name an absolute
@@ -1547,14 +1546,13 @@ for the shipped replay boundary and the still-deferred live parity contract.
 | `/mail/api/projects/{project}/agents` | JSON roster for one project |
 | `/mail/archive/*` | Archive browser and time-travel routes |
 
-Auth: HTTP authentication is off when neither `HTTP_BEARER_TOKEN` (including a
-credential loaded through `HTTP_BEARER_TOKEN_FILE`) nor JWT auth
-is configured; this supports the trusted-local deployment described in
-[`SECURITY.md`](SECURITY.md). Configure a bearer token or JWT before exposing the
-server beyond loopback. With auth configured,
-`HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true` explicitly permits the guarded local
-bypass; it is not needed for no-token operation. These transport controls do not
-isolate hostile clients sharing the same OS account or bearer credential.
+Auth: HTTP startup requires `HTTP_BEARER_TOKEN` (including a credential loaded
+through `HTTP_BEARER_TOKEN_FILE`) or configured JWT authentication, including on
+loopback. Tokens, JWT claims, roles and browser trust must satisfy
+[`SECURITY.md`](SECURITY.md#http-and-browser-migration). The localhost bypass and
+disabled RBAC are refused. Open the browser sign-in page without credentials in
+the URL. These controls do not isolate hostile clients sharing the same OS
+account or bearer credential.
 
 ### Browsing conversations
 

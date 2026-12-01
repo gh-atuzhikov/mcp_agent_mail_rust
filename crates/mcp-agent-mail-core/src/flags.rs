@@ -759,13 +759,13 @@ pub const FLAG_REGISTRY: &[FlagDefinition] = &[
         env_var: "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED",
         kind: FlagKind::Bool,
         default_value: "false",
-        doc: "Permit unauthenticated localhost HTTP access for local development only.",
+        doc: "Unsupported localhost authentication bypass; HTTP startup rejects true.",
         stability: FlagStability::Experimental,
         subsystem: "http",
         affected_subsystems: &["http", "server"],
         dynamic_toggle: false,
         restart_required: true,
-        notes: Some("Changing this only affects newly started HTTP servers."),
+        notes: Some("Keep false; authenticated HTTP is required on loopback as well."),
         resolve_value: current_http_allow_localhost_unauthenticated,
         resolve_source: |config| {
             process_or_config_source(config, "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED")

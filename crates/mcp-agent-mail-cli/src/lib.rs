@@ -46818,6 +46818,12 @@ fn detect_service_backend() -> CliResult<ServiceBackend> {
 // -- Install ----------------------------------------------------------------
 
 fn handle_service_install(host: Option<String>, port: Option<u16>, no_auth: bool) -> CliResult<()> {
+    if no_auth {
+        return Err(CliError::InvalidArgument(
+            "unauthenticated HTTP services are unsupported; configure a bearer token or JWT"
+                .to_string(),
+        ));
+    }
     let am_bin = resolve_am_binary_path()?;
     let backend = detect_service_backend()?;
 
