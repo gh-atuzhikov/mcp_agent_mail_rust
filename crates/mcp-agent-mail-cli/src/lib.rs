@@ -41564,7 +41564,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                     Some(&server_config.storage_root),
                     "mail inbox",
                 )?;
-                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
                 let proj = resolve_project_async(&cx, read_pool.pool(), &project_key).await?;
                 let pid = proj.id.unwrap_or(0);
                 let agent = resolve_agent_async(&cx, read_pool.pool(), pid, &agent_name).await?;
@@ -41676,7 +41676,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open()?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
             let pid = proj.id.unwrap_or(0);
             let agent = resolve_agent_async(&cx, &ctx.pool, pid, &agent_name).await?;
@@ -41749,7 +41749,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open()?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
             let pid = proj.id.unwrap_or(0);
             let agent = resolve_agent_async(&cx, &ctx.pool, pid, &agent_name).await?;
@@ -41939,7 +41939,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                     "mail search",
                 )
             })?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, read_pool.pool(), &project_key).await?;
             let pid = proj.id.unwrap_or(0);
 
@@ -42811,7 +42811,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open_for_read("agents list")?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
 
             let agents = match mcp_agent_mail_db::queries::list_active_agents_bounded(
@@ -42897,7 +42897,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open_for_read("agents show")?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
 
             let row = match mcp_agent_mail_db::queries::get_agent(
@@ -42963,7 +42963,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             if !std::path::Path::new(&project_key).is_absolute()
                 && let Ok(ctx) = context::AsyncCliContext::open_for_read("agents resolve-pane")
             {
-                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
                 if let Ok(proj) = resolve_project_async(&cx, &ctx.pool, &project_key).await
                     && proj.human_key != project_key
                 {
@@ -43287,7 +43287,7 @@ async fn handle_agents_set_reaper_exempt(
     };
     require_initialized_mailbox()?;
     let config = Config::from_env();
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let payload = if dry_run {
         // Unlike open_for_read, this path has no missing-mailbox fallback
         // that could create a database if the source disappears after the check.
@@ -43479,7 +43479,7 @@ async fn handle_agents_reap(
     } else {
         context::AsyncCliContext::open()?
     };
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let payload = agents_reap_payload(&cx, &ctx.pool, stale_days, project_key, dry_run).await?;
     render_agents_reap_payload(&payload, fmt, dry_run, stale_days);
     Ok(())
@@ -101948,7 +101948,7 @@ async fn post_jsonrpc_request_with_client(
 
     // Production request-scoped Cx minted from the running runtime (asupersync
     // 0.5 makes both `Cx::for_testing()` and `Cx::for_request()` test-only).
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let request = Box::pin(client.request(&cx, Method::Post, server_url, headers, body));
     let response = match timeout(wall_now(), Duration::from_secs(timeout_seconds), request).await {
         Ok(Ok(resp)) => resp,
@@ -103200,7 +103200,7 @@ async fn call_send_message_tool_locally(
     sender_token: Option<&str>,
 ) -> CliResult<serde_json::Value> {
     let ctx = McpContext::new(
-        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE),
+        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?,
         1,
     );
     let payload = mcp_agent_mail_tools::messaging::send_message(
@@ -103237,7 +103237,7 @@ async fn call_reply_message_tool_locally(
     sender_token: Option<&str>,
 ) -> CliResult<serde_json::Value> {
     let ctx = McpContext::new(
-        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE),
+        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?,
         1,
     );
     let payload = mcp_agent_mail_tools::messaging::reply_message(
@@ -103669,7 +103669,7 @@ async fn handle_products_async(action: ProductsCommand) -> CliResult<()> {
     let bearer_token = local_server_bearer_token(&config);
     let bearer = bearer_token.as_deref();
 
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let canonical_read_pool;
     let live_pool;
     let pool = match classify_products_pool_mode(&action) {
@@ -105046,7 +105046,7 @@ async fn apply_agent_start_fix(report: &AgentStartReport) -> CliResult<AgentStar
 
     reject_local_registration_if_proof_gate_enabled("agent-start --fix")?;
     let ctx = context::AsyncCliContext::open()?;
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let project = resolve_project_async(&cx, &ctx.pool, &report.project.key).await?;
     let project_id = project.id.unwrap_or(0);
     let agent = outcome_to_result(

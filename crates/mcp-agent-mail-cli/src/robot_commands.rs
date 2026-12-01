@@ -13604,7 +13604,7 @@ where
 {
     let payload = crate::context::run_async(async move {
         let ctx = McpContext::new(
-            mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE),
+            mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?,
             1,
         );
         call(ctx).await.map_err(navigate_mcp_error_to_cli_error)
