@@ -7,6 +7,9 @@ on:
       - '**/Cargo.lock'
       - 'deny.toml'
       - 'rust-toolchain.toml'
+      - '.cargo/**'
+      - '.github/workflows/ci.yml'
+      - '.github/workflows/dist.yml'
       - '.github/workflows/supply-chain-audit.yml'
       - 'crates/**'
       - 'tests/**'
@@ -28,6 +31,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: 2
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   native-security:
@@ -62,6 +68,25 @@ jobs:
         with:
           cache-on-failure: true
 
+      - name: Verify transitive curve backend containment
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .slop/security
+          cargo rustc --locked -p curve25519-dalek@4.1.3 --lib -- --print cfg \
+            | tee .slop/security/curve-native.cfg
+          grep -Fx 'curve25519_dalek_backend="serial"' .slop/security/curve-native.cfg
+          RUSTFLAGS='--cfg curve25519_dalek_backend="serial" -C target-feature=+avx512ifma,+avx512vl' \
+            cargo rustc --locked --target x86_64-unknown-linux-gnu \
+              -p curve25519-dalek@4.1.3 --lib -- --print cfg \
+            | tee .slop/security/curve-avx512-target.cfg
+          grep -Fx 'curve25519_dalek_backend="serial"' .slop/security/curve-avx512-target.cfg
+          if grep -E 'curve25519_dalek_backend="(avx512|unstable_avx512)"' .slop/security/curve-*.cfg; then
+            echo "Affected curve backend is enabled" >&2
+            exit 1
+          fi
+
       - name: Check production feature graph
         run: cargo check --locked --workspace --lib --bins
 
@@ -83,7 +108,7 @@ jobs:
       - name: Run native security regressions
         run: >-
           cargo nextest run --locked --workspace
-          -E 'test(security_) | test(jwt_) | test(fork_self_update_) | test(session_identity)'
+          -E 'test(security_) | test(jwt_) | test(fork_self_update_) | test(session_identity) | test(crypto::)'
 
   supply-chain-audit:
     name: cargo-audit + cargo-deny
