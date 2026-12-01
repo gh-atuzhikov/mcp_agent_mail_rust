@@ -278,7 +278,7 @@ fn initialize_inbox_session(
             ),
             ("Authorization".into(), format!("Bearer {bearer}")),
         ];
-        let initialize = json!({"jsonrpc":"2.0", "id":"gh374-initialize", "method":"initialize",
+        let request_body = json!({"jsonrpc":"2.0", "id":"gh374-initialize", "method":"initialize",
             "params":{"protocolVersion":"2025-06-18", "capabilities":{},
                 "clientInfo":{"name":"gh374-owned-reader", "version":"1"}}});
         let response = client
@@ -287,15 +287,15 @@ fn initialize_inbox_session(
                 Method::Post,
                 &endpoint,
                 headers.clone(),
-                initialize.to_string().into_bytes(),
+                request_body.to_string().into_bytes(),
                 HTTP_BOUND,
             )
             .await
             .unwrap();
         assert_eq!(response.status, 200);
-        let initialized: Value = serde_json::from_slice(&response.body).unwrap();
-        assert_eq!(initialized["id"], "gh374-initialize");
-        assert!(initialized.get("error").is_none());
+        let handshake: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(handshake["id"], "gh374-initialize");
+        assert!(handshake.get("error").is_none());
         let mut ids = response
             .headers
             .iter()
@@ -305,7 +305,7 @@ fn initialize_inbox_session(
         assert!(
             !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
         );
-        let protocol = initialized["result"]["protocolVersion"]
+        let protocol = handshake["result"]["protocolVersion"]
             .as_str()
             .unwrap()
             .to_string();
