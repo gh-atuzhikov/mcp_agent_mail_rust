@@ -536,9 +536,11 @@ start_server() {
         "STORAGE_ROOT=${storage_root}"
         "HTTP_HOST=127.0.0.1"
         "HTTP_PORT=${port}"
-        "HTTP_RBAC_ENABLED=0"
+        "HTTP_RBAC_ENABLED=1"
         "HTTP_RATE_LIMIT_ENABLED=0"
         "HTTP_JWT_ENABLED=0"
+        "HTTP_CORS_ENABLED=0"
+        "HTTP_CORS_ORIGINS="
         "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0"
         "HTTP_BEARER_TOKEN=${FIXTURE_BEARER}"
         "HTTP_OPERATOR_BEARER_TOKEN="
@@ -567,9 +569,11 @@ start_server() {
         export HTTP_PORT="${port}"
 
         # Conservative defaults; suite cases override as needed.
-        export HTTP_RBAC_ENABLED="0"
+        export HTTP_RBAC_ENABLED="1"
         export HTTP_RATE_LIMIT_ENABLED="0"
         export HTTP_JWT_ENABLED="0"
+        export HTTP_CORS_ENABLED="0"
+        export HTTP_CORS_ORIGINS=""
         export HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED="0"
         # Ensure the suite is hermetic even if the developer has a token in
         # ~/.mcp_agent_mail/.env (full_env_value() would otherwise pick it up).
@@ -674,6 +678,37 @@ e2e_assert_contains "startup rejection explains missing HTTP authority" \
     "$(cat "${E2E_ARTIFACT_DIR}/unauthenticated_startup.log")" \
     "HTTP requires HTTP_BEARER_TOKEN or JWT authentication"
 
+e2e_case_banner "Authenticated HTTP startup rejects wildcard CORS"
+WORK_WILDCARD="$(e2e_mktemp "e2e_http_wildcard")"
+set +e
+HTTP_BEARER_TOKEN="${FIXTURE_BEARER}" HTTP_JWT_ENABLED=0 HTTP_RBAC_ENABLED=1 \
+HTTP_OPERATOR_BEARER_TOKEN="" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
+HTTP_CORS_ENABLED=1 HTTP_CORS_ORIGINS='*' \
+DATABASE_URL="sqlite:////${WORK_WILDCARD}/db.sqlite3" \
+STORAGE_ROOT="${WORK_WILDCARD}/archive" \
+    python3 - "${BIN}" "$(pick_port)" <<'PY' \
+    >"${E2E_ARTIFACT_DIR}/wildcard_startup.log" 2>&1
+import os, subprocess, sys
+env = dict(os.environ)
+env.pop("HTTP_BEARER_TOKEN_FILE", None)
+try:
+    result = subprocess.run([sys.argv[1], "serve", "--host", "127.0.0.1", "--port",
+                             sys.argv[2], "--no-tui"], env=env, timeout=10)
+except subprocess.TimeoutExpired:
+    raise SystemExit("wildcard startup did not reject within the negative probe bound")
+raise SystemExit(result.returncode)
+PY
+WILDCARD_RC=$?
+set -e
+if [ "${WILDCARD_RC}" -ne 0 ]; then
+    e2e_pass "wildcard CORS startup exits nonzero"
+else
+    e2e_fatal "wildcard CORS startup unexpectedly succeeded"
+fi
+e2e_assert_contains "startup rejection identifies wildcard CORS" \
+    "$(cat "${E2E_ARTIFACT_DIR}/wildcard_startup.log")" \
+    "HTTP_CORS_ORIGINS requires explicit origins, not a wildcard"
+
 # ---------------------------------------------------------------------------
 # Run 1: health + bearer auth + OPTIONS bypass + CORS + well-known
 # ---------------------------------------------------------------------------
@@ -692,7 +727,7 @@ API_URL="${URL_BASE}/api/"
 PID1="$(start_server "run1" "${PORT1}" "${DB1}" "${STORAGE1}" "${BIN}" \
     "HTTP_BEARER_TOKEN=${TOKEN}" \
     "HTTP_CORS_ENABLED=1" \
-    "HTTP_CORS_ORIGINS=*" \
+    "HTTP_CORS_ORIGINS=https://example.test" \
     "HTTP_CORS_ALLOW_CREDENTIALS=0" \
     "HTTP_CORS_ALLOW_METHODS=GET,POST,OPTIONS" \
     "HTTP_CORS_ALLOW_HEADERS=Content-Type,Authorization" \
@@ -736,6 +771,17 @@ else
     e2e_fail "expected 200 or 204 (got ${S_OPT})"
 fi
 e2e_assert_contains "has access-control-allow-origin" "$(cat "${E2E_ARTIFACT_DIR}/run1_options_api_headers.txt" 2>/dev/null || true)" "access-control-allow-origin"
+OPTIONS_ORIGIN="$(python3 - "${E2E_ARTIFACT_DIR}/run1_options_api_headers.txt" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8") as headers:
+    for line in headers:
+        name, _, value = line.partition(":")
+        if name.lower() == "access-control-allow-origin":
+            print(value.strip())
+            break
+PY
+)"
+e2e_assert_eq "OPTIONS allows only the reviewed origin" "https://example.test" "${OPTIONS_ORIGIN}"
 
 e2e_case_banner "POST /api/ without Authorization returns 401"
 PAYLOAD_HC="$(jsonrpc_tools_call_payload "health_check" "{}")"
