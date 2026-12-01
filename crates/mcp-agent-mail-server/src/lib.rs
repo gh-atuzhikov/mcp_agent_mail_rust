@@ -30254,29 +30254,29 @@ first body
             database_url: "sqlite:///:memory:".to_string(),
             ..Default::default()
         };
-        let state = build_state(config);
+        with_ready_health_state(config, |state, _| {
+            let req = make_request(Http1Method::Get, "/api/", &[]);
+            let resp = block_on(state.handle(req));
+            assert_eq!(resp.status, 401);
+            let body: serde_json::Value =
+                serde_json::from_slice(&resp.body).expect("bearer auth response json");
+            assert_eq!(body["detail"], "Unauthorized");
 
-        let req = make_request(Http1Method::Get, "/api/", &[]);
-        let resp = block_on(state.handle(req));
-        assert_eq!(resp.status, 401);
-        let body: serde_json::Value =
-            serde_json::from_slice(&resp.body).expect("bearer auth response json");
-        assert_eq!(body["detail"], "Unauthorized");
-
-        // Health routes must bypass bearer auth.
-        for path in &[
-            "/health/liveness",
-            "/health/readiness",
-            "/health",
-            "/healthz",
-        ] {
-            let req_health = make_request(Http1Method::Get, path, &[]);
-            let resp_health = block_on(state.handle(req_health));
-            assert_eq!(
-                resp_health.status, 200,
-                "health path should bypass auth: {path}"
-            );
-        }
+            // Health routes must bypass bearer auth.
+            for path in &[
+                "/health/liveness",
+                "/health/readiness",
+                "/health",
+                "/healthz",
+            ] {
+                let req_health = make_request(Http1Method::Get, path, &[]);
+                let resp_health = block_on(state.handle(req_health));
+                assert_eq!(
+                    resp_health.status, 200,
+                    "health path should bypass auth: {path}"
+                );
+            }
+        });
     }
 
     #[test]
@@ -46287,7 +46287,7 @@ first body
 
     #[test]
     fn compat_lock_initialize_handshake_succeeds_on_all_aliases() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         let init_req = serde_json::json!({
@@ -46306,7 +46306,7 @@ first body
         let body = serde_json::to_vec(&init_req).expect("serialize");
 
         for &alias in COMPAT_MCP_ALIASES {
-            let mut req = make_request(Http1Method::Post, alias, &[]);
+            let mut req = authenticated_routing_request(Http1Method::Post, alias, &[]);
             req.body = body.clone();
             let resp = block_on(state.handle(req));
             assert_eq!(
