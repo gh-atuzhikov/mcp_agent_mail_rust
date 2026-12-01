@@ -37,6 +37,11 @@ const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const SWEEP_TIMEOUT: Duration = Duration::from_secs(75);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
 const HTTP_TEST_TOKEN: &str = "atc-learning-loop-test-authentication-secret";
+
+struct HttpTestSession {
+    id: String,
+    protocol: String,
+}
 const ACK_OVERDUE_URGENT_AGE_MICROS: i64 = 31 * 60 * 1_000_000;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -118,7 +123,8 @@ fn http_request(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
-) -> std::io::Result<(u16, Vec<u8>)> {
+    session: Option<&HttpTestSession>,
+) -> std::io::Result<(u16, Vec<u8>, Option<String>)> {
     let body = body.unwrap_or(&[]);
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -127,6 +133,14 @@ fn http_request(
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     let _ = write!(request, "Authorization: Bearer {HTTP_TEST_TOKEN}\r\n");
+    request.push_str("Accept: application/json, text/event-stream\r\n");
+    if let Some(session) = session {
+        let _ = write!(
+            request,
+            "Mcp-Session-Id: {}\r\nMCP-Protocol-Version: {}\r\n",
+            session.id, session.protocol
+        );
+    }
     if !body.is_empty() {
         request.push_str("Content-Type: application/json\r\n");
     }
@@ -154,7 +168,55 @@ fn http_request(
         .expect("HTTP status code")
         .parse::<u16>()
         .expect("numeric HTTP status code");
-    Ok((status, response[(header_end + 4)..].to_vec()))
+    let mut ids = header
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
+    let session_id = ids.next().map(|(_, value)| value.trim().to_string());
+    assert!(
+        ids.next().is_none(),
+        "session response header must be unique"
+    );
+    Ok((status, response[(header_end + 4)..].to_vec(), session_id))
+}
+
+fn initialize_http_session(port: u16) -> HttpTestSession {
+    let initialize = serde_json::to_vec(&json!({
+        "jsonrpc":"2.0", "id":"atc-fixture-initialize", "method":"initialize",
+        "params":{"protocolVersion":"2025-06-18", "capabilities":{},
+            "clientInfo":{"name":"atc-learning-fixture", "version":"1"}}
+    }))
+    .unwrap();
+    let (status, body, session_id) = http_request(port, "POST", "/mcp/", Some(&initialize), None)
+        .expect("initialize actual HTTP session");
+    assert_eq!(status, 200);
+    let response: Value = serde_json::from_slice(&body).expect("initialize JSON");
+    assert_eq!(response["id"], "atc-fixture-initialize");
+    assert!(response.get("error").is_none(), "initialize must succeed");
+    let session = HttpTestSession {
+        id: session_id.expect("initialize must retain its owned session"),
+        protocol: response["result"]["protocolVersion"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    };
+    assert!(
+        !session.id.is_empty()
+            && session.id.len() <= 128
+            && session.id.bytes().all(|byte| byte.is_ascii_graphic())
+    );
+    assert!(
+        !session.protocol.is_empty()
+            && session.protocol.bytes().all(|byte| byte.is_ascii_graphic())
+    );
+    let initialized = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    let (status, body, echoed) =
+        http_request(port, "POST", "/mcp/", Some(initialized), Some(&session))
+            .expect("notify initialized actual HTTP session");
+    assert_eq!(status, 202);
+    assert!(body.is_empty());
+    assert!(echoed.as_ref().is_none_or(|id| id == &session.id));
+    session
 }
 
 fn wait_for_readiness(port: u16, server_result_rx: &Receiver<std::io::Result<()>>) {
@@ -163,7 +225,7 @@ fn wait_for_readiness(port: u16, server_result_rx: &Receiver<std::io::Result<()>
         if let Ok(result) = server_result_rx.try_recv() {
             panic!("server exited before readiness probe completed: {result:?}"); // ubs:ignore — real E2E server startup failure must fail its fixture
         }
-        if let Ok((status, body)) = http_request(port, "GET", "/health/readiness", None)
+        if let Ok((status, body, _)) = http_request(port, "GET", "/health/readiness", None, None)
             && status == 200
         {
             let value: Value = serde_json::from_slice(&body).expect("readiness JSON");
@@ -180,7 +242,13 @@ fn wait_for_readiness(port: u16, server_result_rx: &Receiver<std::io::Result<()>
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn call_tool(port: u16, id: u64, tool_name: &str, arguments: Value) -> Value {
+fn call_tool(
+    port: u16,
+    id: u64,
+    tool_name: &str,
+    arguments: Value,
+    session: &HttpTestSession,
+) -> Value {
     let request = json!({
         "jsonrpc": "2.0",
         "id": id,
@@ -191,9 +259,11 @@ fn call_tool(port: u16, id: u64, tool_name: &str, arguments: Value) -> Value {
         }
     });
     let request_body = serde_json::to_vec(&request).expect("serialize JSON-RPC request");
-    let (status, body) =
-        http_request(port, "POST", "/mcp/", Some(&request_body)).expect("POST /mcp/");
+    let (status, body, echoed) =
+        http_request(port, "POST", "/mcp/", Some(&request_body), Some(session))
+            .expect("POST /mcp/");
     assert_eq!(status, 200, "{tool_name} should return HTTP 200");
+    assert!(echoed.as_ref().is_none_or(|id| id == &session.id));
     let response: Value = serde_json::from_slice(&body).expect("JSON-RPC response");
     assert!(
         response.get("error").is_none(),
@@ -491,6 +561,7 @@ fn e2e_message_learning_loop_covers_ack_and_ack_overdue_branches() {
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root_str.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
             ("HTTP_HOST", "127.0.0.1"),
             ("HTTP_PORT", port_str.as_str()),
             ("HTTP_PATH", "/mcp/"),
@@ -523,6 +594,9 @@ fn e2e_message_learning_loop_covers_ack_and_ack_overdue_branches() {
             let server = RunningServer::spawn(server_config);
 
             wait_for_readiness(port, &server.result_rx);
+            let session = initialize_http_session(port);
+            let call_tool =
+                |port, id, name, arguments| call_tool(port, id, name, arguments, &session);
             assert!(
                 atc::atc_enabled(),
                 "the live learning-loop fixture must enable ATC activity tracking"
@@ -943,6 +1017,7 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root_str.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
             ("HTTP_HOST", "127.0.0.1"),
             ("HTTP_PORT", port_str.as_str()),
             ("HTTP_PATH", "/mcp/"),
@@ -970,6 +1045,9 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
             assert!(config.atc_write_mode.is_live());
             let server = RunningServer::spawn(config);
             wait_for_readiness(port, &server.result_rx);
+            let session = initialize_http_session(port);
+            let call_tool =
+                |port, id, name, arguments| call_tool(port, id, name, arguments, &session);
             let pool = get_or_create_pool(&DbPoolConfig::from_env()).expect("fixture mailbox pool");
             tool_payload(
                 "ensure_project",
@@ -1117,7 +1195,7 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
                 "rejected append changed rollups"
             );
 
-            let (status, body) = http_request(port, "GET", "/health/readiness", None)
+            let (status, body, _) = http_request(port, "GET", "/health/readiness", None, None)
                 .expect("operator health endpoint");
             assert_eq!(status, 200);
             let health: Value = serde_json::from_slice(&body).expect("operator health JSON");
