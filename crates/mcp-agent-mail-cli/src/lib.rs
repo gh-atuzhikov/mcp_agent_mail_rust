@@ -24892,6 +24892,10 @@ const DEFAULT_SELF_UPDATE_API_URL: &str =
 const DEFAULT_SELF_UPDATE_RELEASES_BASE_URL: &str =
     "https://github.com/Dicklesworthstone/mcp_agent_mail_rust/releases/download";
 
+const PINNED_FORK_BUILDS_ONLY: bool = true;
+const PINNED_FORK_UPDATE_REFUSAL: &str =
+    "Self-update is disabled in this fork. Install a reviewed, pinned fork source build.";
+
 fn self_update_api_url() -> String {
     std::env::var("AM_SELF_UPDATE_API_URL")
         .ok()
@@ -24910,6 +24914,11 @@ fn self_update_releases_base_url() -> String {
 
 /// Check for updates against the GitHub releases API.
 fn check_for_update() -> UpdateCheckResult {
+    if PINNED_FORK_BUILDS_ONLY {
+        return UpdateCheckResult::CheckFailed {
+            reason: PINNED_FORK_UPDATE_REFUSAL.to_string(),
+        };
+    }
     let current = env!("CARGO_PKG_VERSION");
 
     // Respect NO_UPDATE_CHECK
@@ -26185,6 +26194,9 @@ fn refuse_symlink_replacement_target(target_path: &Path) -> Result<(), String> {
 ///
 /// Supports `--force` (reinstall current version) and `--version X` (specific version).
 fn handle_self_update_full(force: bool, target_version: Option<String>) -> CliResult<()> {
+    if PINNED_FORK_BUILDS_ONLY {
+        return Err(CliError::Other(PINNED_FORK_UPDATE_REFUSAL.to_string()));
+    }
     let current = env!("CARGO_PKG_VERSION");
 
     let version_to_install = if let Some(ref v) = target_version {
@@ -108364,6 +108376,23 @@ fn clap_parses_self_update_version() {
         }
         _ => panic!("expected SelfUpdate"),
     }
+}
+
+#[test]
+fn fork_self_update_refuses_all_replacement_modes() {
+    for (force, version) in [
+        (false, None),
+        (true, None),
+        (false, Some("0.3.41".to_string())),
+    ] {
+        let error = handle_self_update_full(force, version)
+            .expect_err("fork binaries require a reviewed pinned source build");
+        assert!(error.to_string().contains(PINNED_FORK_UPDATE_REFUSAL));
+    }
+    assert!(matches!(
+        check_for_update(),
+        UpdateCheckResult::CheckFailed { reason } if reason == PINNED_FORK_UPDATE_REFUSAL
+    ));
 }
 
 #[test]
