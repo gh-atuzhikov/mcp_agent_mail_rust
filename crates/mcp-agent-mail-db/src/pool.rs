@@ -14690,7 +14690,11 @@ struct HealthProbeContention {
     cause: std::io::Error,
 }
 
-fn is_health_probe_contention(error: &SqlError) -> bool {
+/// True only for an exhausted native family-staging contention witness.
+/// Generic I/O failures, including unrelated `WouldBlock` errors, are not
+/// authority to retry diagnostics through a guarded logical snapshot.
+#[must_use]
+pub fn is_health_probe_contention(error: &SqlError) -> bool {
     matches!(error, SqlError::Io(io) if io.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<HealthProbeContention>))
 }
 
@@ -40170,6 +40174,29 @@ mod tests {
             .expect("cleared sidecar persists");
         assert!(!cleared.tripped);
         assert_eq!(cleared.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn health_probe_contention_requires_native_typed_witness() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let error = SqlError::Io(std::io::Error::new(
+                kind,
+                "database is busy: failed to stage source-byte-neutral SQLite health probe",
+            ));
+            assert!(!is_health_probe_contention(&error));
+        }
+        let error = SqlError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            HealthProbeContention {
+                path: PathBuf::from("unopened-test-path"),
+                cause: std::io::Error::from(std::io::ErrorKind::WouldBlock),
+            },
+        ));
+        assert!(is_health_probe_contention(&error));
     }
 
     /// br-txx8u: recovery that fails because the host ran out of space, quota

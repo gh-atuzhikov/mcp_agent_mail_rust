@@ -30224,6 +30224,11 @@ fn doctor_open_staged_family_copy_canonical(
 ) -> CliResult<DoctorCanonicalDiagnosticOpen> {
     let staged = mcp_agent_mail_db::pool::stage_sqlite_family_for_health_probe(db_path)
         .map_err(|error| match error {
+            error if mcp_agent_mail_db::pool::is_health_probe_contention(&error) => {
+                // Only the typed native contention witness permits the
+                // existing guarded, non-authoritative logical fallback.
+                CliError::Other(format!("{operation} staged family copy is busy: {error}"))
+            }
             mcp_agent_mail_db::sqlmodel_core::Error::Io(error) => CliError::Io(error),
             error => CliError::Other(format!(
                 "{operation} staged family copy of {} failed: {error}",
