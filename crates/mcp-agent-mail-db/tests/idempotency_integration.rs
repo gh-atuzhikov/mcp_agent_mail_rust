@@ -139,7 +139,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
         home_project
     };
     let sender = setup_agent(&pool, home_project, "RedFox");
-    let amber = setup_agent(&pool, delivery_project, "AmberField");
+    let amber = setup_agent(&pool, delivery_project, "AmberFox");
     let blue = setup_agent(&pool, delivery_project, "BlueLake");
     let send = |pool: &DbPool,
                 scope_project: i64,
@@ -191,7 +191,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
         serde_json::from_str(&accepted.recipients_json).unwrap();
     assert_eq!(
         original_envelope["to"],
-        serde_json::json!(["BlueLake", "AmberField"])
+        serde_json::json!(["BlueLake", "AmberFox"])
     );
 
     let source = DbConn::open_file(source_path.display().to_string()).unwrap();
@@ -332,7 +332,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
             .unwrap()
     };
     let mapped_sender = agent_id(mapped_home, "RedFox");
-    let mapped_amber = agent_id(mapped_delivery, "AmberField");
+    let mapped_amber = agent_id(mapped_delivery, "AmberFox");
     let mapped_blue = agent_id(mapped_delivery, "BlueLake");
     assert_ne!(mapped_sender, sender);
     assert_ne!(mapped_amber, amber);
@@ -352,7 +352,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
         serde_json::from_str(&messages[0].get_as::<String>(2).unwrap()).unwrap();
     assert_eq!(
         current_envelope["to"],
-        serde_json::json!(["AmberField", "BlueLake"])
+        serde_json::json!(["AmberFox", "BlueLake"])
     );
     expected["id"] = serde_json::json!(mapped_message);
     expected["project_id"] = serde_json::json!(mapped_delivery);
