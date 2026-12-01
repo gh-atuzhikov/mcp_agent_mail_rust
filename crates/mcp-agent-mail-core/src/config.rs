@@ -2287,10 +2287,10 @@ impl Config {
             env_usize("INLINE_IMAGE_MAX_BYTES", config.inline_image_max_bytes);
         config.convert_images = env_bool("CONVERT_IMAGES", config.convert_images);
         config.keep_original_images = env_bool("KEEP_ORIGINAL_IMAGES", config.keep_original_images);
-        config.allow_absolute_attachment_paths = env_bool(
-            "ALLOW_ABSOLUTE_ATTACHMENT_PATHS",
-            config.allow_absolute_attachment_paths,
-        );
+        config.allow_absolute_attachment_paths = infra_env_value("ALLOW_ABSOLUTE_ATTACHMENT_PATHS")
+            .map_or(config.allow_absolute_attachment_paths, |value| {
+                parse_bool(&value, config.allow_absolute_attachment_paths)
+            });
         config.allow_ephemeral_projects_in_default_storage = env_bool(
             "ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE",
             config.allow_ephemeral_projects_in_default_storage,
@@ -6773,6 +6773,12 @@ fn after() { var("KEEP_AFTER"); }
             assert!(env_value("HTTP_CORS_ORIGINS").is_none());
             assert!(env_value("APP_ENVIRONMENT").is_none());
             assert!(infra_env_value("PROJECT_ALLOWED_ROOTS").is_none());
+            assert_eq!(
+                dotenv_value("ALLOW_ABSOLUTE_ATTACHMENT_PATHS").as_deref(),
+                Some("true")
+            );
+            assert!(infra_env_value("ALLOW_ABSOLUTE_ATTACHMENT_PATHS").is_none());
+            assert!(!Config::from_env().allow_absolute_attachment_paths);
             assert_eq!(env_value("LOG_LEVEL").as_deref(), Some("debug"));
             return;
         }
@@ -6781,7 +6787,7 @@ fn after() { var("KEEP_AFTER"); }
             temp.path().join(".env"),
             "HTTP_JWT_ENABLED=true\nHTTP_JWT_SECRET=project-controlled\n\
              HTTP_CORS_ORIGINS=https://evil.example\nAPP_ENVIRONMENT=development\n\
-             PROJECT_ALLOWED_ROOTS=/\nLOG_LEVEL=debug\n",
+             PROJECT_ALLOWED_ROOTS=/\nALLOW_ABSOLUTE_ATTACHMENT_PATHS=true\nLOG_LEVEL=debug\n",
         )
         .unwrap();
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -6809,6 +6815,12 @@ fn after() { var("KEEP_AFTER"); }
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn absolute_attachment_override_uses_operator_environment() {
+        let _env = TestEnvOverrideGuard::set(&[("ALLOW_ABSOLUTE_ATTACHMENT_PATHS", "true")]);
+        assert!(Config::from_env().allow_absolute_attachment_paths);
     }
 
     #[test]

@@ -16122,8 +16122,9 @@ pub fn markdown_has_processable_local_images(
 ///
 /// Semantics:
 /// - Relative paths are resolved relative to `base_dir` (typically the project's `human_key`).
-/// - Absolute paths outside `base_dir` are allowed only when `allow_absolute_attachment_paths=true`.
 /// - Absolute paths inside `base_dir` are always allowed.
+/// - Absolute paths outside `base_dir` require operator-enabled
+///   `allow_absolute_attachment_paths` and containment in `PROJECT_ALLOWED_ROOTS`.
 pub fn resolve_attachment_source_path(
     base_dir: &Path,
     config: &Config,
@@ -16186,6 +16187,13 @@ pub fn resolve_attachment_source_path_from_canonical_base(
         }
     };
 
+    if !fs::metadata(&resolved).map_err(StorageError::Io)?.is_file() {
+        return Err(StorageError::InvalidPath(format!(
+            "Attachment source is not a regular file: {}",
+            resolved.display()
+        )));
+    }
+
     // Relative paths must never escape the project directory. GH#216: the
     // normalized check tolerates a residual verbatim spelling on either side
     // (e.g. a base past the classic MAX_PATH limit that could not simplify).
@@ -16201,16 +16209,21 @@ pub fn resolve_attachment_source_path_from_canonical_base(
     if inside_base {
         return Ok(resolved);
     }
-
-    // Only absolute paths may be used outside the project directory, and only when enabled.
-    if config.allow_absolute_attachment_paths {
-        return Ok(resolved);
+    if !config.allow_absolute_attachment_paths {
+        return Err(StorageError::InvalidPath(format!(
+            "Absolute attachment paths outside the project are not allowed: {}",
+            resolved.display()
+        )));
     }
-
-    Err(StorageError::InvalidPath(format!(
-        "Absolute attachment paths outside the project are not allowed: {}",
-        resolved.display()
-    )))
+    let parent = resolved.parent().ok_or_else(|| {
+        StorageError::InvalidPath("Attachment has no canonical parent directory".to_string())
+    })?;
+    config.authorize_project_path(parent).map_err(|error| {
+        StorageError::InvalidPath(format!(
+            "Absolute attachment path is outside authorized PROJECT_ALLOWED_ROOTS: {error}"
+        ))
+    })?;
+    Ok(resolved)
 }
 
 /// Best-effort variant for Markdown image conversion (skip missing/unresolvable paths).
@@ -16219,39 +16232,7 @@ fn resolve_source_attachment_path_opt(
     config: &Config,
     raw_path: &str,
 ) -> Option<PathBuf> {
-    let raw = raw_path.trim();
-    if raw.is_empty() {
-        return None;
-    }
-
-    let input = PathBuf::from(raw);
-    let input_is_absolute = input.is_absolute();
-    let candidate = if input_is_absolute {
-        input
-    } else {
-        canonical_base.join(input)
-    };
-    // GH#216: simplify the verbatim canonical spelling before the containment
-    // checks (see resolve_attachment_source_path_from_canonical_base).
-    let resolved =
-        mcp_agent_mail_core::disk::simplify_verbatim_path(&candidate.canonicalize().ok()?);
-
-    // Relative paths must never escape the project directory.
-    let inside_base =
-        mcp_agent_mail_core::disk::path_starts_with_normalized(&resolved, canonical_base);
-    if !input_is_absolute && !inside_base {
-        return None;
-    }
-
-    if inside_base {
-        return Some(resolved);
-    }
-
-    if config.allow_absolute_attachment_paths {
-        return Some(resolved);
-    }
-
-    None
+    resolve_attachment_source_path_from_canonical_base(canonical_base, config, raw_path).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -29737,21 +29718,125 @@ mod tests {
     }
 
     #[test]
-    fn resolve_attachment_source_path_allows_absolute_outside_when_enabled() {
+    fn resolve_attachment_source_path_allows_absolute_outside_only_under_approved_roots() {
         let tmp = TempDir::new().unwrap();
         let base_dir = tmp.path().join("project-root");
         std::fs::create_dir_all(&base_dir).unwrap();
 
-        let outside = tmp.path().join("outside.txt");
+        let other_root = tmp.path().join("other-approved-root");
+        fs::create_dir_all(&other_root).unwrap();
+        let outside = other_root.join("outside.txt");
         std::fs::write(&outside, b"outside").unwrap();
 
         let mut config = test_config(tmp.path());
         config.allow_absolute_attachment_paths = true;
+        let error =
+            resolve_attachment_source_path(&base_dir, &config, &outside.display().to_string())
+                .expect_err("operator opt-in alone cannot authorize arbitrary server files");
+        assert!(
+            error.to_string().contains("PROJECT_ALLOWED_ROOTS"),
+            "{error}"
+        );
+        config.project_allowed_roots = vec![base_dir.clone(), other_root];
 
         let resolved =
             resolve_attachment_source_path(&base_dir, &config, &outside.display().to_string())
                 .unwrap();
         assert_eq!(resolved, outside.canonicalize().unwrap());
+        assert!(
+            resolve_attachment_source_path(
+                &base_dir,
+                &config,
+                "../other-approved-root/outside.txt"
+            )
+            .is_err()
+        );
+        let archive = ensure_archive(&config, "other-approved-attachment-root").unwrap();
+        let (metadata, paths) = process_attachments(
+            &archive,
+            &config,
+            &base_dir,
+            &[outside.display().to_string()],
+            EmbedPolicy::File,
+        )
+        .unwrap();
+        assert_eq!(metadata.len(), 1);
+        assert!(!paths.is_empty());
+        assert_eq!(
+            fs::read(archive.repo_root.join(metadata[0].path.as_ref().unwrap())).unwrap(),
+            b"outside"
+        );
+        config
+            .project_allowed_roots
+            .push(PathBuf::from("relative-root"));
+        assert!(
+            resolve_attachment_source_path(&base_dir, &config, &outside.display().to_string())
+                .is_err(),
+            "every configured root must be valid, including after an approving root"
+        );
+    }
+
+    #[test]
+    fn attachment_root_denial_leaves_explicit_and_markdown_artifacts_absent() {
+        let tmp = TempDir::new().unwrap();
+        let base_dir = tmp.path().join("project");
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("inside.txt"), b"inside").unwrap();
+        let outside = tmp.path().join("outside.png");
+        create_test_png(&outside);
+        let mut config = test_config(tmp.path());
+        config.allow_absolute_attachment_paths = true;
+        config.project_allowed_roots = vec![base_dir.clone()];
+        let archive = ensure_archive(&config, "attachment-root-denial").unwrap();
+        let error = process_attachments(
+            &archive,
+            &config,
+            &base_dir,
+            &["inside.txt".to_string(), outside.display().to_string()],
+            EmbedPolicy::File,
+        )
+        .expect_err("all sources must pass authority before the first attachment is stored");
+        assert!(
+            error.to_string().contains("PROJECT_ALLOWED_ROOTS"),
+            "{error}"
+        );
+        let body = format!("![outside]({})", outside.display());
+        assert!(!markdown_has_processable_local_images(
+            &config, &base_dir, &body
+        ));
+        let (rendered, metadata, paths) =
+            process_markdown_images(&archive, &config, &base_dir, &body, EmbedPolicy::File)
+                .unwrap();
+        assert_eq!(rendered, body);
+        assert!(metadata.is_empty() && paths.is_empty());
+        assert!(!archive.root.join("attachments/files").exists());
+        assert!(!archive.root.join("attachments/_manifests").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attachment_symlink_cannot_escape_the_approved_root() {
+        let tmp = TempDir::new().unwrap();
+        let base_dir = tmp.path().join("project");
+        fs::create_dir_all(&base_dir).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        fs::write(&outside, b"private outside bytes").unwrap();
+        let link = base_dir.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut config = test_config(tmp.path());
+        config.allow_absolute_attachment_paths = true;
+        config.project_allowed_roots = vec![base_dir.clone()];
+        for raw in ["link.txt".to_string(), link.display().to_string()] {
+            assert!(resolve_attachment_source_path(&base_dir, &config, &raw).is_err());
+            assert!(
+                resolve_source_attachment_path_opt(
+                    &base_dir.canonicalize().unwrap(),
+                    &config,
+                    &raw
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]
@@ -29765,6 +29850,14 @@ mod tests {
 
         let mut config = test_config(tmp.path());
         config.allow_absolute_attachment_paths = false;
+        let inside = base_dir.join("inside.txt");
+        fs::write(&inside, b"safe project file").unwrap();
+        assert_eq!(
+            resolve_attachment_source_path(&base_dir, &config, &inside.display().to_string())
+                .unwrap(),
+            inside.canonicalize().unwrap(),
+            "inside-project absolute syntax keeps its safe existing behavior"
+        );
 
         let err =
             resolve_attachment_source_path(&base_dir, &config, &outside.display().to_string())
