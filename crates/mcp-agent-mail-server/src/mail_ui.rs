@@ -1841,12 +1841,17 @@ first body
             html.contains("window.agentMailAbsoluteUrl = function"),
             "base.html must DEFINE window.agentMailAbsoluteUrl: {html}"
         );
+        // The existing progress observer forwards every argument unchanged.
+        // Admit exactly that observer, never a credential-injecting wrapper.
+        assert_eq!(html.matches("window.fetch = function").count(), 1);
+        assert!(html.contains(
+            "window.fetch = function(...args) {\n            NProgress.start();\n            return originalFetch.apply(this, args)\n              .finally(() => NProgress.done());\n          };"
+        ));
         // No browser path may reintroduce the old bearer-token carriers.
         for hook in [
             "agentMailAppendAuth",
             "agentMailWithToken",
             "carryOnLink",
-            "window.fetch = function",
             "searchParams.set('token'",
             "URLSearchParams(window.location.search).get('token')",
         ] {

@@ -609,7 +609,8 @@ mod tests {
 
         let html = render_template("mail_inbox.html", &ctx).expect("inbox renders");
         assert!(has_template_href(&html, "/mail/alpha/threads"));
-        assert!(html.contains("window.agentMailAppendAuth(item.thread_url)"));
+        assert!(html.contains(":href=\"item.thread_url\""));
+        assert!(!html.contains("agentMailAppendAuth"));
         assert_independent_content_anchors(&html);
     }
 
