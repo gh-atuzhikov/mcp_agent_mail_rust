@@ -2847,11 +2847,14 @@ mod tests {
     #[test]
     fn shared_inbox_finishes_large_timestamp_ties_and_skips_invisible_pages() {
         let conn = shared_reader_fixture(600);
+        // Settle valid receipts before staging the mismatched project rows.
+        // Current receipt writers reject those corrupt identities; the reader
+        // must still exclude them when older/corrupt data already contains them.
         conn.execute_raw(
             "UPDATE messages SET created_ts=1000;
+            UPDATE project_mailbox_receipts SET read_ts=1 WHERE message_id>300;
             UPDATE project_mailbox_deliveries SET project_id=2 WHERE message_id=599;
             UPDATE messages SET project_id=2 WHERE id=598;
-            UPDATE project_mailbox_receipts SET read_ts=1 WHERE message_id>300;
             UPDATE agents SET inception_ts=1000 WHERE id=2",
         )
         .unwrap();
