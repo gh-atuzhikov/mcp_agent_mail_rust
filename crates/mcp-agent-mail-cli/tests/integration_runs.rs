@@ -714,14 +714,16 @@ fn serve_stdio_recovers_accepted_send_after_archive_failure_and_restart() {
         &conn,
         1,
         "idle-recovery",
-        &env.hostile_repo.display().to_string(),
+        &env.hostile_repo
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string(),
     );
-    insert_agent(&conn, 1, 1, "BlueLake", "test", "test");
-    insert_agent(&conn, 2, 1, "GreenStone", "test", "test");
-    conn.execute_raw("UPDATE agents SET contact_policy = 'open'")
-        .unwrap();
     conn.close_sync().unwrap();
     mcp_agent_mail_db::pool::wal_checkpoint_truncate_path(&env.db_path).unwrap();
+
+    let sender_token = register_archive_test_actors(&env);
 
     // Real filesystem failures, confined to this private mailbox. Leave the
     // canonical messages directory readable for the ID-floor safety scan;
@@ -756,6 +758,7 @@ fn serve_stdio_recovers_accepted_send_after_archive_failure_and_restart() {
             json!({
                 "project_key": env.hostile_repo.display().to_string(),
                 "sender_name": "BlueLake", "to": ["GreenStone"],
+                "sender_token": sender_token,
                 "subject": "idle recovery", "body_md": "Retain this accepted message."
             })
         )
@@ -797,8 +800,12 @@ fn serve_stdio_recovers_accepted_send_after_archive_failure_and_restart() {
     assert_ne!(accepted["result"]["isError"], true, "{accepted}; {stderr}");
     let payload: Value =
         serde_json::from_str(accepted["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(payload["count"], 1, "{payload}");
-    let message_id = payload["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+    assert_eq!(
+        payload["target_outcomes"].as_array().unwrap().len(),
+        1,
+        "{payload}"
+    );
+    let message_id = payload["message_id"].as_i64().unwrap();
     assert!(
         failed_materialization,
         "archive failure was not observed: {stderr}"
@@ -981,6 +988,55 @@ impl Drop for ArchivePressureServer {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn register_archive_test_actors(env: &TestEnv) -> String {
+    // Establish actors through a real client before the deliberate outage.
+    // A restarted process receives only the retained private sender proof.
+    let mut registration = ArchivePressureServer::start_with_env(env, &[]);
+    let mut sender_token = None;
+    for name in ["BlueLake", "GreenStone"] {
+        let agent = registration.request(
+            "register_agent",
+            json!({
+                "project_key": env.hostile_repo.display().to_string(), "name": name,
+                "program": "test", "model": "test", "return_registration_token": true,
+            }),
+        );
+        if name == "BlueLake" {
+            sender_token = Some(agent["registration_token"].as_str().unwrap().to_string());
+        }
+        registration.request(
+            "set_contact_policy",
+            json!({
+                "project_key": env.hostile_repo.display().to_string(), "agent_name": name,
+                "policy": "open",
+            }),
+        );
+    }
+    let preparation_deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let ready = ["BlueLake", "GreenStone"].iter().all(|name| {
+            env.storage_root
+                .join("projects/idle-recovery/agents")
+                .join(name)
+                .join("profile.json")
+                .exists()
+        });
+        let health = registration.request("health_check", json!({}));
+        if ready && health["queues"]["wbq"]["depth"].as_u64() == Some(0) {
+            break;
+        }
+        assert!(
+            Instant::now() < preparation_deadline,
+            "registered actor profiles must settle before outage"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    registration
+        .stop()
+        .expect("reap registration client before outage");
+    sender_token.expect("registered private sender credential")
 }
 
 #[cfg(unix)]
@@ -1375,14 +1431,11 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
         &conn,
         1,
         "idle-recovery",
-        env.hostile_repo.to_str().unwrap(),
+        env.hostile_repo.canonicalize().unwrap().to_str().unwrap(),
     );
-    insert_agent(&conn, 1, 1, "BlueLake", "test", "test");
-    insert_agent(&conn, 2, 1, "GreenStone", "test", "test");
-    conn.execute_raw("UPDATE agents SET contact_policy = 'open'")
-        .unwrap();
     conn.close_sync().unwrap();
     mcp_agent_mail_db::pool::wal_checkpoint_truncate_path(&env.db_path).unwrap();
+    let sender_token = register_archive_test_actors(&env);
 
     let config = mcp_agent_mail_core::Config {
         storage_root: env.storage_root.clone(),
@@ -1407,17 +1460,23 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
     let message_arguments = json!({
         "project_key": env.hostile_repo.display().to_string(),
         "sender_name": "BlueLake", "to": ["GreenStone"],
+        "sender_token": sender_token,
         "subject": "idle recovery", "body_md": "Retain this accepted message.",
         "topic": "pressure-recovery", "thread_id": "pressure-recovery"
     });
     // First occupy the drain with a real accepted message bundle. The held
     // project flock prevents its archive write from completing.
     let first = server.request("send_message", message_arguments.clone());
-    assert_eq!(first["count"], 1, "{first}");
-    let mut accepted_ids = vec![first["deliveries"][0]["payload"]["id"].as_i64().unwrap()];
+    assert_eq!(
+        first["target_outcomes"].as_array().unwrap().len(),
+        1,
+        "{first}"
+    );
+    let mut accepted_ids = vec![first["message_id"].as_i64().unwrap()];
 
-    // Enqueue only the observed free capacity. Profiles fill the WBQ without
-    // creating mail rows or consuming the one-entry fallback backlog. The
+    // Enqueue only the observed free capacity. Fresh identity profiles fill
+    // the WBQ without rotating the retained sender credential, creating mail
+    // rows or consuming the one-entry fallback backlog. The
     // stdio dispatcher admits at most 64 pending requests, so pipeline the
     // profiles in batches well below that bound.
     const PROFILE_BATCH: u64 = 32;
@@ -1434,7 +1493,7 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
                     "register_agent",
                     json!({
                         "project_key": env.hostile_repo.display().to_string(),
-                        "name": "BlueLake", "program": "test", "model": "test",
+                        "program": "test", "model": "test",
                         "task_description": "private queue pressure"
                     }),
                 )
@@ -1458,8 +1517,12 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
     // be recovered from the DB after the process and its queues are gone.
     for index in 0..6 {
         let response = server.request("send_message", message_arguments.clone());
-        assert_eq!(response["count"], 1, "{response}");
-        accepted_ids.push(response["deliveries"][0]["payload"]["id"].as_i64().unwrap());
+        assert_eq!(
+            response["target_outcomes"].as_array().unwrap().len(),
+            1,
+            "{response}"
+        );
+        accepted_ids.push(response["message_id"].as_i64().unwrap());
         health = server.request("health_check", json!({}));
         assert_eq!(
             health["queues"]["archive_lag"]["backlog_ephemeral_total"], 1,
@@ -11066,6 +11129,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
         // index. Establish both through the real MCP tools before expecting
         // the CLI's broader health assessment to be completely green.
         let project_key = env.hostile_repo().display().to_string();
+        let mut healthy_sender_token: Option<String> = None;
         for (id, tool, arguments) in [
             (41, "ensure_project", json!({"human_key": &project_key})),
             (
@@ -11085,13 +11149,30 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
                 json!({"project_key": &project_key, "query": "healthydaemoncontrolfixture"}),
             ),
         ] {
+            let mut arguments = arguments;
+            if tool == "send_message" {
+                arguments["sender_token"] = Value::String(
+                    healthy_sender_token
+                        .as_ref()
+                        .expect("prior real registration proof")
+                        .clone(),
+                );
+            }
             let (status, response) =
                 reservation_read_http_rpc(port, None, &tool_call(id, tool, arguments));
             assert_eq!(status, 200, "{tool}: {response}");
             assert!(response.get("error").is_none(), "{tool}: {response}");
             assert_ne!(response["result"]["isError"], true, "{tool}: {response}");
             let text = response["result"]["content"][0]["text"].as_str().unwrap();
-            let _: Value = serde_json::from_str(text).expect("real tool JSON payload");
+            let payload: Value = serde_json::from_str(text).expect("real tool JSON payload");
+            if tool == "register_agent" {
+                healthy_sender_token = Some(
+                    payload["registration_token"]
+                        .as_str()
+                        .expect("retain actual private registration proof")
+                        .to_string(),
+                );
+            }
             assert!(
                 Instant::now() < deadline,
                 "healthy fixture startup exceeded its deadline"
