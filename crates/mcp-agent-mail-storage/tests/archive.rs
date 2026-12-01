@@ -410,9 +410,17 @@ fn run_reconciliation_with_live_git_writer_and_inbox_readers() {
         "INSERT INTO projects(id,slug,human_key,created_at) VALUES(101,'gh374','/gh374',1); \
          INSERT INTO agents(id,project_id,name,program,model,task_description,inception_ts,last_active_ts) \
          VALUES(101,101,'BlueLake','test','test','',1,1), \
-         (102,101,'GreenStone','test','test','',1,1),(103,101,'RedFox','test','test','',1,1); \
-         INSERT INTO db_identity(singleton,generation_id) VALUES(0,'aabbccddeeff0011')",
+         (102,101,'GreenStone','test','test','',1,1),(103,101,'RedFox','test','test','',1,1)",
     ).unwrap();
+    assert_eq!(
+        conn.execute_sync(
+            "UPDATE db_identity SET generation_id='aabbccddeeff0011' WHERE singleton=0",
+            &[],
+        )
+        .unwrap(),
+        1,
+        "pool startup must already have established one database identity"
+    );
     let archive = ensure_archive(&config, "gh374").unwrap();
     for first in (FIRST_ID..end_id).step_by(SEED_BATCH_SIZE) {
         let end = (first + i64::try_from(SEED_BATCH_SIZE).unwrap()).min(end_id);
