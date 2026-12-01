@@ -278,6 +278,11 @@ jobs:
           ${{ !cancelled() && steps.nextest_install.outcome == 'success'
           && steps.transport_binaries.outcome == 'success'
           && steps.workspace_test_tools.outcome == 'success' }}
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          AM_HTTP_HARNESS_SUITE: http
+          AM_E2E_HTTP_REQUIRE_PASS: '1'
+          AM_E2E_HTTP_INCLUDE_FOCUSED_SUBSUITES: '0'
         run: cargo nextest run --locked --workspace --profile ci --test-threads 2
 
   supply-chain-audit:
