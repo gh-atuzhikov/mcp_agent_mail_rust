@@ -151,6 +151,13 @@ GitHub cancelled macOS before acquiring a runner, citing hosted arm64 capacity;
 no macOS test executed in that run. The service probes used isolated synthetic
 mailboxes and do not establish browser-engine or TLS-proxy behavior.
 
+The first follow-up batch `7e53dc07` in run `46635203900` passed Linux
+production, portable and all-target compilation. Strict clippy rejected the
+new macro test's `stale` binding as too similar to `state`; it is renamed without
+a lint allowance or assertion change. That run did not reach binary builds,
+installer or transport acceptance, or full regression execution. Its passes
+do not qualify subsequent corrections.
+
 The follow-up corrections preserve request-local ownership through a stateless
 macro's nested operations without granting it to later requests. The owned HTTP
 client still requires a valid initialize session ID; later responses may omit
