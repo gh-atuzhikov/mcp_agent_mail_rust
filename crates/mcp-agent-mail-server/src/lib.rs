@@ -31596,7 +31596,7 @@ first body
             ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "0"),
             ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
         ];
-        with_serialized_tool_dispatch_env(&overrides, |_| {
+        let exercise = |_| {
             assert!(project_root.is_dir());
             assert!(!mcp_agent_mail_core::ephemeral::path_has_ephemeral_root(
                 &project_root
@@ -31616,7 +31616,7 @@ first body
                 state.dispatch_inner_with_cx(request, Some(session.clone()), &cx, &cancel)
             };
 
-            let ensure_project = dispatch(JsonRpcRequest::new(
+            let ensure_project = state.dispatch_inner(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "ensure_project",
@@ -31694,7 +31694,11 @@ first body
                     .is_ok_and(|result| result["isError"] != true),
                 "request_contact should accept documented from_agent/to_agent fields unchanged: {request_contact:?}"
             );
-        });
+        };
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("owned contact dispatch runtime");
+        runtime.block_on(async { with_serialized_tool_dispatch_env(&overrides, exercise) });
     }
 
     #[test]
