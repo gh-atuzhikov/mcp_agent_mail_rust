@@ -928,7 +928,7 @@ fn product_search_budget_many_project_p95_and_diagnostics() {
             };
             match execute_search(&cx, &pool, &query, &options).await {
                 Outcome::Cancelled(reason) => {
-                    assert_eq!(reason.kind, asupersync::CancelKind::CostBudget)
+                    assert_eq!(reason.kind, asupersync::CancelKind::CostBudget);
                 }
                 other => panic!("zero native cost must cancel before querying: {other:?}"),
             }
