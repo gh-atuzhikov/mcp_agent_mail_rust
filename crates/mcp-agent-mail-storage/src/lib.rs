@@ -18293,34 +18293,69 @@ fn reset_index_to_head(repo: &Repository, index: &mut git2::Index) -> Result<()>
     Ok(())
 }
 
-fn private_index_ignores_filemode(repo: &Repository) -> Result<bool> {
-    match repo.config()?.get_bool("core.filemode") {
-        Ok(trust) => Ok(!trust),
-        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+#[derive(Clone, Copy)]
+struct PrivateIndexModes {
+    ignore_filemode: bool,
+    no_symlinks: bool,
+}
+
+impl PrivateIndexModes {
+    fn from_repo(repo: &Repository) -> Result<Self> {
+        let config = repo.config()?;
+        let disabled = |name| match config.get_bool(name) {
+            Ok(enabled) => Ok(!enabled),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(false),
+            Err(error) => Err(StorageError::Git(error)),
+        };
+        Ok(Self {
+            ignore_filemode: disabled("core.filemode")?,
+            no_symlinks: disabled("core.symlinks")?,
+        })
+    }
+
+    const fn needs_prior_mode(self) -> bool {
+        self.ignore_filemode || self.no_symlinks
+    }
+
+    fn merge(self, prior: Option<u32>, current: u32) -> u32 {
+        if current & 0o170000 != 0o100000 {
+            return current;
+        }
+        // Match libgit2 index_merge_mode: a tracked materialized link wins
+        // before the regular-file executable-bit policy is considered.
+        if self.no_symlinks
+            && let Some(mode) = prior.filter(|mode| mode & 0o170000 == 0o120000)
+        {
+            return mode;
+        }
+        if self.ignore_filemode {
+            return prior
+                .filter(|mode| mode & 0o170000 == 0o100000)
+                .unwrap_or(0o100644);
+        }
+        current
     }
 }
 
-// A new in-memory index does not inherit libgit2's distrust_filemode capability
-// when attached with set_index, and git2 exposes no safe setter for that cap.
-// Match index_merge_mode for regular files without consulting the shared index.
+// A new in-memory index does not inherit libgit2's mode capabilities when
+// attached with set_index, and git2 exposes no safe capability setter.
+// Match index_merge_mode without consulting the shared index or link targets.
 fn add_private_index_path(
     index: &mut git2::Index,
     path: &Path,
-    ignore_filemode: bool,
+    modes: PrivateIndexModes,
 ) -> std::result::Result<(), git2::Error> {
-    let prior_mode = ignore_filemode
+    let prior_mode = modes
+        .needs_prior_mode()
         .then(|| index.get_path(path, 0))
         .flatten()
-        .filter(|entry| entry.mode & 0o170000 == 0o100000)
-        .map_or(0o100644, |entry| entry.mode);
+        .map(|entry| entry.mode);
     index.add_path(path)?;
-    if ignore_filemode
+    if modes.needs_prior_mode()
         && let Some(mut entry) = index.get_path(path, 0)
-        && entry.mode & 0o170000 == 0o100000
-        && entry.mode != prior_mode
+        && entry.mode != modes.merge(prior_mode, entry.mode)
     {
-        entry.mode = prior_mode;
+        entry.mode = modes.merge(prior_mode, entry.mode);
         index.add(&entry)?;
     }
     Ok(())
@@ -19167,7 +19202,7 @@ fn commit_paths(
         let mut index = git2::Index::new_ext(repo.object_format())?;
         private_repo.set_index(&mut index)?;
         reset_index_to_head(&private_repo, &mut index)?;
-        let ignore_filemode = private_index_ignores_filemode(&private_repo)?;
+        let modes = PrivateIndexModes::from_repo(&private_repo)?;
         let mut any_added = false;
         for path in rel_paths {
             let path = validate_repo_relative_path("commit path", path)?;
@@ -19183,7 +19218,7 @@ fn commit_paths(
                 any_added |= was_tracked;
                 continue;
             }
-            match add_private_index_path(&mut index, p, ignore_filemode) {
+            match add_private_index_path(&mut index, p, modes) {
                 Ok(()) => any_added = true,
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {
                     // File doesn't exist on disk, remove it from the index
@@ -19228,8 +19263,8 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
         let mut index = git2::Index::new_ext(repo.object_format())?;
         private_repo.set_index(&mut index)?;
         reset_index_to_head(&private_repo, &mut index)?;
-        let ignore_filemode = private_index_ignores_filemode(&private_repo)?;
-        let prior_modes: HashMap<_, _> = if ignore_filemode {
+        let modes = PrivateIndexModes::from_repo(&private_repo)?;
+        let prior_modes: HashMap<_, _> = if modes.needs_prior_mode() {
             index.iter().map(|entry| (entry.path, entry.mode)).collect()
         } else {
             HashMap::new()
@@ -19247,16 +19282,12 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
             git2::IndexAddOption::DEFAULT,
             Some(&mut include_path),
         )?;
-        if ignore_filemode {
+        if modes.needs_prior_mode() {
             let changed: Vec<_> = index
                 .iter()
                 .filter(|entry| entry.mode & 0o170000 == 0o100000)
                 .filter_map(|mut entry| {
-                    let mode = prior_modes
-                        .get(&entry.path)
-                        .copied()
-                        .filter(|mode| mode & 0o170000 == 0o100000)
-                        .unwrap_or(0o100644);
+                    let mode = modes.merge(prior_modes.get(&entry.path).copied(), entry.mode);
                     if entry.mode != mode {
                         entry.mode = mode;
                         Some(entry)
@@ -19426,7 +19457,7 @@ fn commit_all_isolating(
         let mut index = git2::Index::new_ext(repo.object_format())?;
         private_repo.set_index(&mut index)?;
         reset_index_to_head(&private_repo, &mut index)?;
-        let ignore_filemode = private_index_ignores_filemode(&private_repo)?;
+        let modes = PrivateIndexModes::from_repo(&private_repo)?;
         let original_tree = index.write_tree()?;
 
         // Reverse iteration permits deleting the current entry without losing
@@ -19477,7 +19508,7 @@ fn commit_all_isolating(
                 outcome.incomplete();
                 continue;
             }
-            if let Err(error) = add_private_index_path(&mut index, path, ignore_filemode) {
+            if let Err(error) = add_private_index_path(&mut index, path, modes) {
                 if entry.mode == GITLINK_MODE {
                     // A missing submodule HEAD is not deletion of the gitlink,
                     // and ordinary blob-path retries cannot represent it.
@@ -19540,7 +19571,7 @@ fn commit_all_isolating(
                 // Directory; descend only in that case. Existing descendants
                 // must not be discarded by a replacement gitlink.
                 if !has_descendants {
-                    match add_private_index_path(&mut index, path, ignore_filemode) {
+                    match add_private_index_path(&mut index, path, modes) {
                         Ok(()) => continue,
                         Err(error) if error.code() == ErrorCode::Directory => {}
                         Err(error) => {
@@ -19564,7 +19595,7 @@ fn commit_all_isolating(
                 outcome.incomplete();
             } else if !file_type.is_file() && !file_type.is_symlink() {
                 outcome.incomplete();
-            } else if let Err(error) = add_private_index_path(&mut index, path, ignore_filemode)
+            } else if let Err(error) = add_private_index_path(&mut index, path, modes)
                 && error.code() != ErrorCode::NotFound
             {
                 outcome.source_failed(workdir, config, path, error.into())?;
@@ -42249,6 +42280,76 @@ mod tests {
                 b"changed\n",
                 "{route}"
             );
+        }
+    }
+
+    #[test]
+    fn private_indexes_preserve_materialized_links_without_reading_targets() {
+        for route in ["paths", "all", "isolating"] {
+            for trust_filemode in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().join("repo");
+                let repo = Repository::init(&root).unwrap();
+                repo.set_head("refs/heads/main").unwrap();
+                let mut git_config = repo.config().unwrap();
+                git_config
+                    .set_bool("core.filemode", trust_filemode)
+                    .unwrap();
+                git_config.set_bool("core.symlinks", false).unwrap();
+                let config = test_config(&root);
+                let outside = tmp.path().join("outside");
+                let outside_bytes = b"outside bytes must not enter Git\n";
+                fs::write(&outside, outside_bytes).unwrap();
+                let outside_oid = git2::Oid::hash_object_ext(
+                    git2::ObjectType::Blob,
+                    outside_bytes,
+                    repo.object_format(),
+                )
+                .unwrap();
+                let target = b"../outside";
+                let mut builder = repo.treebuilder(None).unwrap();
+                builder
+                    .insert("link", repo.blob(target).unwrap(), 0o120000)
+                    .unwrap();
+                let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+                let signature = Signature::now("test", "test@example.invalid").unwrap();
+                repo.commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    "seed link",
+                    &tree,
+                    &[],
+                )
+                .unwrap();
+                // core.symlinks=false materializes a tracked link as a regular
+                // file containing its target text. Never follow that text.
+                fs::write(root.join("link"), target).unwrap();
+                assert!(fs::symlink_metadata(root.join("link")).unwrap().is_file());
+                fs::write(root.join("new.txt"), target).unwrap();
+                assert!(!repo.odb().unwrap().exists(outside_oid));
+
+                match route {
+                    "paths" => commit_paths(&repo, &config, route, &["link", "new.txt"]).unwrap(),
+                    "all" => commit_all(&repo, &config, route).unwrap(),
+                    _ => assert!(
+                        commit_all_isolating(&repo, &config, route)
+                            .unwrap()
+                            .committed
+                    ),
+                }
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                let link = tree.get_name("link").unwrap();
+                assert_eq!(
+                    link.filemode(),
+                    0o120000,
+                    "{route}, filemode={trust_filemode}"
+                );
+                assert_eq!(repo.find_blob(link.id()).unwrap().content(), target);
+                assert_eq!(tree.get_name("new.txt").unwrap().filemode(), 0o100644);
+                assert_eq!(fs::read(&outside).unwrap(), outside_bytes);
+                assert!(!repo.odb().unwrap().exists(outside_oid));
+            }
         }
     }
 
