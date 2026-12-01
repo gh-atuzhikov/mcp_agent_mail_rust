@@ -686,6 +686,21 @@ async fn resolve_resource_agent(
     }
 }
 
+fn authorize_resource_project_path(path: &str) -> McpResult<PathBuf> {
+    Config::get()
+        .authorize_project_path(Path::new(path))
+        .map_err(|_| {
+            // A caller may have supplied only a slug. Do not disclose the stored
+            // human key, filesystem errors, or Git facts in an authority refusal.
+            crate::tool_util::legacy_tool_error(
+                "PROJECT_ACCESS_DENIED",
+                "Project directory is not authorized by PROJECT_ALLOWED_ROOTS",
+                false,
+                serde_json::json!({}),
+            )
+        })
+}
+
 async fn resolve_existing_resource_project(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::DbPool,
@@ -728,7 +743,9 @@ async fn resolve_existing_resource_project(
     let Some(row) = rows.first() else {
         return Err(resource_project_not_found_error());
     };
-    decode_resource_project_row(row)
+    let project = decode_resource_project_row(row)?;
+    authorize_resource_project_path(&project.human_key)?;
+    Ok(project)
 }
 
 fn decode_resource_project_row(
@@ -823,6 +840,7 @@ async fn resolve_nearest_resource_project(
         return Err(resource_project_not_found_error());
     };
     let project = decode_resource_project_row(row)?;
+    authorize_resource_project_path(&project.human_key)?;
     if let Some(other) = rows.get(1)
         && decode_resource_project_row(other)?.human_key == project.human_key
     {
@@ -954,6 +972,8 @@ pub fn identity_project(_ctx: &McpContext, project: String) -> McpResult<String>
             base.join(path)
         }
     };
+    let resolved_human_key =
+        authorize_resource_project_path(&resolved_human_key.to_string_lossy())?;
     let resolved = resolved_human_key.to_string_lossy().to_string();
     let identity = mcp_agent_mail_core::resolve_project_identity(&resolved);
 
@@ -2682,7 +2702,7 @@ fn apply_projects_list_query_options(
 /// List all projects.
 #[resource(
     uri = "resource://projects",
-    description = "List all projects known to the server in creation order.\n\nWhen to use\n-----------\n- Discover available projects when a user provides only an agent name.\n- Build UIs that let operators switch context between projects.\n\nReturns\n-------\nlist[dict]\n    Each: { id, slug, human_key, created_at }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r2\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://projects\"}}\n```"
+    description = "List operator-approved projects known to the server in creation order.\n\nWhen to use\n-----------\n- Discover available projects when a user provides only an agent name.\n- Build UIs that let operators switch context between projects.\n\nReturns\n-------\nlist[dict]\n    Each: { id, slug, human_key, created_at }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r2\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://projects\"}}\n```"
 )]
 pub async fn projects_list(ctx: &McpContext) -> McpResult<String> {
     let pool = get_resource_db_pool(ctx.cx()).await?;
@@ -2691,6 +2711,7 @@ pub async fn projects_list(ctx: &McpContext) -> McpResult<String> {
 
     let projects: Vec<ProjectListEntry> = rows
         .into_iter()
+        .filter(|p| authorize_resource_project_path(&p.human_key).is_ok())
         .take(500) // cap to prevent unbounded response
         .map(|p| ProjectListEntry {
             id: p.id.unwrap_or(0),
@@ -2707,7 +2728,7 @@ pub async fn projects_list(ctx: &McpContext) -> McpResult<String> {
 /// List all projects (query-aware variant).
 #[resource(
     uri = "resource://projects?{query}",
-    description = "List all projects known to the server in creation order.\n\nWhen to use\n-----------\n- Discover available projects when a user provides only an agent name.\n- Build UIs that let operators switch context between projects.\n\nReturns\n-------\nlist[dict]\n    Each: { id, slug, human_key, created_at }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r2\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://projects\"}}\n```"
+    description = "List operator-approved projects known to the server in creation order.\n\nWhen to use\n-----------\n- Discover available projects when a user provides only an agent name.\n- Build UIs that let operators switch context between projects.\n\nReturns\n-------\nlist[dict]\n    Each: { id, slug, human_key, created_at }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r2\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://projects\"}}\n```"
 )]
 pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<String> {
     let params = parse_query(&query);
@@ -2719,6 +2740,7 @@ pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<S
 
     let projects = rows
         .into_iter()
+        .filter(|p| authorize_resource_project_path(&p.human_key).is_ok())
         .map(|p| ProjectListEntry {
             id: p.id.unwrap_or(0),
             slug: p.slug,
@@ -10311,17 +10333,139 @@ mod resource_shape_tests {
     }
 
     #[test]
+    fn project_resources_enforce_operator_roots_for_stored_aliases_and_ancestors() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let approved = crate::test_support::project_key("approved-resource");
+                let denied = tempfile::tempdir().expect("outside operator roots");
+                let denied_key = denied
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                std::fs::create_dir_all(denied.path().join("child")).unwrap();
+                insert_resource_project(&cx, &pool, 901, "approved-resource", &approved).await;
+                insert_resource_project(&cx, &pool, 902, "denied-resource", &denied_key).await;
+                let ctx = McpContext::new(cx.clone(), 1);
+                let allowed = parse_json(
+                    &project_details(&ctx, "approved-resource".into())
+                        .await
+                        .expect("approved stored slug"),
+                );
+                assert_eq!(allowed["id"], 901);
+                let allowed_ancestor = parse_json(
+                    &project_details_query(&ctx, approved.clone(), "resolve=ancestors".into())
+                        .await
+                        .expect("approved ancestor"),
+                );
+                assert_eq!(allowed_ancestor["id"], 901);
+                identity_project(&ctx, approved).expect("approved identity discovery");
+                for key in ["denied-resource".to_string(), denied_key.clone()] {
+                    for result in [
+                        project_details(&ctx, key.clone()).await,
+                        agents_list(&ctx, key).await,
+                    ] {
+                        let error =
+                            result.expect_err("stored aliases do not grant project authority");
+                        assert_eq!(
+                            crate::tool_error_code(&error),
+                            Some("PROJECT_ACCESS_DENIED")
+                        );
+                        assert!(
+                            !error.to_string().contains("denied-resource"),
+                            "the refusal must not serialize stored project metadata"
+                        );
+                        assert!(
+                            !serde_json::to_string(&error.data)
+                                .unwrap()
+                                .contains(&denied_key),
+                            "a denied slug must not expose its stored filesystem path"
+                        );
+                    }
+                }
+                let error = project_details_query(
+                    &ctx,
+                    denied.path().join("child").to_string_lossy().into_owned(),
+                    "resolve=ancestors".into(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("PROJECT_ACCESS_DENIED")
+                );
+                let error = identity_project(&ctx, denied_key).unwrap_err();
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("PROJECT_ACCESS_DENIED")
+                );
+                for listing in [
+                    projects_list(&ctx).await.unwrap(),
+                    projects_list_query(&ctx, "limit=100".into()).await.unwrap(),
+                ] {
+                    let projects = parse_json(&listing);
+                    assert_eq!(projects.as_array().unwrap().len(), 1);
+                    assert_eq!(projects[0]["id"], 901);
+                    assert!(!listing.contains("denied-resource"));
+                }
+                let reader = acquire_resource_conn(&cx, &pool).await.unwrap();
+                let rows = reader
+                    .query_sync("SELECT COUNT(*) AS n FROM projects", &[])
+                    .unwrap();
+                assert_eq!(
+                    rows[0].get_named::<i64>("n").unwrap(),
+                    2,
+                    "resource authorization never changes stored projects"
+                );
+                assert!(!denied.path().join(".agent-mail-project-id").exists());
+            });
+        });
+    }
+
+    #[test]
+    fn empty_operator_roots_hide_and_refuse_existing_resource_projects() {
+        with_serialized_resources_env(&[("PROJECT_ALLOWED_ROOTS", "")], || {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project = tempfile::tempdir().unwrap();
+                let key = project
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                insert_resource_project(&cx, &pool, 903, "old-project", &key).await;
+                let ctx = McpContext::new(cx, 1);
+                let error = project_details(&ctx, "old-project".into())
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("PROJECT_ACCESS_DENIED")
+                );
+                assert_eq!(
+                    parse_json(&projects_list(&ctx).await.unwrap()),
+                    serde_json::json!([])
+                );
+                assert_eq!(
+                    parse_json(&projects_list_query(&ctx, String::new()).await.unwrap()),
+                    serde_json::json!([])
+                );
+            });
+        });
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn ancestor_project_resolution_uses_live_nearest_human_keys_without_writes() {
         with_serialized_resources_env(&[("WORKTREES_ENABLED", "true")], || {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let dir = tempfile::tempdir().expect("project directory");
-                let repo = git2::Repository::init(dir.path()).expect("initialize test repository");
+                let root = PathBuf::from(crate::test_support::project_key("ancestor-live"));
+                let repo = git2::Repository::init(&root).expect("initialize test repository");
                 let git_config = std::fs::read(repo.path().join("config")).expect("Git config");
-                let root = mcp_agent_mail_core::resolve_project_path(
-                    dir.path().to_str().expect("UTF-8 test path"),
-                );
                 let nested = root.join("nested-extra");
                 let requested = nested.join("src");
                 std::fs::create_dir_all(&requested).expect("working directory");
@@ -10420,10 +10564,7 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let dir = tempfile::tempdir().expect("project directory");
-                let root = mcp_agent_mail_core::resolve_project_path(
-                    dir.path().to_str().expect("UTF-8 path"),
-                );
+                let root = PathBuf::from(crate::test_support::project_key("ancestor-ambiguous"));
                 let root_key = root.to_string_lossy().into_owned();
                 let request = root.join("child").to_string_lossy().into_owned();
                 let ctx = McpContext::new(cx.clone(), 1);
@@ -10460,8 +10601,8 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let dir = tempfile::tempdir().expect("project directory");
-                let root = dir.path().join("project ? %2F # + café");
+                let root = PathBuf::from(crate::test_support::project_key("encoded-path"))
+                    .join("project ? %2F # + café");
                 std::fs::create_dir_all(&root).expect("special-character project path");
                 let root =
                     mcp_agent_mail_core::resolve_project_path(root.to_str().expect("UTF-8 path"));
