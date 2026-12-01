@@ -98,7 +98,7 @@ async fn register(ctx: &McpContext, project: &str, name: &str) {
 }
 
 /// Directly age an agent's timestamps, as if it registered `days` ago.
-async fn age_agent(ctx: &McpContext, name: &str, days: i64) {
+async fn age_agent(ctx: &McpContext, name: &str, days: i64) -> mcp_agent_mail_db::AgentRow {
     let cx = ctx.cx();
     let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("DB pool");
     let conn = pool.acquire(cx).await.into_result().expect("DB checkout");
@@ -124,6 +124,7 @@ async fn age_agent(ctx: &McpContext, name: &str, days: i64) {
         .into_result()
         .expect("actual aged incarnation");
     mcp_agent_mail_tools::session_identity::bind(ctx, &agent);
+    agent
 }
 
 /// `(inception_ts, last_active_ts)` straight from the database.
@@ -297,7 +298,10 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
 
         // BlueLake has done nothing itself, so its next touch is due: a
         // regression that touched it here would write, not be throttled.
-        age_agent(&ctx, "BlueLake", 7).await;
+        let selected = age_agent(&ctx, "BlueLake", 7).await;
+        // Like the trusted TUI adapter, select and bind the exact current row;
+        // the operator activity marker alone grants no agent authority.
+        mcp_agent_mail_tools::session_identity::bind(&operator, &selected);
         let granted: Value = serde_json::from_str(
             &file_reservation_paths(
                 &operator,

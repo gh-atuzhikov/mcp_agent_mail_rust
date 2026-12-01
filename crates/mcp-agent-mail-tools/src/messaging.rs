@@ -6537,6 +6537,8 @@ pub async fn acknowledge_message(
     authorization.authorize(ctx, &agent, "acknowledge mail")?;
     let agent_id = agent.id.unwrap_or(0);
     crate::tool_util::touch_acting_agent(ctx, &pool, agent.id).await;
+    #[cfg(test)]
+    tests::run_before_ack_admission_hook();
 
     // Authorization note: agent_id is globally unique (auto-increment), so
     // the DB query implicitly scopes to the correct project. See mark_message_read.
@@ -6686,6 +6688,15 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static BEFORE_INBOX_RECEIPTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        static BEFORE_ACK_ADMISSION: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_ack_admission_hook() {
+        let hook = BEFORE_ACK_ADMISSION.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     pub(super) fn run_before_inbox_receipts_hook() {
@@ -6716,6 +6727,7 @@ mod tests {
             BEFORE_MESSAGE_ADMISSION.with(|slot| *slot.borrow_mut() = None);
             BEFORE_MESSAGE_REPLAY.with(|slot| *slot.borrow_mut() = None);
             BEFORE_INBOX_RECEIPTS.with(|slot| *slot.borrow_mut() = None);
+            BEFORE_ACK_ADMISSION.with(|slot| *slot.borrow_mut() = None);
         }
     }
 
@@ -11026,11 +11038,24 @@ mod tests {
                         .await
                         .into_result()
                         .expect("occupy reader");
-                    let occupied_write = pool
-                        .acquire(&cx)
-                        .await
-                        .into_result()
-                        .expect("occupy writer");
+                    let occupied_write = std::rc::Rc::new(std::cell::RefCell::new(None));
+                    let writer_slot = std::rc::Rc::clone(&occupied_write);
+                    let hook_pool = pool.clone();
+                    let hook_cx = cx.clone();
+                    let _hook_guard = MessageAdmissionHookGuard;
+                    BEFORE_ACK_ADMISSION.with(|slot| {
+                        *slot.borrow_mut() = Some(Box::new(move || {
+                            // The receipt read really times out, but canonical
+                            // actor resolution must precede write exhaustion.
+                            let connection = fastmcp_core::runtime::poll_on_cx(
+                                &hook_cx,
+                                hook_pool.acquire(&hook_cx),
+                            )
+                            .into_result()
+                            .expect("occupy writer after authorization");
+                            *writer_slot.borrow_mut() = Some(connection);
+                        }));
+                    });
                     let key = "private-receipt-read-outage-key";
                     let response = acknowledge_message(
                         &ctx,
@@ -11054,6 +11079,9 @@ mod tests {
                         Some(ack_retry_claim(&recipient.name, message_id, key))
                     );
                     let changed = occupied_write
+                        .borrow()
+                        .as_ref()
+                        .expect("hook owns writer")
                         .query_sync(
                             "SELECT COUNT(*) AS n FROM message_recipients \
                              WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL",
@@ -11061,7 +11089,7 @@ mod tests {
                         )
                         .unwrap();
                     assert_eq!(changed[0].get_named::<i64>("n").unwrap(), 0);
-                    drop(occupied_write);
+                    drop(occupied_write.borrow_mut().take());
                     drop(occupied_read);
                     replay_queued_ack_intents(&ctx, &pool, &config).await;
                     assert_eq!(
