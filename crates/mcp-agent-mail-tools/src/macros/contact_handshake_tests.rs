@@ -278,11 +278,11 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
                     .build()
                     .expect("fixture runtime");
                 runtime.block_on(async {
-                    let state = fastmcp_core::SessionState::new();
+                    let identity_session = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(
                         Cx::current().expect("fixture context"),
                         1,
-                        state.clone(),
+                        identity_session.clone(),
                     );
                     let source = register_actor(&ctx, source.to_str().unwrap(), "BlueLake").await;
                     let target =
@@ -304,7 +304,8 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
                     .await
                     .expect("seed the reverse direction without mail");
 
-                    let pending = PausedHandshake::start(source.clone(), target.clone(), state);
+                    let pending =
+                        PausedHandshake::start(source.clone(), target.clone(), identity_session);
                     pending.wait_for_request();
                     crate::contacts::respond_contact(
                         &ctx,
