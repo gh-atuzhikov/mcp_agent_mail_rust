@@ -15,7 +15,7 @@ every control listed here.
 | S03 caller-chosen attachment root | Implemented: explicit operator `PROJECT_ALLOWED_ROOTS`, canonical root and attachment confinement | Native project/attachment symlink and denied-admission matrix; canonical-check races still assume private filesystem ancestry |
 | S04 resource/browser role bypass | Implemented: configured reader/writer membership for resources and `/mail` reads, writer for mutations | Native role matrix with real mailbox state and evidence that denied requests do not mutate or admit the mailbox |
 | S05 unbounded JWT | Implemented: required matching issuer/audience, issue/expiry claims and maximum one-hour lifetime | Native signed-token tests for missing/malformed/wrong claims, algorithms, expiry and future issue time |
-| S06 plaintext JWKS | Implemented: remote HTTPS required, redirects refused; explicit development loopback HTTP exception | Native TLS/certificate and key-rotation validation; actual-client redirect-refusal regression must pass |
+| S06 plaintext JWKS | Implemented: remote HTTPS required, redirects refused, cached signing-key trust capped at five minutes after a successful fetch; explicit development loopback HTTP exception | Native TLS/certificate and key-rotation validation; actual-client redirect-refusal and bounded-outage signed-token regressions must pass |
 | S07 URL bearer disclosure | Implemented: clean generated URLs, query auth removed, `/mail` cookie login/logout with separate MCP authority | Real browser/proxy session flow, cookie attributes, Origin/TLS refusal, logout/restart/expiry; trusted-local cross-port and bounded JWKS-revocation assumptions remain |
 | S08 archive permissions | Implemented on Unix creation paths and existing-file doctor diagnostics/repair | Native isolated umask `022`, Git/content/tempfile and symlink tests; existing directories detect-only; Windows ACL isolation unclosed |
 | S09 vulnerable dependency inventory | Dependency/runtime-family remediation implemented in the dependency stack; qualification pending | Native locked production and test feature graphs, cargo audit/deny, target crypto-backend containment, DB recovery/import and release-platform regression coverage |
@@ -57,6 +57,16 @@ trusted filesystem ancestry, plaintext mailbox/Git history at rest, Windows ACL
 qualification outstanding, loopback cookies vulnerable to same-host cross-port
 delivery, and issuer-side key revocation bounded by the original JWT expiry for
 existing browser sessions. See [SECURITY.md](../SECURITY.md) for operator actions.
+
+The migrated installer regression passed locally on macOS with stock Bash 3.2:
+408 exit/lock/identity/kernel/capture/config/native cases, ten source-policy
+refusal cases and four original file/stdin entrypoint refusals. The unavailable
+bounded-timeout runner remains an explicit coverage limit. The lock probes
+retain real destination contention and cleanup assertions; synthetic retrieval
+never qualifies a successful source installation. The suite no longer installs
+upstream release binaries: successful reviewed-tag source build, exact revision,
+lockfile and binary receipts, configuration completion and final exit zero still
+require separate supported-platform acceptance.
 
 Canonical inventory for [br-aazao.1](br-aazao.1) / `br-aazao.1.1` / `br-aazao.1.2` / `br-aazao.1.3` / `br-aazao.2.1`.
 
