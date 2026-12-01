@@ -45,9 +45,16 @@ where
     let db_path = format!("/tmp/project-mailbox-{suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/project-mailbox-storage-{suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
     let env = [
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", projects_root.to_str().unwrap()),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
         ("MESSAGING_AUTO_REGISTER_RECIPIENTS", "true"),
         ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "0"),
     ];
@@ -83,6 +90,7 @@ async fn register(ctx: &McpContext, project: &str, name: &str, policy: &str) {
         "codex-cli".to_string(),
         "gpt-5".to_string(),
         Some(name.to_string()),
+        None,
         None,
         None,
         None,
@@ -249,8 +257,8 @@ async fn table_count(cx: &Cx, sql: &str) -> i64 {
 #[allow(clippy::too_many_lines)]
 fn project_mailbox_send_is_one_delivery_read_by_each_present_agent() {
     run_with_storage(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project = format!("/tmp/project-mailbox-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("project-mailbox-{}", unique_suffix()));
         let slug = project_slug(&ctx, &project).await;
         let address = format!("project:{slug}");
         register(&ctx, &project, "GreenCastle", "open").await;
@@ -467,9 +475,9 @@ fn project_mailbox_send_is_one_delivery_read_by_each_present_agent() {
 #[test]
 fn project_mailbox_addresses_are_validated_and_combine_with_direct_recipients() {
     run_with_storage(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project = format!("/tmp/project-mailbox-{}", unique_suffix());
-        let other = format!("/tmp/project-mailbox-other-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("project-mailbox-{}", unique_suffix()));
+        let other = crate::project_fixture(&format!("project-mailbox-other-{}", unique_suffix()));
         let slug = project_slug(&ctx, &project).await;
         let other_slug = project_slug(&ctx, &other).await;
         let address = format!("project:{slug}");
@@ -582,8 +590,8 @@ fn project_mailbox_addresses_are_validated_and_combine_with_direct_recipients() 
 #[allow(clippy::too_many_lines)]
 fn project_mailbox_unread_metadata_preserves_order_and_recipient_state() {
     run_with_storage(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project = format!("/tmp/project-mailbox-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("project-mailbox-{}", unique_suffix()));
         let slug = project_slug(&ctx, &project).await;
         let address = format!("project:{slug}");
         register(&ctx, &project, "GreenCastle", "open").await;

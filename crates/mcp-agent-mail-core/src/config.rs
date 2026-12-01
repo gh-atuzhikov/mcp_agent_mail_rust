@@ -323,6 +323,9 @@ pub struct Config {
     pub worktrees_enabled: bool,
     pub project_identity_mode: ProjectIdentityMode,
     pub project_identity_remote: String,
+    /// Operator-approved project directories. Project-local `.env` files cannot
+    /// expand this authority; an empty list denies project operations.
+    pub project_allowed_roots: Vec<PathBuf>,
 
     // Database
     pub database_url: String,
@@ -454,6 +457,10 @@ pub struct Config {
     pub http_port: u16,
     pub http_path: String,
     pub http_bearer_token: Option<String>,
+    /// Separate operator credential; never inherited from project `.env` or
+    /// copied into agent client configuration. Absence disables bearer-based
+    /// operator access. The server validates configured values before use.
+    pub http_operator_bearer_token: Option<String>,
     pub http_allow_localhost_unauthenticated: bool,
     pub http_request_log_enabled: bool,
 
@@ -527,10 +534,9 @@ pub struct Config {
     pub messaging_auto_handshake_on_block: bool,
     /// Opt-in fail-closed profile for `send_message`.
     ///
-    /// When enabled, `send_message` requires a stored, matching sender
-    /// registration token, never auto-registers unknown recipients, and emits
-    /// a receipt that omits message payload fields. This remains opt-in so the
-    /// default MCP/Python-parity send contract is unchanged.
+    /// Enabled by default: `send_message` requires a stored matching sender
+    /// token or an owned session identity, never auto-registers unknown
+    /// recipients, and omits message payload fields from its receipt.
     pub messaging_fail_closed_send_profile: bool,
     /// Opt-in MCP session-bound agent identity (GH#279,
     /// `MESSAGING_SESSION_IDENTITY`).
@@ -541,8 +547,7 @@ pub struct Config {
     /// `register_agent` that created the agent). A bound agent is a verified
     /// sender in that session without a `sender_token` in the transcript, and
     /// a session that holds an identity in a project cannot act as another
-    /// agent of that project by naming it. Off by default: the trusted-local,
-    /// stateless contract is unchanged.
+    /// agent of that project by naming it. Enabled by default in this fork.
     pub messaging_session_identity: bool,
 
     // Message size limits (bytes). 0 = unlimited.
@@ -1634,6 +1639,7 @@ impl Default for Config {
             worktrees_enabled: false,
             project_identity_mode: ProjectIdentityMode::Dir,
             project_identity_remote: "origin".to_string(),
+            project_allowed_roots: Vec::new(),
 
             // Database
             // Match legacy Python default (SQLAlchemy async URL).
@@ -1717,6 +1723,7 @@ impl Default for Config {
             http_port: 8765,
             http_path: "/mcp/".to_string(),
             http_bearer_token: None,
+            http_operator_bearer_token: None,
             http_allow_localhost_unauthenticated: false,
             http_request_log_enabled: false,
 
@@ -1794,8 +1801,8 @@ impl Default for Config {
             contact_auto_ttl_seconds: 86400, // 24 hours
             messaging_auto_register_recipients: true,
             messaging_auto_handshake_on_block: true,
-            messaging_fail_closed_send_profile: false,
-            messaging_session_identity: false,
+            messaging_fail_closed_send_profile: true,
+            messaging_session_identity: true,
 
             // Message size limits
             max_message_body_bytes: 1_048_576,   // 1 MiB
@@ -2094,6 +2101,13 @@ impl std::fmt::Debug for Config {
                 &self.http_bearer_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
+                "http_operator_bearer_token",
+                &self
+                    .http_operator_bearer_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field(
                 "http_jwt_secret",
                 &self.http_jwt_secret.as_ref().map(|_| "[REDACTED]"),
             )
@@ -2168,6 +2182,9 @@ impl Config {
         }
         if let Some(v) = env_value("PROJECT_IDENTITY_REMOTE") {
             config.project_identity_remote = v;
+        }
+        if let Some(v) = infra_env_value("PROJECT_ALLOWED_ROOTS") {
+            config.project_allowed_roots = parse_csv(&v).into_iter().map(PathBuf::from).collect();
         }
 
         // Database
@@ -2282,10 +2299,10 @@ impl Config {
             env_usize("INLINE_IMAGE_MAX_BYTES", config.inline_image_max_bytes);
         config.convert_images = env_bool("CONVERT_IMAGES", config.convert_images);
         config.keep_original_images = env_bool("KEEP_ORIGINAL_IMAGES", config.keep_original_images);
-        config.allow_absolute_attachment_paths = env_bool(
-            "ALLOW_ABSOLUTE_ATTACHMENT_PATHS",
-            config.allow_absolute_attachment_paths,
-        );
+        config.allow_absolute_attachment_paths = infra_env_value("ALLOW_ABSOLUTE_ATTACHMENT_PATHS")
+            .map_or(config.allow_absolute_attachment_paths, |value| {
+                parse_bool(&value, config.allow_absolute_attachment_paths)
+            });
         config.allow_ephemeral_projects_in_default_storage = env_bool(
             "ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE",
             config.allow_ephemeral_projects_in_default_storage,
@@ -2421,6 +2438,7 @@ impl Config {
             }
             Err(error) => config.user_env_authority_error = Some(error.to_string()),
         }
+        config.http_operator_bearer_token = infra_env_value("HTTP_OPERATOR_BEARER_TOKEN");
         config.http_allow_localhost_unauthenticated = env_bool(
             "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED",
             config.http_allow_localhost_unauthenticated,
@@ -2564,14 +2582,15 @@ impl Config {
             "MESSAGING_AUTO_HANDSHAKE_ON_BLOCK",
             config.messaging_auto_handshake_on_block,
         );
-        config.messaging_fail_closed_send_profile = env_bool(
-            "MESSAGING_FAIL_CLOSED_SEND_PROFILE",
-            config.messaging_fail_closed_send_profile,
-        );
-        config.messaging_session_identity = env_bool(
-            "MESSAGING_SESSION_IDENTITY",
-            config.messaging_session_identity,
-        );
+        config.messaging_fail_closed_send_profile =
+            infra_env_value("MESSAGING_FAIL_CLOSED_SEND_PROFILE")
+                .map_or(config.messaging_fail_closed_send_profile, |value| {
+                    parse_bool(&value, config.messaging_fail_closed_send_profile)
+                });
+        config.messaging_session_identity = infra_env_value("MESSAGING_SESSION_IDENTITY")
+            .map_or(config.messaging_session_identity, |value| {
+                parse_bool(&value, config.messaging_session_identity)
+            });
 
         // Message size limits
         config.max_message_body_bytes =
@@ -3222,6 +3241,49 @@ impl Config {
                     error.clone(),
                 ))
             })
+    }
+
+    /// Resolve an existing project directory within operator-owned authority.
+    /// Validate every configured root before granting access, so a malformed
+    /// entry cannot be hidden behind an earlier matching root.
+    pub fn authorize_project_path(&self, path: &Path) -> io::Result<PathBuf> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project directory must be absolute",
+            ));
+        }
+        let candidate = crate::disk::simplify_verbatim_path(&path.canonicalize()?);
+        if candidate.parent().is_none() || !candidate.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project directory must be a non-root directory",
+            ));
+        }
+        let mut approved = false;
+        for root in &self.project_allowed_roots {
+            if !root.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PROJECT_ALLOWED_ROOTS entries must be absolute directories",
+                ));
+            }
+            let root = crate::disk::simplify_verbatim_path(&root.canonicalize()?);
+            if root.parent().is_none() || !root.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PROJECT_ALLOWED_ROOTS must not authorize a filesystem root",
+                ));
+            }
+            approved |= crate::disk::path_starts_with_normalized(&candidate, &root);
+        }
+        if !approved {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project directory is outside PROJECT_ALLOWED_ROOTS",
+            ));
+        }
+        Ok(candidate)
     }
 
     /// Returns whether running in production mode
@@ -4408,6 +4470,9 @@ pub fn log_level_silences_dependency_warnings(level: &str) -> bool {
 /// infrastructure fallback.
 #[must_use]
 pub fn env_value(key: &str) -> Option<String> {
+    if key.starts_with("HTTP_") || key == "APP_ENVIRONMENT" {
+        return infra_env_value(key);
+    }
     if let Some(value) = process_env_value(key) {
         return Some(value);
     }
@@ -4859,6 +4924,7 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.http_port, 8765);
+        assert!(config.http_operator_bearer_token.is_none());
         assert!(config.database_pool_size.is_none());
         assert!(config.database_max_overflow.is_none());
         assert!(config.database_pool_timeout.is_none());
@@ -4870,15 +4936,64 @@ mod tests {
             "sqlite+aiosqlite:///./storage.sqlite3".to_string()
         );
         assert!(config.contact_enforcement_enabled);
-        assert!(!config.messaging_fail_closed_send_profile);
+        assert!(config.messaging_fail_closed_send_profile);
+        assert!(config.messaging_session_identity);
+        assert_eq!(config.project_allowed_roots, Vec::<PathBuf>::new());
         assert!(!config.allow_absolute_attachment_paths);
         assert!(!config.allow_ephemeral_projects_in_default_storage);
     }
 
     #[test]
-    fn fail_closed_send_profile_is_opt_in_and_env_configurable() {
+    fn fail_closed_send_profile_is_enabled_by_default() {
         let _env = TestEnvOverrideGuard::set(&[("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true")]);
         assert!(Config::from_env().messaging_fail_closed_send_profile);
+    }
+
+    #[test]
+    fn project_roots_require_explicit_canonical_authority() {
+        let workspace = tempfile::tempdir().unwrap();
+        let approved = workspace.path().join("approved");
+        let sibling = workspace.path().join("approved-other");
+        let child = approved.join("project");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let mut config = Config::default();
+        assert!(config.authorize_project_path(&child).is_err());
+        config.project_allowed_roots = vec![approved];
+        assert_eq!(
+            config.authorize_project_path(&child).unwrap(),
+            crate::disk::simplify_verbatim_path(&child.canonicalize().unwrap())
+        );
+        assert!(config.authorize_project_path(&sibling).is_err());
+        assert!(
+            config
+                .authorize_project_path(Path::new("relative"))
+                .is_err()
+        );
+        config.project_allowed_roots.push(PathBuf::from("relative"));
+        assert!(config.authorize_project_path(&child).is_err());
+        config.project_allowed_roots = vec![child.ancestors().last().unwrap().to_path_buf()];
+        assert!(config.authorize_project_path(&child).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_roots_reject_symlink_escape() {
+        let workspace = tempfile::tempdir().unwrap();
+        let approved = workspace.path().join("approved");
+        let outside = workspace.path().join("outside");
+        fs::create_dir_all(&approved).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, approved.join("escape")).unwrap();
+        let config = Config {
+            project_allowed_roots: vec![approved.clone()],
+            ..Config::default()
+        };
+        assert!(
+            config
+                .authorize_project_path(&approved.join("escape"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -6560,6 +6675,7 @@ fn after() { var("KEEP_AFTER"); }
     fn bootstrap_summary_masks_bearer_token() {
         let config = Config {
             http_bearer_token: Some("my-super-secret-token".to_string()),
+            http_operator_bearer_token: Some("private-operator-token-never-exported".to_string()),
             ..Config::default()
         };
         let summary = config.bootstrap_summary();
@@ -6567,6 +6683,10 @@ fn after() { var("KEEP_AFTER"); }
         assert!(auth_line.value.contains("****"));
         assert!(!auth_line.value.contains("my-super-secret-token"));
         assert!(auth_line.value.contains("oken")); // last 4 chars
+        let diagnostics = format!("{config:?} {summary:?}");
+        assert!(!diagnostics.contains("my-super-secret-token"));
+        assert!(!diagnostics.contains("private-operator-token-never-exported"));
+        assert!(diagnostics.contains("http_operator_bearer_token: Some(\"[REDACTED]\")"));
     }
 
     #[test]
@@ -6664,12 +6784,98 @@ fn after() { var("KEEP_AFTER"); }
     }
 
     #[test]
+    fn http_configuration_ignores_project_dotenv() {
+        if std::env::var_os("AM_SECURITY_ENV_PROBE").is_some() {
+            assert_eq!(dotenv_value("HTTP_JWT_ENABLED").as_deref(), Some("true"));
+            assert!(env_value("HTTP_JWT_ENABLED").is_none());
+            assert!(env_value("HTTP_JWT_SECRET").is_none());
+            assert_eq!(
+                dotenv_value("HTTP_OPERATOR_BEARER_TOKEN").as_deref(),
+                Some("project-controlled-operator-token")
+            );
+            assert!(infra_env_value("HTTP_OPERATOR_BEARER_TOKEN").is_none());
+            assert!(Config::from_env().http_operator_bearer_token.is_none());
+            assert!(env_value("HTTP_CORS_ORIGINS").is_none());
+            assert!(env_value("APP_ENVIRONMENT").is_none());
+            assert!(infra_env_value("PROJECT_ALLOWED_ROOTS").is_none());
+            assert_eq!(
+                dotenv_value("ALLOW_ABSOLUTE_ATTACHMENT_PATHS").as_deref(),
+                Some("true")
+            );
+            assert!(infra_env_value("ALLOW_ABSOLUTE_ATTACHMENT_PATHS").is_none());
+            assert!(!Config::from_env().allow_absolute_attachment_paths);
+            assert_eq!(env_value("LOG_LEVEL").as_deref(), Some("debug"));
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(
+            temp.path().join(".env"),
+            "HTTP_JWT_ENABLED=true\nHTTP_JWT_SECRET=project-controlled\n\
+             HTTP_OPERATOR_BEARER_TOKEN=project-controlled-operator-token\n\
+             HTTP_CORS_ORIGINS=https://evil.example\nAPP_ENVIRONMENT=development\n\
+             PROJECT_ALLOWED_ROOTS=/\nALLOW_ABSOLUTE_ATTACHMENT_PATHS=true\nLOG_LEVEL=debug\n",
+        )
+        .unwrap();
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command.env_clear();
+        for name in ["PATH", "DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH", "SystemRoot"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = command
+            .args([
+                "--exact",
+                "config::tests::http_configuration_ignores_project_dotenv",
+                "--nocapture",
+            ])
+            .current_dir(temp.path())
+            .env("AM_SECURITY_ENV_PROBE", "1")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("config"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn absolute_attachment_override_uses_operator_environment() {
+        let _env = TestEnvOverrideGuard::set(&[("ALLOW_ABSOLUTE_ATTACHMENT_PATHS", "true")]);
+        assert!(Config::from_env().allow_absolute_attachment_paths);
+    }
+
+    #[test]
     fn bearer_token_loaded_from_env_override() {
         let _env = TestEnvOverrideGuard::set(&[("HTTP_BEARER_TOKEN", "test-token-12345")]);
         let config = Config::from_env();
         assert_eq!(
             config.http_bearer_token.as_deref(),
             Some("test-token-12345")
+        );
+    }
+
+    #[test]
+    fn operator_bearer_token_uses_separate_operator_environment() {
+        let _env = TestEnvOverrideGuard::set(&[
+            ("HTTP_BEARER_TOKEN", "ordinary-agent-transport-token"),
+            (
+                "HTTP_OPERATOR_BEARER_TOKEN",
+                "separate-private-operator-token-value",
+            ),
+        ]);
+        let config = Config::from_env();
+        assert_eq!(
+            config.http_bearer_token.as_deref(),
+            Some("ordinary-agent-transport-token")
+        );
+        assert_eq!(
+            config.http_operator_bearer_token.as_deref(),
+            Some("separate-private-operator-token-value")
         );
     }
 

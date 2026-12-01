@@ -93,6 +93,7 @@ impl Drop for EnvGuard {
 fn call_tool(
     router: &fastmcp::Router,
     cx: &Cx,
+    session: &SessionState,
     budget: &Budget,
     name: &str,
     args: Value,
@@ -107,9 +108,9 @@ fn call_tool(
     };
     *req_id += 1;
     let result = fastmcp_core::block_on(router.handle_tools_call(
-        &McpContext::new(cx.clone(), *req_id),
+        &McpContext::with_state(cx.clone(), *req_id, session.clone()),
         params,
-        SessionState::new(),
+        session.clone(),
         None,
         None,
     ));
@@ -214,6 +215,7 @@ fn contact_enforcement_db_outage_fail_open() {
     let _guard = EnvGuard::set(&[
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage_root_str),
+        ("PROJECT_ALLOWED_ROOTS", project_key),
         ("CONTACT_ENFORCEMENT_ENABLED", "1"),
         ("TOOLS_FILTER_ENABLED", "0"),
         ("TOOLS_FILTER_PROFILE", "full"),
@@ -229,6 +231,7 @@ fn contact_enforcement_db_outage_fail_open() {
     let router = mcp_agent_mail_server::build_server(&config).into_router();
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
+    let session = SessionState::new();
     let mut req_id: u64 = 0;
 
     // Reset tool-level metrics for deterministic assertions
@@ -245,6 +248,7 @@ fn contact_enforcement_db_outage_fail_open() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "register_agent",
         json!({
@@ -262,6 +266,7 @@ fn contact_enforcement_db_outage_fail_open() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "register_agent",
         json!({
@@ -279,6 +284,7 @@ fn contact_enforcement_db_outage_fail_open() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "set_contact_policy",
         json!({
@@ -294,6 +300,7 @@ fn contact_enforcement_db_outage_fail_open() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "request_contact",
         json!({
@@ -309,6 +316,7 @@ fn contact_enforcement_db_outage_fail_open() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "respond_contact",
         json!({
@@ -326,6 +334,7 @@ fn contact_enforcement_db_outage_fail_open() {
     let healthy_send = call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "send_message",
         json!({
@@ -339,8 +348,11 @@ fn contact_enforcement_db_outage_fail_open() {
     )
     .expect("healthy send_message should succeed");
     assert!(
-        healthy_send.get("deliveries").is_some(),
-        "healthy send should have deliveries: {healthy_send}"
+        healthy_send
+            .get("message_id")
+            .and_then(Value::as_i64)
+            .is_some(),
+        "healthy secure send should have a message id: {healthy_send}"
     );
 
     // Counter should NOT have incremented for a healthy send
@@ -388,6 +400,7 @@ fn contact_enforcement_db_outage_fail_open() {
     let outage_send = call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "send_message",
         json!({
@@ -407,17 +420,33 @@ fn contact_enforcement_db_outage_fail_open() {
     let outage_result = outage_send
         .expect("send_message during DB outage MUST succeed (fail-open); got error instead");
     assert!(
-        outage_result.get("deliveries").is_some(),
+        outage_result
+            .get("message_id")
+            .and_then(Value::as_i64)
+            .is_some(),
         "outage send should have deliveries: {outage_result}"
     );
-    assert!(
-        outage_result
-            .get("count")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0)
-            > 0,
-        "outage send delivery count should be > 0: {outage_result}"
+    assert_eq!(outage_result["receipt_mode"], "redacted");
+    assert_eq!(
+        outage_result["target_outcomes"],
+        json!([{ "recipient": "BlueLake", "kind": "to", "outcome": "delivered" }]),
+        "the admitted recipient must actually receive the outage send"
     );
+    let message_id = outage_result["message_id"].as_i64().unwrap();
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("recipient witness runtime");
+    rt.block_on(async {
+        let witness_cx = Cx::current().expect("recipient witness context");
+        let conn = pool.acquire(&witness_cx).await.into_result().expect("recipient witness connection");
+        let rows = conn.query_sync(
+            "SELECT a.name, mr.kind FROM message_recipients mr JOIN agents a ON a.id=mr.agent_id WHERE mr.message_id=?",
+            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(message_id)],
+        ).expect("durable outage recipient witness");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<String>("name").unwrap(), "BlueLake");
+        assert_eq!(rows[0].get_named::<String>("kind").unwrap(), "to");
+    });
 
     // 4b. Bypass counter MUST have incremented
     let post_outage_counter = bypass_counter();
@@ -455,6 +484,7 @@ fn contact_enforcement_db_outage_fail_open() {
     let inbox = call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "fetch_inbox",
         json!({
@@ -518,6 +548,7 @@ fn contact_enforcement_outage_counter_atomicity() {
     let _guard = EnvGuard::set(&[
         ("DATABASE_URL", &db_url),
         ("STORAGE_ROOT", storage_root_str),
+        ("PROJECT_ALLOWED_ROOTS", project_key),
         ("CONTACT_ENFORCEMENT_ENABLED", "1"),
         ("TOOLS_FILTER_ENABLED", "0"),
         ("TOOLS_FILTER_PROFILE", "full"),
@@ -528,6 +559,7 @@ fn contact_enforcement_outage_counter_atomicity() {
     let router = mcp_agent_mail_server::build_server(&config).into_router();
     let cx = Cx::for_testing();
     let budget = Budget::INFINITE;
+    let session = SessionState::new();
     let mut req_id: u64 = 0;
 
     mcp_agent_mail_tools::reset_tool_metrics();
@@ -538,6 +570,7 @@ fn contact_enforcement_outage_counter_atomicity() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "register_agent",
         json!({
@@ -552,6 +585,7 @@ fn contact_enforcement_outage_counter_atomicity() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "register_agent",
         json!({
@@ -567,6 +601,7 @@ fn contact_enforcement_outage_counter_atomicity() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "set_contact_policy",
         json!({
@@ -582,6 +617,7 @@ fn contact_enforcement_outage_counter_atomicity() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "request_contact",
         json!({
@@ -596,6 +632,7 @@ fn contact_enforcement_outage_counter_atomicity() {
     call_tool(
         &router,
         &cx,
+        &session,
         &budget,
         "respond_contact",
         json!({
@@ -632,6 +669,7 @@ fn contact_enforcement_outage_counter_atomicity() {
         let result = call_tool(
             &router,
             &cx,
+            &session,
             &budget,
             "send_message",
             json!({

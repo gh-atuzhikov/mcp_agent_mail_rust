@@ -744,7 +744,7 @@
           ? '<span class="px-1.5 py-0.5 bg-orange-100 dark:bg-orange-900/30 text-orange-700 dark:text-orange-300 text-xs font-medium rounded">High</span>'
           : '';
       const threadLink = entry.thread_url
-        ? `<a href="${window.agentMailAppendAuth(entry.thread_url)}" class="relative z-10 flex items-center gap-1.5 min-w-0 hover:text-primary-600 dark:hover:text-primary-400 transition-colors focus-visible:ring-2 focus-visible:ring-primary-500 rounded"><i data-lucide="message-circle" class="w-3.5 h-3.5 flex-shrink-0"></i><span class="font-mono text-xs break-all">${escapeHtml(entry.thread_id)}</span></a>`
+        ? `<a href="${escapeHtml(entry.thread_url)}" class="relative z-10 flex items-center gap-1.5 min-w-0 hover:text-primary-600 dark:hover:text-primary-400 transition-colors focus-visible:ring-2 focus-visible:ring-primary-500 rounded"><i data-lucide="message-circle" class="w-3.5 h-3.5 flex-shrink-0"></i><span class="font-mono text-xs break-all">${escapeHtml(entry.thread_id)}</span></a>`
         : '';
       const snippet = entry.body_excerpt
         ? `<div class="text-sm text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-900/50 rounded-lg p-3 line-clamp-3">${escapeHtml(entry.body_excerpt)}</div>`
@@ -752,7 +752,7 @@
       return `
         <article class="relative block p-6 hover:bg-slate-50 dark:hover:bg-slate-900 transition-all duration-200 group">
           <div class="flex items-start justify-between mb-2">
-            <h4 class="text-base font-semibold text-slate-900 dark:text-white group-hover:text-primary-600 dark:group-hover:text-primary-400 transition-colors flex-1 mr-3"><a href="${window.agentMailAppendAuth(`/mail/${projectSlug}/message/${entry.id}`)}" class="after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-primary-500">${escapeHtml(entry.subject || '(No subject)')}</a></h4>
+            <h4 class="text-base font-semibold text-slate-900 dark:text-white group-hover:text-primary-600 dark:group-hover:text-primary-400 transition-colors flex-1 mr-3"><a href="/mail/${encodeURIComponent(projectSlug)}/message/${entry.id}" class="after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-primary-500">${escapeHtml(entry.subject || '(No subject)')}</a></h4>
             <div class="flex items-center gap-2 flex-shrink-0">
               ${importanceBadge}
             </div>
@@ -815,7 +815,7 @@
       window.history.replaceState(
         null,
         '',
-        window.agentMailAppendAuth(queryString ? `${window.location.pathname}?${queryString}` : window.location.pathname)
+        queryString ? `${window.location.pathname}?${queryString}` : window.location.pathname
       );
       const { results, unsupported } = filterResults(index, params);
       renderResults(results, params, unsupported);
@@ -850,7 +850,7 @@
     clearButton?.addEventListener('click', () => {
       form.reset();
       syncReactiveStateFromDom();
-      window.history.replaceState(null, '', window.agentMailAppendAuth(window.location.pathname));
+      window.history.replaceState(null, '', window.location.pathname);
       void runStaticSearch();
     });
 

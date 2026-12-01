@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use fastmcp::prelude::McpContext;
-use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use ftui::layout::{Breakpoint, Constraint, Flex, Rect, ResponsiveLayout};
 use ftui::text::display_width;
 use ftui::widgets::StatefulWidget;
@@ -32,6 +32,7 @@ use crate::tui_persist::{
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
     PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    operator_tool_context_for,
 };
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::{MetricTile, MetricTrend};
@@ -1418,17 +1419,20 @@ impl ReservationsScreen {
     fn create_reservation(payload: ReservationCreatePayload) -> Result<OperatorTaskResult, String> {
         // The operator reserves in the agent's name; that is not the agent's
         // own activity.
-        let ctx = operator_tool_context();
-        let raw_json = block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
-            &ctx,
-            payload.project_key,
-            payload.agent_name,
-            payload.paths,
-            Some(payload.ttl_seconds),
-            Some(payload.exclusive),
-            payload.reason,
-            None,
-        ))
+        let ctx = operator_tool_context_for(&payload.project_key, &payload.agent_name)?;
+        let raw_json = poll_on_cx(
+            ctx.cx(),
+            mcp_agent_mail_tools::reservations::file_reservation_paths(
+                &ctx,
+                payload.project_key,
+                payload.agent_name,
+                payload.paths,
+                Some(payload.ttl_seconds),
+                Some(payload.exclusive),
+                payload.reason,
+                None,
+            ),
+        )
         .map_err(|err| err.to_string())?;
 
         let parsed = serde_json::from_str::<ReservationCreateToolResponse>(&raw_json).ok();
@@ -1636,12 +1640,13 @@ impl ReservationsScreen {
         groups: BTreeMap<(String, String), Vec<i64>>,
         release: bool,
     ) -> Result<OperatorTaskResult, String> {
-        let ctx = operator_tool_context();
         let mut done = 0_i64;
         let mut done_ids = Vec::new();
         for ((project, agent), ids) in groups {
+            let ctx = operator_tool_context_for(&project, &agent)?;
             let result = if release {
-                block_on(
+                poll_on_cx(
+                    ctx.cx(),
                     mcp_agent_mail_tools::reservations::release_file_reservations(
                         &ctx,
                         project,
@@ -1651,14 +1656,17 @@ impl ReservationsScreen {
                     ),
                 )
             } else {
-                block_on(mcp_agent_mail_tools::reservations::renew_file_reservations(
-                    &ctx,
-                    project,
-                    agent.clone(),
-                    None,
-                    None,
-                    Some(ids.clone()),
-                ))
+                poll_on_cx(
+                    ctx.cx(),
+                    mcp_agent_mail_tools::reservations::renew_file_reservations(
+                        &ctx,
+                        project,
+                        agent.clone(),
+                        None,
+                        None,
+                        Some(ids.clone()),
+                    ),
+                )
             };
             let raw = result.map_err(|err| format!("{agent}: {err}"))?;
             let response: serde_json::Value = serde_json::from_str(&raw)
@@ -1717,9 +1725,11 @@ impl ReservationsScreen {
         else {
             return Err("no reservation named".to_string());
         };
-        let ctx = operator_tool_context();
+        let ctx = operator_tool_context()?;
         ensure_overseer(&ctx, &project)?;
-        block_on(
+        let ctx = operator_tool_context_for(&project, OVERSEER_NAME)?;
+        poll_on_cx(
+            ctx.cx(),
             mcp_agent_mail_tools::reservations::force_release_file_reservation(
                 &ctx,
                 project,
@@ -1746,26 +1756,61 @@ const OVERSEER_NAME: &str = "HumanOverseer";
 fn ensure_overseer(ctx: &McpContext, project_slug: &str) -> Result<(), String> {
     use asupersync::Outcome;
     let pool = mcp_agent_mail_tools::tool_util::get_db_pool().map_err(|err| err.to_string())?;
-    let project = match block_on(mcp_agent_mail_db::queries::get_project_by_slug(
+    let project = poll_on_cx(
         ctx.cx(),
-        &pool,
-        project_slug,
-    )) {
-        Outcome::Ok(project) => project,
-        Outcome::Err(err) => return Err(format!("project {project_slug}: {err}")),
-        Outcome::Cancelled(_) | Outcome::Panicked(_) => {
-            return Err(format!("project {project_slug}: lookup did not complete"));
+        mcp_agent_mail_tools::tool_util::resolve_existing_project(ctx, &pool, project_slug),
+    )
+    .map_err(|error| error.to_string())?;
+    let project_id = project
+        .id
+        .ok_or_else(|| "Project has no canonical identity".to_string())?;
+    match poll_on_cx(
+        ctx.cx(),
+        mcp_agent_mail_db::queries::get_agent_for_operator(
+            ctx.cx(),
+            &pool,
+            project_id,
+            OVERSEER_NAME,
+        ),
+    ) {
+        Outcome::Ok((agent, deregistered_at)) => {
+            if !super::console_overseer_profile_matches(
+                &agent.name,
+                &agent.program,
+                &agent.model,
+                &agent.task_description,
+                agent.registration_token.as_deref(),
+            ) {
+                return Err(
+                    "HumanOverseer identity collides with a non-console profile".to_string()
+                );
+            }
+            if agent.retired_at.is_some() || deregistered_at.is_some() {
+                return Err(
+                    "HumanOverseer is retired or deregistered; refresh its lifecycle before acting"
+                        .to_string(),
+                );
+            }
+            return Ok(());
         }
-    };
-    match block_on(mcp_agent_mail_db::queries::insert_system_agent(
+        Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. }) => {}
+        Outcome::Err(error) => return Err(error.to_string()),
+        Outcome::Cancelled(_) | Outcome::Panicked(_) => {
+            return Err("HumanOverseer lookup did not complete".to_string());
+        }
+    }
+    match poll_on_cx(
         ctx.cx(),
-        &pool,
-        project.id.unwrap_or(0),
-        OVERSEER_NAME,
-        "am-tui",
-        "human",
-        "Human operator providing guidance and oversight to agents",
-    )) {
+        mcp_agent_mail_db::queries::insert_system_agent(
+            ctx.cx(),
+            &pool,
+            project_id,
+            OVERSEER_NAME,
+            "am-tui",
+            "human",
+            "Human operator providing guidance and oversight to agents",
+        ),
+    ) {
         Outcome::Ok(_) => Ok(()),
         Outcome::Err(err) => Err(format!("{OVERSEER_NAME}: {err}")),
         Outcome::Cancelled(_) | Outcome::Panicked(_) => {
@@ -3048,6 +3093,7 @@ fn render_kv_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastmcp_core::block_on;
     use ftui_harness::buffer_to_text;
     use mcp_agent_mail_core::Config;
 
@@ -3513,7 +3559,8 @@ mod tests {
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
             let slug = seed_operator_test_project(project_key, &["BlueLake", "GoldFox"]);
             block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
-                &operator_tool_context(),
+                &operator_tool_context_for(project_key, "GoldFox")
+                    .expect("selected operator actor"),
                 project_key.to_string(),
                 "GoldFox".to_string(),
                 vec!["src/**".to_string()],
@@ -4186,7 +4233,8 @@ mod tests {
             let slug = seed_operator_test_project(project_key, &["BlueLake"]);
             let granted: serde_json::Value = serde_json::from_str(
                 &block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
-                    &operator_tool_context(),
+                    &operator_tool_context_for(project_key, "BlueLake")
+                        .expect("selected operator actor"),
                     project_key.to_string(),
                     "BlueLake".to_string(),
                     vec!["src/**".to_string(), "docs/**".to_string()],
@@ -4270,7 +4318,8 @@ mod tests {
             let slug = seed_operator_test_project(project_key, &["BlueLake"]);
             let granted: serde_json::Value = serde_json::from_str(
                 &block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
-                    &operator_tool_context(),
+                    &operator_tool_context_for(project_key, "BlueLake")
+                        .expect("selected operator actor"),
                     project_key.to_string(),
                     "BlueLake".to_string(),
                     vec!["src/**".to_string(), "docs/**".to_string()],

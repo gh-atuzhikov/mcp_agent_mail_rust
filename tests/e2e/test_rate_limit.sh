@@ -24,19 +24,17 @@ e2e_init_artifacts
 e2e_banner "HTTP Rate Limiting E2E Test Suite"
 
 if ! command -v curl >/dev/null 2>&1; then
-    e2e_log "curl not found; skipping suite"
-    e2e_skip "curl required"
+    e2e_fail "curl required"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
     e2e_summary
-    exit 0
+    exit 1
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    e2e_log "python3 not found; skipping suite"
-    e2e_skip "python3 required"
+    e2e_fail "python3 required"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
     e2e_summary
-    exit 0
+    exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -105,11 +103,13 @@ rate_limit_server_start() {
     # Rate limit-specific env vars for hermetic testing
     local base_env_vars=(
         "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0"
-        "HTTP_RBAC_ENABLED=0"
+        "HTTP_RBAC_ENABLED=1"
+        "PROJECT_ALLOWED_ROOTS=${storage_root}/project"
         "HTTP_RATE_LIMIT_ENABLED=1"
         "HTTP_RATE_LIMIT_TOOLS_PER_MINUTE=1"
         "HTTP_RATE_LIMIT_TOOLS_BURST=1"
     )
+    mkdir -p "${storage_root}/project"
 
     # Start server with base env vars plus any extras passed in
     if ! e2e_start_server_with_logs "${db_path}" "${storage_root}" "${label}" \
@@ -147,7 +147,7 @@ WORK_MEM="$(e2e_mktemp "e2e_rate_limit_mem")"
 DB_MEM="${WORK_MEM}/db.sqlite3"
 STORAGE_MEM="${WORK_MEM}/storage_root"
 mkdir -p "${STORAGE_MEM}"
-TOKEN="e2e-token"
+TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
 if ! rate_limit_server_start "memory" "${DB_MEM}" "${STORAGE_MEM}" \
     "HTTP_BEARER_TOKEN=${TOKEN}" \
@@ -233,20 +233,25 @@ WORK_JWT="$(e2e_mktemp "e2e_rate_limit_jwt")"
 DB_JWT="${WORK_JWT}/db.sqlite3"
 STORAGE_JWT="${WORK_JWT}/storage_root"
 mkdir -p "${STORAGE_JWT}"
-JWT_SECRET="e2e-secret"
+JWT_SECRET="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+JWT_NOW="$(date +%s)"
+JWT_EXP=$((JWT_NOW + 1800))
 
 if ! rate_limit_server_start "jwt" "${DB_JWT}" "${STORAGE_JWT}" \
     "HTTP_BEARER_TOKEN=" \
     "HTTP_JWT_ENABLED=1" \
-    "HTTP_JWT_SECRET=${JWT_SECRET}"; then
+    "HTTP_JWT_SECRET=${JWT_SECRET}" \
+    "HTTP_JWT_ISSUER=rate-limit-fixture" \
+    "HTTP_JWT_AUDIENCE=mailbox" \
+    "HTTP_JWT_ALGORITHMS=HS256"; then
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
     e2e_summary
     exit 1
 fi
 trap 'e2e_stop_server || true' EXIT
 
-JWT1="$(make_jwt_hs256 "${JWT_SECRET}" '{"sub":"user-123"}')"
-JWT2="$(make_jwt_hs256 "${JWT_SECRET}" '{"sub":"user-456"}')"
+JWT1="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-123\",\"role\":\"writer\",\"iss\":\"rate-limit-fixture\",\"aud\":\"mailbox\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
+JWT2="$(make_jwt_hs256 "${JWT_SECRET}" "{\"sub\":\"user-456\",\"role\":\"writer\",\"iss\":\"rate-limit-fixture\",\"aud\":\"mailbox\",\"iat\":${JWT_NOW},\"exp\":${JWT_EXP}}")"
 
 AUTHZ1="Authorization: Bearer ${JWT1}"
 AUTHZ2="Authorization: Bearer ${JWT2}"

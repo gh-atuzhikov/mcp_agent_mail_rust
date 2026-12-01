@@ -15144,7 +15144,7 @@ first body
     #[test]
     fn rethread_task_defers_writes_and_publishes_recovery_without_changing_navigation() {
         use crate::tui_screens::{
-            operator_tool_context, seed_operator_test_project, with_operator_test_conn,
+            operator_tool_context_for, seed_operator_test_project, with_operator_test_conn,
             with_operator_test_mailbox,
         };
         with_operator_test_mailbox(|project_key| {
@@ -15152,7 +15152,8 @@ first body
             let send = |thread: &str| {
                 let sent: serde_json::Value = serde_json::from_str(
                     &fastmcp_core::block_on(mcp_agent_mail_tools::messaging::send_message(
-                        &operator_tool_context(),
+                        &operator_tool_context_for(project_key, "GreenCastle")
+                            .expect("selected operator actor"),
                         project_key.to_string(),
                         "GreenCastle".to_string(),
                         vec!["BlueLake".to_string()],
@@ -15174,7 +15175,7 @@ first body
                     .expect("send message"),
                 )
                 .unwrap();
-                sent["deliveries"][0]["payload"]["id"].as_i64().unwrap()
+                sent["message_id"].as_i64().unwrap()
             };
             let id = send("old-thread");
             send("target:007");

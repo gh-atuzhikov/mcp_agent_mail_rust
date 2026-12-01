@@ -47,6 +47,8 @@ portable = ["mcp-agent-mail-db/portable"]
 test-internals = []
 
 [dev-dependencies]
+# The ambient FastMCP runtime bridge is a test-only facility in 0.14.
+fastmcp-core = { workspace = true, features = ["test-runtime"] }
 # Enable asupersync `test-internals` for TEST builds only so tests can
 # construct `Cx::for_testing()`; the release build excludes dev-deps and keeps
 # the capability-security gate intact. See mcp-agent-mail-db/Cargo.toml.

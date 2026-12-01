@@ -31,7 +31,7 @@ mcp-agent-mail-server = { path = "../mcp-agent-mail-server" }
 [dev-dependencies]
 insta = { version = "1.47.2", features = ["json"] }
 fastmcp.workspace = true
-fastmcp-core.workspace = true
+fastmcp-core = { workspace = true, features = ["test-runtime"] }
 fastmcp-transport.workspace = true
 mcp-agent-mail-core.workspace = true
 mcp-agent-mail-db.workspace = true

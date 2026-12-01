@@ -19,14 +19,15 @@ A mail-like coordination layer for AI coding agents, exposed as an MCP server wi
 Watch the [23-minute walkthrough](https://youtu.be/68VVcqMEDrs) to see seven AI coding agents send over 1,000 messages to each other while implementing a development plan over two days.
 
 <div align="center">
-<h3>Quick Install</h3>
+<h3>Reviewed Fork Installation</h3>
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.sh?$(date +%s)" | bash
+bash ./install.sh --from-source --version '<reviewed-fork-tag>' \
+  --source-revision '<full-40-character-fork-commit>' --no-service
 ```
 
-<p><em>Works on Linux and macOS (x86_64 and aarch64). Auto-detects your platform, downloads the right binary, and configures detected coding agents for HTTP MCP.</em></p>
-<p><em>Needs <code>minisign</code> on <code>PATH</code> to verify the release (and <code>xz</code> on minimal Linux images); see <a href="#one-liner-recommended">One-Liner</a>.</em></p>
+<p><em>Run only from an independently reviewed checkout of the <code>gh-atuzhikov/mcp_agent_mail_rust</code> fork. Replace both quoted placeholders with a reviewed fork tag and its exact commit after the required native security checks qualify that candidate. This example deliberately cannot install as written.</em></p>
+<p><em>No qualified release is implied. Downloaded binary installation, PowerShell installation and self-update are unsupported in this fork; see <a href="#installation">Installation</a>.</em></p>
 </div>
 
 ---
@@ -291,112 +292,101 @@ The stress tests live in `crates/mcp-agent-mail-storage/tests/stress_pipeline.rs
 
 ## Installation
 
-### One-Liner (recommended)
+Fork policy: use only the reviewed source installer with
+`--from-source --version <reviewed-tag> --source-revision <full-40-character-commit>`.
+Downloaded binaries, upstream update channels and the PowerShell installer are
+disabled for this fork. Do not fetch or execute upstream installer scripts to
+install this fork; their behavior is outside its policy. Follow the
+[fork release trust policy](SECURITY.md#release-trust-model).
+
+### Reviewed Fork Source Install
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.sh?$(date +%s)" | bash
+bash ./install.sh --from-source --version '<reviewed-fork-tag>' \
+  --source-revision '<full-40-character-fork-commit>' --no-service
 ```
 
-**Prerequisites:** the installer verifies the release with `minisign` and refuses to install without it, and minimal Linux images also lack `xz`. macOS: `brew install minisign`. Debian 12+ and Ubuntu 24.04+: `apt install minisign xz-utils`. Ubuntu 22.04 and Debian 10 have no `minisign` package: use the static binary from the [minisign releases](https://github.com/jedisct1/minisign/releases).
+Use an independently obtained, reviewed checkout of
+`https://github.com/gh-atuzhikov/mcp_agent_mail_rust`. Review the local installer
+before running it. Both quoted values are placeholders, not a release: replace
+them only after the exact fork candidate passes the required Linux and macOS
+security checks and its tag resolves to the reviewed full commit. An implemented
+candidate or a manually dispatched build alone does not establish qualification.
+The installer rejects these placeholders, mismatched tag/commit pairs, external
+local dependency paths and lockfile changes. `--no-service` keeps service changes
+out of this installation step; configure the private instance separately.
 
-Downloads the right binary for your platform, installs to `~/.local/bin`, optionally updates your `PATH`, and auto-configures detected Codex CLI configs for HTTP MCP URL mode. Downloaded release archives are verified **before extraction by default**. The requested version is normalized to the release tag `vX.Y.Z` (or `vX.Y.Z-prerelease`), and the trust model depends on the release generation:
+Prerequisites are an existing trusted Rust nightly toolchain selected by
+`rust-toolchain.toml`, Git, Cargo, a SHA-256 implementation, and working Python 3
+or Perl with `JSON::PP`. The installer does not install a toolchain. Source builds
+use the tagged `Cargo.lock` and retain a hash-witnessed source receipt.
+
+### Upstream Archive Trust (historical reference only)
+
+The upstream project distributes platform binaries and configures detected coding
+agents. Its archive verification mechanisms are retained below as historical
+background, not fork installation instructions. The upstream trust model depends
+on the release generation:
 
 - **Releases v0.3.31 and later** (the current model): releases are built and published by the maintainer's own release infrastructure rather than GitHub Actions, and every release ships a `SHA256SUMS` manifest plus a detached **minisign** signature (`SHA256SUMS.minisig`) made with the maintainer-held release key (id `1BBD79B28BF718D0`; the public key is pinned inside the installer). The installer verifies the signature over the exact manifest bytes with `minisign`, then verifies the archive's SHA-256 against the authenticated manifest. A missing `minisign` executable, manifest, signature, or checksum entry aborts the install; `cosign` is not required or consulted for these releases. This replaced the earlier keyless GitHub-Actions Sigstore requirement, which had become unsatisfiable once releases stopped being built by Actions — the trust anchor is now a key the maintainer controls (the same model as the maintainer's other released tools), and verification remains fail-closed. `am self-update` applies the same model with a built-in minisign verifier (the release public key is embedded in the binary; no `minisign` executable is needed) and refuses unsigned or tampered manifests. See [SECURITY.md](SECURITY.md#release-trust-model).
 - **Releases before v0.3.31** (legacy): the installer requires a SHA-256 witness plus a non-empty modern Sigstore bundle that `cosign` validates against the literal workflow identity `https://github.com/Dicklesworthstone/mcp_agent_mail_rust/.github/workflows/dist.yml@refs/tags/<requested-tag>` and OIDC issuer `https://token.actions.githubusercontent.com`, so a valid archive and bundle from any other tag are rejected. A stable `cosign` **v3.1.3 or newer in the v3 line** must be on `PATH`; older versions are rejected because of [GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98), and v4 is not accepted until its verifier contract is reviewed. Verification forces the modern bundle parser and ignores caller-supplied `SIGSTORE_ROOT_FILE`, `SIGSTORE_REKOR_PUBLIC_KEY`, and `SIGSTORE_CT_LOG_PUBLIC_KEY_FILE` overrides.
 
 In both models, a missing checksum, SHA-256 implementation, signature witness, or required verifier executable—and any malformed or mismatched signature evidence—aborts the install.
 
-Options: `--version vX.Y.Z`, `--dest DIR`, `--system` (installs to `/usr/local/bin`), `--from-source`, `--verify` (run an additional post-install self-test), `--no-verify` (**unsafe** explicit escape that skips the checksum and signature checks), `--easy-mode` (auto-update PATH), `--force`, `--no-service` (never install/modify/restart the background service; also implied automatically by a non-default `--dest`), `--uninstall`, `--yes`, `--purge`. **`--no-verify` allows unauthenticated downloaded binaries to execute during mandatory version probes before installation; malicious archive bytes can therefore run arbitrary code as the installer user.** Archive verification applies to downloaded release archives, not source builds. Every downloaded archive must contain the two expected flat, non-empty regular-file binaries and may also contain flat regular-file `README.md` and `LICENSE` entries; duplicate or other members are rejected. Both staged binaries and both installed binaries must report the exact requested version. Those member/version checks are mandatory even with `--no-verify`; the flag also does not disable the optional broader `--verify` post-install self-test. A failed archive download never silently changes into a source build. Explicit `--from-source` checks out the exact requested tag, uses its Cargo.lock for `cargo build --locked`, and subjects the staged and installed pair to the same exact-version and byte-preserving transactional replacement gates.
+Upstream's unsafe `--no-verify` escape permits unauthenticated archive bytes to
+execute during version probes. It is not a supported fork installation route.
+The fork refuses downloaded binaries before that path, including when force or
+verification flags are supplied. Its explicit source route checks out the exact
+requested fork tag and commit, uses `cargo build --locked`, and applies exact
+version and byte-preserving transactional replacement checks to both binaries.
 
 A successful source install prints the path of a mode-private `source-receipt` retained inside its committed transaction-history directory. The hash-witnessed receipt binds the normalized release tag, exact Agent Mail commit, Cargo.lock SHA-256, and both installed binary SHA-256 digests. Cargo resolves external dependencies from the tagged lockfile; the installer verifies that its digest stays unchanged through the locked build. Source installation does not fetch unused sibling repositories. Tags with external path dependencies are refused before compilation. Interrupted or rolled-back transactions retain their evidence under an explicitly non-committed history name and are never reported as installed source provenance.
 
 Source builds also require working Python 3 or Perl with `JSON::PP` to verify dependency metadata. Every local path dependency must resolve inside the tagged checkout; an external path or symlink escape is refused before compilation. Registry and Git dependencies remain governed by Cargo.lock.
 
-### Windows One-Liner (PowerShell)
+### Upstream Windows One-Liner (historical)
 
-```powershell
-iwr -useb "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.ps1?$(Get-Random)" | iex
-```
+Windows PowerShell installation is unsupported in this fork. Do not execute an
+upstream PowerShell installer as a workaround for that refusal.
 
 PowerShell enforces the same per-release trust contract before `Expand-Archive`: for releases v0.3.31 and later it verifies the minisign-signed `SHA256SUMS` manifest with the same pinned maintainer key (a `minisign` executable on `PATH` is required; `cosign` is not consulted), and for older releases it requires the same stable `cosign` v3.1.3-or-newer-in-v3 verifier, forces modern-bundle parsing, and isolates verification from the three custom Sigstore trust environment variables named above. The ZIP must contain `am.exe` and `mcp-agent-mail.exe`, with optional `README.md` and `LICENSE` entries. Every member must be a flat, non-empty regular file; duplicate or other members are rejected. The binaries' staged and post-install version lines must exactly match the requested release. Both executables are replaced under one per-destination installer mutex and rollback domain; backups remain until byte-for-byte installed-digest and version checks pass. Options: `-Version vX.Y.Z`, `-Dest PATH`, `-Force`, `-Verify` (explicitly request the already-default cryptographic checks), and `-NoVerify` (the **unsafe** escape that skips only those checksum and signature checks). Archive-member and exact-version checks still run with `-NoVerify`, which means unauthenticated downloaded executables run during version probes and may execute arbitrary code as the installer user.
 
-For a side-by-side installation, pass `-Portable` to the downloaded script to opt out of PATH registration and Python launcher migration.
-
-```powershell
-.\install.ps1 -Version v0.3.40 -Dest "C:\Tools\Agent Mail" -Portable
-& "C:\Tools\Agent Mail\am.exe" --version
-```
-
-For automation that checks the installer's exit code, launch the downloaded
-script with `pwsh -Command`. During binary replacement, Ctrl+C triggers
-recovery. PowerShell reports that interruption as exit 1 with `-Command`
-and exit 0 with `-File`. [PowerShell exit codes](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_pwsh?view=powershell-7.6#-file--f)
-
-```powershell
-pwsh -NoProfile -Command "& '.\install.ps1' -Version v0.3.40 -Dest 'C:\Tools\Agent Mail' -Portable"
-```
+These historical upstream checks do not qualify Windows installation or an
+upstream release asset for the fork.
 
 ### Container (Docker or Podman)
 
-Each release also publishes a `linux/amd64` + `linux/arm64` image to GHCR, tagged `vX.Y.Z`, `X.Y.Z`, `0.3` and `latest`:
-
-```bash
-docker run -d --name agent-mail -p 127.0.0.1:8765:8765 \
-  -e HTTP_BEARER_TOKEN="$(openssl rand -hex 32)" \
-  -v agent-mail-data:/data/mailbox \
-  ghcr.io/dicklesworthstone/mcp_agent_mail_rust:latest
-```
+The upstream project publishes `linux/amd64` and `linux/arm64` GHCR images.
+Those images and mutable image tags are not qualified fork distributions. This
+fork documents only the reviewed source installer above as an installation path.
 
 The image runs `mcp-agent-mail serve --no-tui` as the non-root `appuser`, serving MCP on port 8765 at `/mcp/`, with the whole mailbox (Git archive and SQLite) under `/data/mailbox`. Mount a volume there so mail survives replacing the container. Every request needs the token (`Authorization: Bearer <token>`); clients connect to `http://127.0.0.1:8765/mcp/` with it. Keep the published port on loopback unless remote agents should reach it. Docker's healthcheck polls `/health/liveness`. The image packages the release's Linux glibc binaries unchanged ([`Dockerfile.release`](Dockerfile.release)).
 
-For a local source image, resolve the revision before building and tag the
-result by both the source commit and its image ID. A rebuild that produces
-different bytes receives a different tag. Run these commands from the checkout
-with Docker Buildx installed. The selected commit must be fetchable from the
-project's GitHub repository.
-
-```bash
-revision=$(git rev-parse --verify 'HEAD^{commit}')
-build_dir=$(mktemp -d)
-BUILDX_METADATA_PROVENANCE=max docker buildx build \
-  --file Dockerfile --build-arg "AM_REF=$revision" \
-  --load --iidfile "$build_dir/image-id" \
-  --metadata-file "$build_dir/build-metadata.json" "$build_dir" &&
-image_id=$(cat "$build_dir/image-id") &&
-docker image tag "$image_id" "mcp-agent-mail-rust:source-$revision-${image_id#sha256:}"
-```
-
-The resulting image exposes its commit in `org.opencontainers.image.revision`.
-It also records the Cargo lockfile and Rust toolchain file digests in
+The source image recipe records its commit in `org.opencontainers.image.revision`
+and the Cargo lockfile and Rust toolchain file digests in
 `/usr/share/mcp-agent-mail/source-provenance`.
 `build-metadata.json` records the Dockerfile bytes and image config digest.
+These provenance fields alone do not establish fork image qualification.
 [BuildKit metadata reference](https://docs.docker.com/reference/cli/docker/buildx/build/#metadata-file)
 
 ### From Source
 
-```bash
-git clone https://github.com/Dicklesworthstone/mcp_agent_mail_rust
-cd mcp_agent_mail_rust
-./install-local.sh          # builds release, installs to ~/.local/bin
-# DEST=/usr/local/bin ./install-local.sh   # custom destination
-```
+Use the [reviewed fork source install](#reviewed-fork-source-install).
+The separate `install-local.sh` developer helper is not a qualified installation
+path: it does not establish the reviewed fork tag, full commit, locked build and
+source receipt required by the fork policy. Do not use it to deploy this fork.
 
-The script resolves the correct Cargo target directory via `cargo metadata`, so the
-installed binary always matches the freshly-built artifact regardless of
-`CARGO_TARGET_DIR` overrides or workspace settings. Do **not** manually copy from
-`target/release/am` -- if `CARGO_TARGET_DIR` is set, that path may be stale.
-
-Requires Rust nightly (see `rust-toolchain.toml`). Current `main` records [FrankenSearch](https://github.com/Dicklesworthstone/frankensearch) 0.6.1 at revision `616c9a7a6bdada97d81f760808996911ba3be294` in `Cargo.toml` and `Cargo.lock`, aligned with `FRANKENSEARCH_COMMIT` in `.github/workflows/dist.yml`. This optional `hybrid` integration shares FastMCP's rustix 1.1.5 requirement and enables local Model2Vec and native reranking without FastEmbed or Tokio. Portable builds use the local Tantivy bridge for lexical Search V3 without enabling FrankenSearch integration.
+Requires Rust nightly (see `rust-toolchain.toml`). This security candidate pins [FrankenSearch](https://github.com/Dicklesworthstone/frankensearch) 0.8.0 and its 0.5.0 component family from crates.io, with source provenance aligned with `FRANKENSEARCH_COMMIT` in `.github/workflows/dist.yml`. This optional `hybrid` integration shares Asupersync 0.6.2 and enables local Model2Vec and native reranking without FastEmbed or Tokio. Portable builds use the local Tantivy bridge for lexical Search V3 without enabling FrankenSearch integration.
 
 A manual build, source installation, and the release build recipes need no FrankenSearch, fast_cmaes, or Beads sibling checkout. Use `cargo build --locked` to retain the checked-in dependency graph. Source-install receipts record that lockfile's digest alongside the exact source commit and binary pair.
 
-The mailbox uses FrankenSQLite `=0.4.13` through SQLModel 0.5.1 on Asupersync 0.5.0. Only `fsqlite-core` is patched to [revision `e7ffeff4`](https://github.com/Dicklesworthstone/frankensqlite/commit/e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f) to keep archive headers and rows on one transaction and recover bounded zero-filled WAL certificate tails, including false EOF boundaries; its package version is 0.4.14, while the other 19 engine packages remain registry 0.4.13.
+The mailbox uses FrankenSQLite `=0.5.1` through SQLModel `=0.6.0` on Asupersync `=0.6.2`. The published engine source descends from the earlier [recovery repair `e7ffeff4`](https://github.com/Dicklesworthstone/frankensqlite/commit/e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f); the lockfile pins registry checksums throughout the engine family.
 
-SQLModel's pool, core and FrankenSQLite driver are pinned to [revision `ca959f89`](https://github.com/Dicklesworthstone/sqlmodel_rust/commit/ca959f899b98fbea7af19e942e687dae9b71f258) for cancellation-safe waiter cleanup, cooperative acquisition deadlines and synchronous SQLite connection retirement; published 0.5.1 lacks these fixes. Synchronous driver work must still yield for a deadline to interrupt it.
+SQLModel 0.6.0's published source descends from [repair `ca959f89`](https://github.com/Dicklesworthstone/sqlmodel_rust/commit/ca959f899b98fbea7af19e942e687dae9b71f258) for cancellation-safe waiter cleanup, cooperative acquisition deadlines and synchronous SQLite connection retirement. Synchronous driver work must still yield for a deadline to interrupt it.
 
-Asupersync is pinned to [revision `2946438a`](https://github.com/Dicklesworthstone/asupersync/commit/2946438a5d2bd164c9aee73a5ea079afe0c13907) so malformed HTTP request heads receive an error response before the connection closes; registry 0.5.0 silently drops those connections. This revision also includes the upstream resume-factory Send fix and keeps all consumers on one 0.5 runtime type graph. No sibling checkout is needed for these patches.
+Asupersync 0.6.2's published source descends from [repair `2946438a`](https://github.com/Dicklesworthstone/asupersync/commit/2946438a5d2bd164c9aee73a5ea079afe0c13907) for malformed HTTP request errors and the resume-factory Send fix. All consumers share the 0.6.2 runtime type graph. Production synchronous bridges use an owned caller context; the ambient FastMCP executor is enabled only for tests.
 
-`Cargo.lock` selects the FastMCP 0.13.0 family from crates.io, with `fastmcp-rust` imported as `fastmcp`. Beads discovery and queries use the installed `br` CLI; discovery runs its database-free config-path command, and Agent Mail no longer embeds a second storage engine. See [`UPGRADE_LOG.md`](UPGRADE_LOG.md) for engine qualification results. If persisted tool metrics have already bloated your mailbox, stop the server and follow the [offline recovery procedure](docs/RECOVERY_RUNBOOK.md) before running `am doctor vacuum --yes`; upgrading does not compact existing pages.
+`Cargo.lock` selects the FastMCP 0.14.0 family at official Git revision `7f6c8302bd90cdc4f7610726c6ae49017d5b02f0`, including the URL 2.5.9 repair, with `fastmcp-rust` imported as `fastmcp`. Beads discovery and queries use the installed `br` CLI; discovery runs its database-free config-path command, and Agent Mail no longer embeds a second storage engine. [`UPGRADE_LOG.md`](UPGRADE_LOG.md) records earlier engine qualification; this security candidate requires fresh native qualification as tracked in the [security evidence ledger](docs/VERIFICATION_COVERAGE_LEDGER.md#fork-security-migration). If persisted tool metrics have already bloated your mailbox, stop the server and follow the [offline recovery procedure](docs/RECOVERY_RUNBOOK.md) before running `am doctor vacuum --yes`; upgrading does not compact existing pages.
 
 ### Platforms
 
@@ -419,7 +409,7 @@ Asupersync is pinned to [revision `2946438a`](https://github.com/Dicklesworthsto
 am
 ```
 
-Starts the HTTP server on `127.0.0.1:8765` with the interactive TUI. It leaves existing MCP client configuration untouched: the curl installer configures detected coding agents (Claude Code, Codex CLI, Gemini CLI, OMP, etc.), and `am setup run` (or `am serve-http --setup`) configures them explicitly afterwards.
+Starts the HTTP server on `127.0.0.1:8765` with the interactive TUI. It leaves existing MCP client configuration untouched: the reviewed source installer configures detected coding agents (Claude Code, Codex CLI, Gemini CLI, OMP, etc.), and `am setup run` (or `am serve-http --setup`) configures them explicitly afterwards.
 
 ### 2. Agents register and coordinate
 
@@ -505,7 +495,7 @@ Or for HTTP transport (when the server is already running):
 
 ### Codex CLI
 
-The curl installer writes this automatically for detected Codex CLI installs. For source installs, manual setup, or custom endpoint overrides, add this to `~/.codex/config.toml`:
+The reviewed source installer writes this automatically for detected Codex CLI installs. For manual setup or custom endpoint overrides, add this to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.mcp_agent_mail]
@@ -647,7 +637,6 @@ am                                      # Start server + TUI (non-interactive: r
 am serve-http --port 9000               # Different port
 am serve-http --setup                   # Explicitly update detected MCP clients before serving
 am serve-http --host 0.0.0.0            # Bind to all interfaces
-am serve-http --no-auth                 # Skip authentication (local dev)
 am serve-http --path api                # Use /api/ transport instead of /mcp/
 am --help                               # Full operator CLI
 ```
@@ -700,10 +689,45 @@ This controls CLI token selection; it does not establish MCP session ownership
 or isolate hostile processes sharing the same OS account. Server-side verified
 send enforcement remains `MESSAGING_FAIL_CLOSED_SEND_PROFILE=true`.
 
-#### Session-bound agent identity (opt-in)
+#### Fork security migration
+
+This fork is for a private operator-controlled instance, not multi-tenancy.
+HTTP requires a bearer credential of at least 32 bytes or JWT authentication
+with configured issuer/audience and bounded `iat`/`exp` claims. Localhost bypass
+and disabled RBAC are rejected. Open `/mail` without a query credential and use
+its sign-in form; the resulting private cookie cannot authenticate MCP calls.
+Web commands require a separate server-only `HTTP_OPERATOR_BEARER_TOKEN`, at
+least 32 bytes and distinct from the agent bearer credential. Agent credentials
+and JWT writer roles grant web reads, not operator mutations. Keep the operator
+credential out of agent client settings; use it in the browser sign-in form.
+Remote browser sign-in requires a trusted loopback TLS proxy and an explicitly
+allowed HTTPS origin. Plain HTTP loopback cookies trust other local listeners
+because browser cookies have no port boundary.
+
+Use only reviewed pinned source builds; fork binary installation and self-update
+are disabled. The upstream trust descriptions elsewhere are historical reference,
+not fork deployment instructions. Before adopting the fork, follow
+[SECURITY.md](SECURITY.md#http-and-browser-migration) and review the
+[pending security evidence](docs/VERIFICATION_COVERAGE_LEDGER.md#fork-security-migration),
+including the runtime dependency-family migration. Implementation is not a
+completed native qualification.
+
+#### Session-bound agent identity
+
+Set `PROJECT_ALLOWED_ROOTS` to a comma-separated list of existing absolute
+project directories in the process environment or the operator's global
+configuration. An empty list grants no project authority. Project-local `.env`
+files cannot expand this list or disable the messaging security defaults.
+Filesystem roots are not accepted; projects and attachment sources must remain
+within an approved canonical directory.
+
+`HTTP_*` settings and `APP_ENVIRONMENT` also require process or operator-global
+configuration. Project-local `.env` files cannot select HTTP credentials, JWT
+authorities, roles or browser trust.
 
 Available since v0.3.39 (see [CHANGELOG.md](CHANGELOG.md)).
-Set `MESSAGING_SESSION_IDENTITY=true` on the server to let an MCP session act as
+This fork enables `MESSAGING_SESSION_IDENTITY=true` and
+`MESSAGING_FAIL_CLOSED_SEND_PROFILE=true` by default. An MCP session acts as
 the identities it established without a registration token in the model-visible
 transcript:
 
@@ -716,7 +740,7 @@ transcript:
   memory, so a restart ends them. On 404, initialize again without the old session
   header, then establish the identities the new session will act as. Failed
   initialization never creates a session or evicts a live one. Requests without
-  a session header retain the default stateless behavior. Bearer/JWT authorization
+  a session header inherit no agent identity. Bearer/JWT authorization
   is still checked on every request:
   this is identity context inside an authorized connection, not authentication.
 - **Binding.** `create_agent_identity` (use `return_registration_token: false`
@@ -735,16 +759,17 @@ transcript:
   rotating the token) as any other
   agent: those calls fail with `SESSION_IDENTITY_MISMATCH` (a send or reply that
   carries the other agent's own `sender_token` is still accepted). A session
-  holding no identity in the project keeps the trusted-local behavior.
+  holding no identity in the project must establish ownership or present an
+  accepted agent credential; naming an agent grants no authority.
 - **Database outages.** ACKs and reservation releases can be queued durably
   after the acting identity is authorized. If an outage prevents that check
   and the session holds a potentially relevant binding, the call returns the
   database error without queuing an intent, even for its own supplied name.
   Retry after database access recovers. Already authorized intents remain
   replayable when another session triggers recovery.
-- **Lifecycle.** `retire_agent` / `deregister_agent` drop the identity from the
-  calling session; lifecycle authorization itself is unchanged (registration
-  token, or a bound tmux pane over stdio).
+- Lifecycle operations require ownership proof. `retire_agent` /
+  `deregister_agent` drop the identity from the calling session; a tmux pane
+  name or transport header alone is not ownership proof.
 
 This does not authenticate the model, provider or OS process, and it cannot
 isolate hostile clients that share one bearer credential and can read each
@@ -807,8 +832,8 @@ reads the file directly without copying its contents into the process environmen
 Re-run `am service install` after upgrading to replace an older definition that
 embeds the token. Reinstallation preserves the configured credential, migrates
 an existing service's inline token when no newer token is configured, and repairs
-file permissions. Installations using `--no-auth` do not create or reference a
-credential file. Service installation does not rewrite your `config.env`.
+file permissions. Unauthenticated HTTP service installation is unsupported.
+Service installation does not rewrite your `config.env`.
 
 `HTTP_BEARER_TOKEN_FILE` can also be set in the process environment or user-global
 `config.env`. It takes precedence over `HTTP_BEARER_TOKEN` and must name an absolute
@@ -1513,14 +1538,16 @@ for the shipped replay boundary and the still-deferred live parity contract.
 | `/mail/api/projects/{project}/agents` | JSON roster for one project |
 | `/mail/archive/*` | Archive browser and time-travel routes |
 
-Auth: HTTP authentication is off when neither `HTTP_BEARER_TOKEN` (including a
-credential loaded through `HTTP_BEARER_TOKEN_FILE`) nor JWT auth
-is configured; this supports the trusted-local deployment described in
-[`SECURITY.md`](SECURITY.md). Configure a bearer token or JWT before exposing the
-server beyond loopback. With auth configured,
-`HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true` explicitly permits the guarded local
-bypass; it is not needed for no-token operation. These transport controls do not
-isolate hostile clients sharing the same OS account or bearer credential.
+Auth: HTTP startup requires `HTTP_BEARER_TOKEN` (including a credential loaded
+through `HTTP_BEARER_TOKEN_FILE`) or configured JWT authentication, including on
+loopback. Tokens, JWT claims, roles and browser trust must satisfy
+[`SECURITY.md`](SECURITY.md#http-and-browser-migration). The localhost bypass and
+disabled RBAC are refused. Open the browser sign-in page without credentials in
+the URL. Web mutations require the separate `HTTP_OPERATOR_BEARER_TOKEN` or its
+browser session; ordinary agent bearer credentials and JWT writer roles cannot
+send operator interventions or change read receipts through the web UI. Without
+an operator credential, the web UI is read-only. These controls do not isolate hostile clients sharing the same OS
+account or bearer credential.
 
 ### Browsing conversations
 
@@ -1585,7 +1612,7 @@ All configuration via environment variables. The server reads them at startup vi
 | `HTTP_HOST` | `127.0.0.1` | Bind address |
 | `HTTP_PORT` | `8765` | Bind port |
 | `HTTP_PATH` | `/mcp/` | MCP base path |
-| `HTTP_BEARER_TOKEN` | (unset unless configured, including via `.env`) | HTTP bearer credential; with JWT auth also disabled, an unset token leaves HTTP authentication off for trusted-local operation |
+| `HTTP_BEARER_TOKEN` | (unset) | At least 32 bytes; process or operator-global configuration only. HTTP startup requires this credential or configured JWT authentication. |
 | `HTTP_BEARER_TOKEN_FILE` | (unset) | Absolute path to a literal bearer-token file; process/user-global configuration only. Takes precedence over the inline token and blocks startup if the selected file cannot be read safely. Managed services use a private `service-token` file. |
 | `HTTP_ALLOWED_HOSTS` | (none) | Comma-separated extra `Host:` header values the HTTP listener accepts, in addition to the bind host, its loopback variant, and `localhost`. Set this (or pass repeatable `serve-http --allowed-host <HOST>`) to reach the `/mail` web UI via a hostname or reverse proxy instead of getting an HTTP 421. Empty by default (loopback-only). |
 | `DATABASE_URL` | `<STORAGE_ROOT>/storage.sqlite3` | SQLite connection URL. Unset, the database lives inside `STORAGE_ROOT`; an explicit relative path is resolved against the working directory |
@@ -2269,7 +2296,7 @@ What `check` inspects:
 | Port 8765 already in use | `am serve-http --port 9000` or stop the existing server |
 | TUI not rendering | Check `TUI_ENABLED=true` and that your terminal supports 256 colors |
 | TUI appears **frozen** (render/input stuck, but the process is still serving MCP/API) | Do **not** kill the process. Run the non-interactive freeze escape hatch `am tui-dump --format json`: it returns the same situational snapshot the TUI renders, fetched live from `/mail/ws-state` (including a per-loop liveness verdict that names the stalled loop) and falling back to a local SQLite read if the whole process is wedged. Always exits 0. `am robot health --format json` also classifies the stall and points at the same read-out. If the freeze persists, restart headless: `mcp-agent-mail serve --no-tui`. |
-| TUI shows **garbled / stale cells** (render corruption that clears on resize) | A guaranteed full redraw is bounded by wall clock: `AM_TUI_FULL_REDRAW_MAX_SECS` (default `30`s). Lower it (e.g. `2`) to repair desync faster at the cost of resending the whole screen that often, or set `<= 0` to disable the bound. Ensure you are on the latest build — confirm with `am --version` and reinstall via `./install-local.sh` if stale, since render fixes ship in the binary, not the running session. |
+| TUI shows **garbled / stale cells** (render corruption that clears on resize) | A guaranteed full redraw is bounded by wall clock: `AM_TUI_FULL_REDRAW_MAX_SECS` (default `30`s). Lower it (e.g. `2`) to repair desync faster at the cost of resending the whole screen that often, or set `<= 0` to disable the bound. Confirm the installed version with `am --version`; if stale, use the reviewed fork source installation procedure above after the replacement candidate qualifies. Render fixes ship in the binary. |
 | TUI becomes **mostly blank after running for a while** | Upgrade to `v0.3.21` or later and confirm with `am --version`. Older builds could mistake a healthy 100 ms frame for a missed 16.6 ms budget and then replace most content with an `EssentialOnly` frame. Current builds keep the console at full visual fidelity under load; `am e2e run --project . tui_full_traversal` verifies this against an emulated terminal screen. |
 | `Resource is temporarily busy` | The message includes the activity-lock owner PID, age, mode, subject, and executable when metadata is available. Run the read-only `am doctor locks --json`; do not remove lock files. Stale advisory metadata is reaped only after an exclusive-lock probe proves no kernel holder and records PID/executable liveness evidence. `am clear-and-reset-everything` and `am archive restore` do not stop here: they stop the running server themselves and start its service again afterwards. |
 | Interactive `am` while a service is running | It attaches a read-only TUI snapshot and leaves the service running. Restart coordination uses a single mailbox mutex with bounded jittered backoff, so concurrent starts wait for a live peer instead of restart-fighting. Use `--takeover` only for an intentional replacement. |
@@ -2308,7 +2335,7 @@ need to do anything.
 ## Limitations
 
 - **Rust nightly required.** Uses Rust 2024 edition features that require the nightly compiler.
-- **Pinned Git dependencies.** Current `main` records optional FrankenSearch and patched FrankenSQLite at immutable Git revisions; the FastMCP 0.13.0 family comes from crates.io. Source builds require access to the selected Git sources as well as crates.io; use `cargo build --locked`. Source installation supports tags whose dependencies are complete in Cargo.toml and Cargo.lock.
+- Pinned dependencies. This security candidate uses immutable Git revisions for the FastMCP family and direct Tantivy repair, plus checksummed registry packages for Asupersync, SQLModel, FrankenSQLite and optional FrankenSearch. Source builds require the selected Git sources and crates.io; use `cargo build --locked`. Source installation requires a reviewed tag and its full source commit. Remaining advisory dispositions apply only to the exact reviewed feature and source profiles in SECURITY.md.
 - **Single-machine coordination.** Designed for agents running on the same machine or accessing the same filesystem. Not a distributed system.
 - **Advisory, not enforced.** File reservations are advisory. Agents can bypass the pre-commit guard with `--no-verify`.
 - **No built-in authentication federation.** JWT support exists, but there's no centralized auth service. Each server manages its own tokens.

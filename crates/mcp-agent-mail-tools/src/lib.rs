@@ -626,6 +626,7 @@ pub mod tool_util {
                 | "CONTACT_BLOCKED"
                 | "CONTACTS_ONLY"
                 | "CROSS_PROJECT_RECIPIENT"
+                | "PROJECT_ACCESS_DENIED"
                 // Feature-disabled refusals.
                 | "BROADCAST_DISABLED"
                 | "FEATURE_DISABLED"
@@ -1425,6 +1426,31 @@ pub mod tool_util {
         }
 
         #[test]
+        fn security_context_free_bootstrap_cannot_initialize_mailbox() {
+            let scratch = tempfile::tempdir().expect("private mailbox fixture");
+            let database = scratch.path().join("mail.sqlite3");
+            let config = mcp_agent_mail_db::DbPoolConfig {
+                database_url: format!("sqlite://{}", database.display()),
+                storage_root: Some(scratch.path().join("archive")),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            std::thread::spawn(move || {
+                assert!(asupersync::Cx::current().is_none());
+                let pool = mcp_agent_mail_db::get_or_create_pool(&config).unwrap();
+                let error = super::initialize_pool_for_handoff(&pool, &config, None)
+                    .expect_err("a bare worker has no caller authority");
+                assert!(error.message.contains("requires a caller context"));
+                assert!(!pool.is_initialized());
+                assert!(!database.exists());
+            })
+            .join()
+            .unwrap();
+        }
+
+        #[test]
         fn ready_checkout_completes_with_zero_pending_budget() {
             let result = poll_bootstrap_checkout(
                 Duration::ZERO,
@@ -1577,45 +1603,47 @@ pub mod tool_util {
             return Ok(());
         }
         // Requests retain their exact cancellation and driver capabilities.
-        // Legacy synchronous callers borrow an ambient context when present;
-        // a bare worker uses the same runtime-backed context entry as other
-        // synchronous server workers, never a test-only context constructor.
+        // Synchronous callers must retain an actual ambient caller context;
+        // a bare worker cannot manufacture runtime authority for initialization.
         let cx = ctx
             .map(|ctx| ctx.cx().clone())
             .or_else(Cx::current)
-            .unwrap_or_else(|| {
-                fastmcp_core::block_on(async {
-                    Cx::current().expect("Runtime::block_on installs an ambient context")
-                })
-            });
-        let _current = Cx::set_current(Some(cx.clone()));
-        let outcome = poll_bootstrap_checkout(
-            std::time::Duration::from_millis(cfg.acquire_timeout_ms),
-            || {
-                ctx.map_or_else(
-                    || cx.checkpoint().map_err(|_| McpError::request_cancelled()),
-                    ensure_request_live,
-                )
-            },
-            || {
-                db_error_to_mcp_error(DbError::ResourceBusy(
-                    "database pool initialization checkout timed out; retry the operation".into(),
-                ))
-            },
-            pool.acquire(&cx),
-        )?;
-        match outcome {
-            Outcome::Ok(conn) => {
-                drop(conn);
-                Ok(())
+            .ok_or_else(|| {
+                McpError::internal_error("database pool initialization requires a caller context")
+            })?;
+        fastmcp_core::runtime::with_caller_context(&cx, || {
+            let cx = Cx::current().expect("explicit pool caller context is installed");
+            let outcome = poll_bootstrap_checkout(
+                std::time::Duration::from_millis(cfg.acquire_timeout_ms),
+                || {
+                    ctx.map_or_else(
+                        || cx.checkpoint().map_err(|_| McpError::request_cancelled()),
+                        ensure_request_live,
+                    )
+                },
+                || {
+                    db_error_to_mcp_error(DbError::ResourceBusy(
+                        "database pool initialization checkout timed out; retry the operation"
+                            .into(),
+                    ))
+                },
+                pool.acquire(&cx),
+            )?;
+            match outcome {
+                Outcome::Ok(conn) => {
+                    drop(conn);
+                    Ok(())
+                }
+                Outcome::Err(error) => {
+                    Err(db_error_to_mcp_error(DbError::Sqlite(error.to_string())))
+                }
+                Outcome::Cancelled(_) => Err(McpError::request_cancelled()),
+                Outcome::Panicked(payload) => Err(McpError::internal_error(format!(
+                    "database pool initialization panicked: {}",
+                    payload.message()
+                ))),
             }
-            Outcome::Err(error) => Err(db_error_to_mcp_error(DbError::Sqlite(error.to_string()))),
-            Outcome::Cancelled(_) => Err(McpError::request_cancelled()),
-            Outcome::Panicked(payload) => Err(McpError::internal_error(format!(
-                "database pool initialization panicked: {}",
-                payload.message()
-            ))),
-        }
+        })
     }
 
     pub(super) fn bootstrap_db_pool_with_barrier_handoff(
@@ -2538,6 +2566,21 @@ pub mod tool_util {
         suggestions
     }
 
+    pub(crate) fn authorize_project_path(project_key: &str) -> McpResult<std::path::PathBuf> {
+        mcp_agent_mail_core::Config::get()
+            .authorize_project_path(std::path::Path::new(project_key))
+            .map_err(|error| {
+                legacy_tool_error(
+                    "PROJECT_ACCESS_DENIED",
+                    format!(
+                        "Project directory is not authorized by PROJECT_ALLOWED_ROOTS: {error}"
+                    ),
+                    false,
+                    json!({ "project_key": project_key }),
+                )
+            })
+    }
+
     #[allow(clippy::too_many_lines)]
     pub async fn resolve_project(
         ctx: &McpContext,
@@ -2617,6 +2660,9 @@ pub mod tool_util {
         // the scoped path so the cache key matches the pool the SQL will
         // actually run against.
         let is_absolute = std::path::Path::new(raw_identifier).is_absolute();
+        if is_absolute {
+            authorize_project_path(raw_identifier)?;
+        }
         let out = if is_absolute && allow_create {
             mcp_agent_mail_db::queries::ensure_project(ctx.cx(), pool, raw_identifier).await
         } else if is_absolute {
@@ -2627,7 +2673,10 @@ pub mod tool_util {
         };
 
         match db_outcome_to_mcp_result(out) {
-            Ok(project) => Ok(project),
+            Ok(project) => {
+                authorize_project_path(&project.human_key)?;
+                Ok(project)
+            }
             Err(e) => {
                 // Only enhance NOT_FOUND errors with fuzzy suggestions
                 let is_not_found = e
@@ -4250,6 +4299,44 @@ pub(crate) mod test_support {
         pub database_url: String,
         /// `STORAGE_ROOT` (git archive), created before `f` runs.
         pub storage_root: PathBuf,
+        /// Explicit operator-authorized directory reserved for this test's projects.
+        pub project_root: PathBuf,
+    }
+
+    impl IsolatedMailbox {
+        pub fn project_key(&self, label: &str) -> String {
+            project_key_in(&self.project_root, label)
+        }
+    }
+
+    /// Materialize a project only within the harness's explicit operator root.
+    pub fn project_key(label: &str) -> String {
+        let config = mcp_agent_mail_core::Config::get();
+        project_key_in(
+            config
+                .project_allowed_roots
+                .first()
+                .expect("test harness must explicitly authorize its project root"),
+            label,
+        )
+    }
+
+    fn project_key_in(root: &std::path::Path, label: &str) -> String {
+        let path = std::path::Path::new(label);
+        assert!(
+            path.components().count() == 1
+                && matches!(
+                    path.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        );
+        let path = root.join(path);
+        std::fs::create_dir_all(&path).expect("materialize authorized project fixture");
+        path.canonicalize()
+            .expect("canonical project fixture")
+            .to_str()
+            .expect("UTF-8 project fixture")
+            .to_string()
     }
 
     #[derive(Debug)]
@@ -4335,10 +4422,16 @@ pub(crate) mod test_support {
         std::fs::create_dir_all(&storage_root).expect("isolated mailbox storage root");
         let database_path = temp.path().join("storage.sqlite3");
         let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database_path);
+        let project_root = temp.path().join("projects");
+        std::fs::create_dir_all(&project_root).expect("private authorized project root");
+        let project_root = project_root
+            .canonicalize()
+            .expect("canonical private project root");
         let mailbox = IsolatedMailbox {
             database_path,
             database_url,
             storage_root,
+            project_root,
         };
         let storage_root_text = mailbox
             .storage_root
@@ -4347,6 +4440,13 @@ pub(crate) mod test_support {
         let mut overrides = vec![
             ("DATABASE_URL", mailbox.database_url.as_str()),
             ("STORAGE_ROOT", storage_root_text),
+            // This fixture owns both persistence roots; permit its intentional
+            // tempfile project names without changing production admission.
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+            (
+                "PROJECT_ALLOWED_ROOTS",
+                mailbox.project_root.to_str().expect("UTF-8 project root"),
+            ),
         ];
         overrides.extend_from_slice(extra_overrides);
 

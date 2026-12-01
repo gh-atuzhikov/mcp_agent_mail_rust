@@ -23,7 +23,9 @@
 mod worker;
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::ack_scan::{
     AckEscalationOutcome, AckEscalationRequest, AckScanCursor, MAX_ACK_SCAN_PAGE_SIZE,
@@ -50,7 +52,7 @@ static WORKER: std::sync::LazyLock<Mutex<Option<std::thread::JoinHandle<()>>>> =
 /// Start the ACK TTL scan worker (if enabled).
 ///
 /// Must be called at most once. Subsequent calls are no-ops.
-pub fn start(config: &Config) {
+pub fn start(config: &Config, runtime: &asupersync::runtime::Runtime) {
     if !config.ack_ttl_enabled {
         return;
     }
@@ -67,12 +69,14 @@ pub fn start(config: &Config) {
     }
     if worker.is_none() {
         let config = config.clone();
+        let runtime = runtime.clone();
         SHUTDOWN.store(false, Ordering::Release);
         match std::thread::Builder::new()
             .name("ack-ttl-scan".into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
             .spawn(move || {
-                worker::run(&config);
+                let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+                fastmcp_core::runtime::with_caller_context(&cx, || worker::run(&cx, &config));
             }) {
             Ok(handle) => {
                 *worker = Some(handle);
@@ -113,7 +117,12 @@ fn run_ack_ttl_cycle_with_state(
     pool: &DbPool,
     state: &mut AckScanState,
 ) -> Result<(usize, usize), String> {
-    run_ack_ttl_slice(config, pool, state, || false, || true)
+    let runtime = asupersync::runtime::RuntimeBuilder::new()
+        .worker_threads(1)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    run_ack_ttl_slice(&cx, config, pool, state, || false, || true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -193,6 +202,7 @@ fn next_ack_scan_delay(interval: Duration, pending: bool, failed: bool) -> Durat
 /// Make one row of progress even if the query spends the processing budget, but
 /// never override shutdown. Do not carry fetched payloads across recovery/yield.
 fn run_ack_ttl_slice(
+    cx: &Cx,
     config: &Config,
     pool: &DbPool,
     state: &mut AckScanState,
@@ -213,9 +223,6 @@ fn run_ack_ttl_slice(
     if stop() {
         return Ok((0, 0));
     }
-    let cx = block_on(async {
-        Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
-    });
     // Establish a durable generation before any automatic reservation is granted.
     // Otherwise a fresh database may reuse an old id-N.json artifact filename.
     if config.ack_escalation_enabled
@@ -223,7 +230,7 @@ fn run_ack_ttl_slice(
             .ack_escalation_mode
             .eq_ignore_ascii_case("file_reservation")
     {
-        match block_on(queries::db_generation_id(&cx, pool)) {
+        match poll_on_cx(cx, queries::db_generation_id(cx, pool)) {
             Outcome::Ok(Some(_)) => {}
             other => {
                 return Err(format!(
@@ -236,13 +243,16 @@ fn run_ack_ttl_slice(
     let ttl_us = i64::try_from(config.ack_ttl_seconds)
         .unwrap_or(1800)
         .saturating_mul(1_000_000);
-    let page = match block_on(overdue_ack_page(
-        &cx,
-        pool,
-        state.cursor.as_ref(),
-        now.saturating_sub(ttl_us),
-        MAX_ACK_SCAN_PAGE_SIZE,
-    )) {
+    let page = match poll_on_cx(
+        cx,
+        overdue_ack_page(
+            cx,
+            pool,
+            state.cursor.as_ref(),
+            now.saturating_sub(ttl_us),
+            MAX_ACK_SCAN_PAGE_SIZE,
+        ),
+    ) {
         Outcome::Ok(page) => page,
         other => return Err(format!("failed to read overdue ACK page: {other:?}")),
     };
@@ -280,7 +290,7 @@ fn run_ack_ttl_slice(
                 let result = escalate_observed(
                     config,
                     pool,
-                    &cx,
+                    cx,
                     row,
                     page.generation_id(),
                     page.overdue_before_ts(),
@@ -351,11 +361,11 @@ fn escalate_observed(
         return Ok(true);
     }
 
-    let project = match block_on(queries::get_project_by_id(cx, pool, row.project_id)) {
+    let project = match poll_on_cx(cx, queries::get_project_by_id(cx, pool, row.project_id)) {
         Outcome::Ok(project) => project,
         other => return Err(format!("failed to fetch project: {other:?}")),
     };
-    let recipient = match block_on(queries::get_agent_by_id(cx, pool, row.agent_id)) {
+    let recipient = match poll_on_cx(cx, queries::get_agent_by_id(cx, pool, row.agent_id)) {
         Outcome::Ok(agent) => agent,
         other => return Err(format!("failed to resolve escalation recipient: {other:?}")),
     };
@@ -372,15 +382,18 @@ fn escalate_observed(
         (row.agent_id, recipient_name.clone())
     } else {
         validate_escalation_agent_name(holder_name_cfg)?;
-        let holder = match block_on(queries::insert_system_agent(
+        let holder = match poll_on_cx(
             cx,
-            pool,
-            row.project_id,
-            holder_name_cfg,
-            "ops",
-            "system",
-            "ops-escalation",
-        )) {
+            queries::insert_system_agent(
+                cx,
+                pool,
+                row.project_id,
+                holder_name_cfg,
+                "ops",
+                "system",
+                "ops-escalation",
+            ),
+        ) {
             Outcome::Ok(agent) => agent,
             other => {
                 return Err(format!(
@@ -411,7 +424,7 @@ fn escalate_observed(
         ttl_seconds: i64::try_from(config.ack_escalation_claim_ttl_seconds).unwrap_or(3600),
         exclusive: config.ack_escalation_claim_exclusive,
     };
-    let reservation = match block_on(grant_ack_escalation(cx, pool, &request)) {
+    let reservation = match poll_on_cx(cx, grant_ack_escalation(cx, pool, &request)) {
         Outcome::Ok(AckEscalationOutcome::Granted(reservation)) => reservation,
         Outcome::Ok(AckEscalationOutcome::NoLongerOverdue) => return Ok(false),
         Outcome::Ok(AckEscalationOutcome::AlreadyCovered) => return Ok(true),
@@ -474,7 +487,7 @@ fn escalate(
     row: &queries::UnackedMessageRow,
     _now: i64,
 ) -> Result<(), String> {
-    let page = match block_on(overdue_ack_page(cx, pool, None, i64::MAX, 1)) {
+    let page = match poll_on_cx(cx, overdue_ack_page(cx, pool, None, i64::MAX, 1)) {
         Outcome::Ok(page) => page,
         other => return Err(format!("test observation: {other:?}")),
     };
@@ -1519,7 +1532,7 @@ mod tests {
         config.ack_escalation_enabled = false;
         let mut state = AckScanState::default();
         assert_eq!(
-            run_ack_ttl_slice(&config, &pool, &mut state, || false, || false).unwrap(),
+            run_ack_ttl_slice(&cx, &config, &pool, &mut state, || false, || false).unwrap(),
             (MAX_ACK_SCAN_PAGE_SIZE, 1)
         );
         assert!(state.cursor.is_some());
@@ -1558,7 +1571,7 @@ mod tests {
         config.ack_ttl_seconds = 0;
         config.ack_escalation_enabled = false;
         let mut state = AckScanState::default();
-        run_ack_ttl_slice(&config, &pool, &mut state, || false, || false).unwrap();
+        run_ack_ttl_slice(&cx, &config, &pool, &mut state, || false, || false).unwrap();
         let cursor = state.cursor.clone();
         let current = state.current.clone();
         set_test_generation(&cx, &pool, "");
@@ -1584,10 +1597,10 @@ mod tests {
         config.ack_ttl_seconds = 0;
         config.ack_escalation_enabled = false;
         let mut state = AckScanState::default();
-        run_ack_ttl_slice(&config, &pool, &mut state, || false, || false).unwrap();
+        run_ack_ttl_slice(&cx, &config, &pool, &mut state, || false, || false).unwrap();
         set_test_generation(&cx, &pool, &format!("{generation}-replacement"));
         assert_eq!(
-            run_ack_ttl_slice(&config, &pool, &mut state, || false, || false).unwrap(),
+            run_ack_ttl_slice(&cx, &config, &pool, &mut state, || false, || false).unwrap(),
             (3, 1)
         );
         assert_eq!(
@@ -1610,12 +1623,13 @@ mod tests {
         config.ack_escalation_enabled = false;
         let mut state = AckScanState::default();
         assert_eq!(
-            run_ack_ttl_slice(&config, &pool, &mut state, || true, || true).unwrap(),
+            run_ack_ttl_slice(&cx, &config, &pool, &mut state, || true, || true).unwrap(),
             (0, 0)
         );
         assert!(state.identity.is_none());
         let mut checks = 0;
         let result = run_ack_ttl_slice(
+            &cx,
             &config,
             &pool,
             &mut state,
@@ -1644,7 +1658,7 @@ mod tests {
         config.ack_ttl_seconds = 0;
         config.ack_escalation_enabled = false;
         let mut state = AckScanState::default();
-        run_ack_ttl_slice(&config, &pool, &mut state, || false, || false).unwrap();
+        run_ack_ttl_slice(&cx, &config, &pool, &mut state, || false, || false).unwrap();
         match block_on(queries::acknowledge_message(
             &cx,
             &pool,
@@ -1742,7 +1756,7 @@ mod tests {
                 let mut state = AckScanState::default();
                 run_ack_ttl_cycle_with_state(&config, &pool, &mut state).unwrap();
                 assert_eq!(
-                    run_ack_ttl_slice(&config, &pool, &mut state, || false, || false).unwrap(),
+                    run_ack_ttl_slice(&cx, &config, &pool, &mut state, || false, || false).unwrap(),
                     (3, 1)
                 );
                 let cursor = state.cursor.clone();
@@ -1852,6 +1866,7 @@ mod tests {
                 let mut state = AckScanState::default();
                 let mut checks = 0;
                 let result = run_ack_ttl_slice(
+                    &cx,
                     &config,
                     &pool,
                     &mut state,
@@ -1887,6 +1902,7 @@ mod tests {
         let mut state = AckScanState::default();
         let mut checks = 0;
         let result = run_ack_ttl_slice(
+            &cx,
             &config,
             &pool,
             &mut state,
@@ -2031,6 +2047,7 @@ mod tests {
         let mut state = AckScanState::default();
         let mut checks = 0;
         let result = run_ack_ttl_slice(
+            &cx,
             &config,
             &pool,
             &mut state,
@@ -2077,6 +2094,7 @@ mod tests {
         let mut state = AckScanState::default();
         let mut checks = 0;
         let result = run_ack_ttl_slice(
+            &cx,
             &config,
             &pool,
             &mut state,

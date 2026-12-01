@@ -12,6 +12,8 @@
 //! legacy command exists.
 
 #![forbid(unsafe_code)]
+// The real stdio selftest's nested dispatch futures need a deeper Send proof.
+#![recursion_limit = "256"]
 #![allow(clippy::too_many_arguments)]
 
 mod archive_diagnostics;
@@ -379,7 +381,7 @@ pub enum Commands {
         port: Option<u16>,
         #[arg(long)]
         path: Option<String>,
-        /// Disable bearer token authentication for this run (for local development).
+        /// Unsupported: unauthenticated HTTP startup is rejected.
         #[arg(long)]
         no_auth: bool,
         /// Disable the interactive TUI and run headless.
@@ -3715,7 +3717,7 @@ pub enum ServiceCommand {
         /// HTTP_PORT, e.g. from `am config set-port`, else 8765).
         #[arg(long)]
         port: Option<u16>,
-        /// Disable bearer token authentication for the managed server.
+        /// Unsupported: unauthenticated HTTP service installation is rejected.
         #[arg(long)]
         no_auth: bool,
     },
@@ -7142,8 +7144,17 @@ fn handle_share(action: ShareCommand) -> CliResult<()> {
                 include_archive: args.include_archive,
                 include_search_index: args.include_search_index,
             };
-            let manifest = mcp_agent_mail_server::static_export::export_static_site(&config)
-                .map_err(|e| CliError::Other(format!("static export failed: {e}")))?;
+            // The synchronous export bridge can wait for scheduled DB work;
+            // retain separate runtime workers while the CLI thread waits.
+            let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
+                .worker_threads(2)
+                .build()
+                .map_err(|error| CliError::Other(format!("static export runtime: {error}")))?;
+            let manifest = runtime.block_on(async {
+                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
+                mcp_agent_mail_server::static_export::export_static_site(&cx, &config)
+                    .map_err(|error| CliError::Other(format!("static export failed: {error}")))
+            })?;
             ftui_runtime::ftui_println!(
                 "Static export complete: {} files, {} bytes, hash: {}",
                 manifest.file_count,
@@ -8081,6 +8092,7 @@ fn handle_serve_http(
     setup: bool,
 ) -> CliResult<()> {
     config.validate_user_env_authority()?;
+    mcp_agent_mail_server::validate_http_security(&config)?;
     if no_tui {
         config.tui_enabled = false;
     }
@@ -9726,7 +9738,7 @@ fn persist_sender_identity_token(
     }
     write_sender_identity_token_record(config, project_key, agent_name, sender_token)
         .map_err(|error| CliError::Other(format!(
-            "Agent registration completed, but its sender credential could not be saved privately: {error}. Fix the identity-state path and re-register. The credential was not printed."
+            "Agent registration completed, but its sender credential could not be saved privately: {error}. Repair the identity-state path and restore an already retained credential or request trusted operator recovery. Retrying with only the agent name cannot recover ownership. The credential was not printed."
         )))
 }
 
@@ -9740,6 +9752,8 @@ fn write_sender_identity_token_record(
 ) -> CliResult<()> {
     let (project, agent) = sender_identity_key(project_key, agent_name);
     let path = sender_identity_state_path(config, &project, &agent);
+    #[cfg(unix)]
+    let directories = sender_identity_directory_sync_paths(&path)?;
     let record = SenderIdentityState {
         project_key: project,
         agent_name: agent,
@@ -9752,13 +9766,98 @@ fn write_sender_identity_token_record(
     // pairs only with a 64-bit hash collision; guard against a stale record for
     // a *different* pair by writing the canonical identity inside the file and
     // verifying it on read.
-    write_cache_file_atomically_if_safe(&path, content.as_bytes(), "sender identity state").map_err(
-        |error| {
+    write_cache_file_atomically_if_safe(&path, content.as_bytes(), "sender identity state")
+        .map_err(|error| {
             CliError::Other(format!(
                 "could not save private sender identity state: {error}"
             ))
-        },
-    )
+        })?;
+    #[cfg(unix)]
+    sync_sender_identity_directories(&directories).map_err(|error| {
+        CliError::Other(format!(
+            "sender identity state was saved, but directory durability could not be confirmed: {error}"
+        ))
+    })?;
+    // Non-Unix retains file-sync plus atomic rename only. Directory-entry and
+    // power-loss retention are not qualified by this portable cache writer.
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sender_identity_directory_sync_paths(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if absolute
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sender identity path must not contain parent traversal",
+        ));
+    }
+    let parent = absolute.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sender identity path must name a file",
+        )
+    })?;
+    let mut directories = Vec::new();
+    for directory in parent.ancestors() {
+        match std::fs::symlink_metadata(directory) {
+            Ok(metadata)
+                if metadata.file_type().is_dir()
+                    || (metadata.file_type().is_symlink()
+                        && is_trusted_system_directory_alias(directory)) =>
+            {
+                // Include the existing anchor: it must retain the first newly
+                // created directory entry. Canonicalize trusted OS aliases.
+                directories.push(directory.canonicalize()?);
+                return Ok(directories);
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "sender identity ancestor {} is not a real directory",
+                        directory.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                directories.push(directory.to_path_buf());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "sender identity path has no existing directory anchor",
+    ))
+}
+
+#[cfg(unix)]
+fn sync_sender_identity_directories(directories: &[PathBuf]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // Child first, then every newly created link through its existing anchor.
+    // File fsync alone does not establish retention of the completed rename.
+    for directory in directories {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                nix::libc::O_DIRECTORY
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_CLOEXEC
+                    | nix::libc::O_NONBLOCK,
+            )
+            .open(directory)?
+            .sync_all()?;
+    }
+    Ok(())
 }
 
 /// Load a previously-persisted sender token for `(project_key, agent_name)`.
@@ -10050,7 +10149,7 @@ pub fn run_stdio_server(config: &Config) -> std::io::Result<()> {
     runtime.block_on(async {
         let cx = asupersync::Cx::current()
             .ok_or_else(|| std::io::Error::other("stdio runtime did not install a context"))?;
-        mcp_agent_mail_server::run_stdio(&cx, config).await
+        mcp_agent_mail_server::run_stdio(&cx, config, &runtime).await
     })
 }
 
@@ -18036,7 +18135,10 @@ fn require_inbox_events_read_schema(
             .query_sync(&format!("PRAGMA index_info({index})"), &[])
             .map_err(|error| unavailable(format!("inspect {index}: {error}")))?
             .iter()
-            .map(|row| row.get_named::<String>("name"))
+            .map(|row| {
+                row.get_named::<String>("name")
+                    .map_err(|error| error.to_string())
+            })
             .collect::<Result<Vec<_>, _>>()
             .map_err(|error| unavailable(format!("decode {index}: {error}")))?;
         if !columns
@@ -21357,7 +21459,56 @@ fn handle_file_reservations_mutation_locally(
         let cx = asupersync::Cx::current().ok_or_else(|| {
             CliError::Other("reservation runtime did not install a context".into())
         })?;
-        let ctx = McpContext::new(cx, 1);
+        let ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
+        let (project_key, agent_name) = match action {
+            FileReservationsCommand::Reserve { project, agent, .. }
+            | FileReservationsCommand::Renew { project, agent, .. }
+            | FileReservationsCommand::Release { project, agent, .. } => (project, agent),
+            _ => {
+                return Err(CliError::InvalidArgument(
+                    "reservation reads require the read-only command path".into(),
+                ));
+            }
+        };
+        let pool = mcp_agent_mail_tools::tool_util::get_db_pool_for_request(&ctx)
+            .map_err(mcp_error_to_cli_error)?;
+        let project =
+            mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, project_key)
+                .await
+                .map_err(mcp_error_to_cli_error)?;
+        let (actor, deregistered_at) = outcome_to_result(
+            mcp_agent_mail_db::queries::get_agent_for_operator(
+                ctx.cx(),
+                &pool,
+                project.id.unwrap_or(0),
+                agent_name,
+            )
+            .await,
+        )?;
+        // The offline ownership lock remains held through the tool mutation.
+        // Naming an actor never proves it: bind only a current credential from
+        // the normal private CLI identity resolver, without rotating its token.
+        let token =
+            match resolve_sender_token(&config, &project.human_key, &actor.name, None, None)? {
+                Some(token) => Some(token),
+                None => resolve_sender_token(&config, project_key, &actor.name, None, None)?,
+            };
+        if actor.retired_at.is_some()
+            || deregistered_at.is_some()
+            || !token.as_deref().is_some_and(|provided| {
+                actor.registration_token.as_deref().is_some_and(|stored| {
+                    !stored.is_empty()
+                        && mcp_agent_mail_core::setup::constant_time_str_eq(provided, stored)
+                })
+            })
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "Reservation mutation requires the active agent's current sender token. Use {AGENT_MAIL_SENDER_TOKEN_ENV} or the private credential saved by agents register."
+            )));
+        }
+        ctx.ensure_live()
+            .map_err(|_| CliError::Other("reservation request cancelled".into()))?;
+        mcp_agent_mail_tools::session_identity::bind(&ctx, &actor);
         let (tool, result) = match action {
             FileReservationsCommand::Reserve {
                 project,
@@ -22748,6 +22899,353 @@ fn try_proxy_contacts_mutation(action: &ContactsCommand) -> CliResult<bool> {
     Ok(true)
 }
 
+// No Debug implementation: this object contains bearer and session credentials.
+struct OwnedAgentHttpSession<'a> {
+    cx: &'a asupersync::Cx,
+    client: asupersync::http::h1::HttpClient,
+    endpoint: &'a str,
+    bearer: Option<&'a str>,
+    id: Option<String>,
+    protocol: Option<String>,
+    deadline: std::time::Instant,
+}
+
+fn owned_proxy_error() -> CliError {
+    CliError::Other(
+        "Owned-agent HTTP operation failed; no local fallback or automatic replay was attempted. Inspect the daemon and private identity state before retrying."
+            .into(),
+    )
+}
+
+fn owned_session_header(headers: &[(String, String)]) -> CliResult<String> {
+    let mut values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
+    let (_, value) = values.next().ok_or_else(owned_proxy_error)?;
+    if values.next().is_some()
+        || value.is_empty()
+        || value.len() > 128
+        || !value.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(owned_proxy_error());
+    }
+    Ok(value.clone())
+}
+
+impl<'a> OwnedAgentHttpSession<'a> {
+    async fn open(
+        cx: &'a asupersync::Cx,
+        endpoint: &'a str,
+        bearer: Option<&'a str>,
+    ) -> CliResult<Option<Self>> {
+        use asupersync::http::h1::{ClientError, HttpClient, Method, RetryPolicy};
+        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+            || endpoint.bytes().any(|byte| byte <= b' ' || byte == 127)
+            || endpoint.contains(['?', '#', '@'])
+            || bearer.is_some_and(|value| value.bytes().any(|byte| byte < b' ' || byte == 127))
+        {
+            return Err(owned_proxy_error());
+        }
+        let mut session = Self {
+            cx,
+            client: HttpClient::builder()
+                .no_redirects()
+                .retry_policy(RetryPolicy::None)
+                .cookie_store(false)
+                .max_body_size(JSONRPC_BLOCKING_MAX_BODY_BYTES)
+                .build(),
+            endpoint,
+            bearer,
+            id: None,
+            protocol: None,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(SERVER_TOOL_CALL_TIMEOUT_SECS),
+        };
+        let initialize = serde_json::json!({
+            "jsonrpc":"2.0", "id":"owned-initialize", "method":"initialize",
+            "params":{"protocolVersion":"2025-06-18", "capabilities":{},
+                "clientInfo":{"name":"agent-mail-cli","version":env!("CARGO_PKG_VERSION")}}
+        });
+        let response = match session.exchange(Method::Post, Some(&initialize)).await {
+            Ok(response) => response,
+            // Only a connection refusal before initialization permits the
+            // caller's existing mailbox-owner-checked offline path.
+            Err(ClientError::ConnectError(error))
+                if error.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err(owned_proxy_error()),
+        };
+        if response.status != 200 {
+            return Err(owned_proxy_error());
+        }
+        session.id = Some(owned_session_header(&response.headers)?);
+        let admitted = (|| {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&response.body).map_err(|_| owned_proxy_error())?;
+            if payload["id"] != "owned-initialize" || payload.get("error").is_some() {
+                return Err(owned_proxy_error());
+            }
+            let protocol = payload["result"]["protocolVersion"]
+                .as_str()
+                .filter(|version| {
+                    matches!(
+                        *version,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" | "2026-07-28"
+                    )
+                })
+                .ok_or_else(owned_proxy_error)?;
+            Ok(protocol.to_string())
+        })();
+        match admitted {
+            Ok(protocol) => session.protocol = Some(protocol),
+            Err(error) => {
+                session.close().await;
+                return Err(error);
+            }
+        }
+        let initialized = serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        match session.exchange(Method::Post, Some(&initialized)).await {
+            Ok(response)
+                if response.status == 202
+                    && response.body.is_empty()
+                    && owned_session_header(&response.headers).ok().as_ref()
+                        == session.id.as_ref() =>
+            {
+                Ok(Some(session))
+            }
+            _ => {
+                session.close().await;
+                Err(owned_proxy_error())
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        method: asupersync::http::h1::Method,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<asupersync::http::h1::Response, asupersync::http::h1::ClientError> {
+        use asupersync::http::h1::ClientError;
+        let remaining = self
+            .deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or(ClientError::DeadlineExceeded)?;
+        let body = payload.map_or_else(Vec::new, |value| value.to_string().into_bytes());
+        if body.len() > JSONRPC_BLOCKING_MAX_BODY_BYTES {
+            return Err(ClientError::InvalidUrl(
+                "owned-agent request exceeds byte limit".into(),
+            ));
+        }
+        let mut headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+        ];
+        if let Some(bearer) = self.bearer {
+            headers.push(("Authorization".into(), format!("Bearer {bearer}")));
+        }
+        if let Some(id) = &self.id {
+            headers.push(("Mcp-Session-Id".into(), id.clone()));
+        }
+        if let Some(protocol) = &self.protocol {
+            headers.push(("MCP-Protocol-Version".into(), protocol.clone()));
+        }
+        // No caller tmux metadata, cookies, redirects or replay policy may
+        // modify this proof-bound endpoint or the selected agent's profile.
+        self.client
+            .request_with_timeout(self.cx, method, self.endpoint, headers, body, remaining)
+            .await
+    }
+
+    async fn rpc(
+        &self,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> CliResult<serde_json::Value> {
+        let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let response = self
+            .exchange(asupersync::http::h1::Method::Post, Some(&request))
+            .await
+            .map_err(|_| owned_proxy_error())?;
+        if response.status != 200
+            || self.id.as_ref() != Some(&owned_session_header(&response.headers)?)
+        {
+            return Err(owned_proxy_error());
+        }
+        let payload: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|_| owned_proxy_error())?;
+        if payload["id"] != id || payload.get("error").is_some() {
+            return Err(owned_proxy_error());
+        }
+        payload.get("result").cloned().ok_or_else(owned_proxy_error)
+    }
+
+    async fn tool(
+        &self,
+        id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> CliResult<serde_json::Value> {
+        let result = self
+            .rpc(
+                id,
+                "tools/call",
+                serde_json::json!({"name":tool,"arguments":arguments}),
+            )
+            .await?;
+        coerce_tool_result_json_or_error(tool, result).map_err(|_| owned_proxy_error())
+    }
+
+    async fn close(&mut self) {
+        // DELETE is already implemented by this daemon. Cleanup shares the
+        // operation deadline; if it cannot finish, server idle expiry (24h)
+        // bounds the retained proof. No detached cleanup runtime is created.
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        self.deadline = self.deadline.min(cleanup_deadline);
+        let _ = self
+            .exchange(asupersync::http::h1::Method::Delete, None)
+            .await;
+        self.id = None;
+    }
+}
+
+async fn call_owned_agent_tool_via_server(
+    config: &Config,
+    endpoint: &str,
+    bearer: Option<&str>,
+    project_key: &str,
+    actor_name: &str,
+    tool: &str,
+    mut arguments: serde_json::Value,
+) -> CliResult<Option<serde_json::Value>> {
+    let cx = asupersync::Cx::current().ok_or_else(owned_proxy_error)?;
+    let Some(mut session) = OwnedAgentHttpSession::open(&cx, endpoint, bearer).await? else {
+        return Ok(None);
+    };
+    // From here every error is terminal. This typed admitted session never
+    // returns the pre-handshake None which authorizes an offline fallback.
+    let outcome = async {
+        let mut actors = vec![(project_key, actor_name)];
+        if tool == "macro_contact_handshake" && arguments["auto_accept"] == true {
+            let target = arguments["target"]
+                .as_str()
+                .or_else(|| arguments["to_agent"].as_str())
+                .ok_or_else(owned_proxy_error)?;
+            let shorthand = target.strip_prefix("project:").and_then(|rest| {
+                let (project, name) = rest.split_once('#')?;
+                let (project, name) = (project.trim(), name.trim());
+                (!project.is_empty() && !name.is_empty()).then_some((project, name))
+            });
+            let target_project = arguments["to_project"]
+                .as_str()
+                .or_else(|| shorthand.map(|(project, _)| project))
+                .unwrap_or(project_key);
+            let target = shorthand.map_or(target, |(_, name)| name);
+            if !actors.iter().any(|(project, name)| {
+                *project == target_project && name.eq_ignore_ascii_case(target)
+            }) {
+                actors.push((target_project, target));
+            }
+        }
+        // Both actors of auto-accept must prove their existing identities in
+        // this same session, and retain every rotation, before the macro runs.
+        let mut requester_token = None;
+        for (index, (project_key, actor_name)) in actors.into_iter().enumerate() {
+            let encoded: String = project_key
+                .bytes()
+                .map(|byte| {
+                    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                        char::from(byte).to_string()
+                    } else {
+                        format!("%{byte:02X}")
+                    }
+                })
+                .collect();
+            let uri = format!("resource://agents/{encoded}");
+            let result = session
+                .rpc(
+                    "owned-profile",
+                    "resources/read",
+                    serde_json::json!({"uri":uri}),
+                )
+                .await?;
+            let roster =
+                parse_resource_read_json(&uri, &result).map_err(|_| owned_proxy_error())?;
+            let project = roster["project"]["human_key"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(owned_proxy_error)?;
+            let agents = roster["agents"].as_array().ok_or_else(owned_proxy_error)?;
+            let mut matching = agents.iter().filter(|agent| {
+                agent["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(actor_name))
+            });
+            let actor = matching.next().ok_or_else(owned_proxy_error)?;
+            if matching.next().is_some()
+                || !actor["retired_at"].is_null()
+                || actor["id"].as_i64().is_none_or(|id| id <= 0)
+                || actor["project_id"].as_i64().is_none_or(|id| id <= 0)
+            {
+                return Err(owned_proxy_error());
+            }
+            let name = actor["name"].as_str().ok_or_else(owned_proxy_error)?;
+            let token = match resolve_sender_token(config, project, name, None, None)
+                .map_err(|_| owned_proxy_error())?
+            {
+                Some(token) => token,
+                None => resolve_sender_token(config, project_key, name, None, None)
+                    .map_err(|_| owned_proxy_error())?
+                    .ok_or_else(owned_proxy_error)?,
+            };
+            let mut registration = serde_json::json!({
+                "project_key":project, "name":name, "registration_token":token,
+                "return_registration_token":true,
+            });
+            for field in ["program", "model", "task_description", "attachments_policy"] {
+                let value = actor[field].as_str().ok_or_else(owned_proxy_error)?;
+                registration[field] = serde_json::json!(value);
+            }
+            let registered = session
+                .tool("owned-register", "register_agent", registration)
+                .await?;
+            if registered["id"] != actor["id"]
+                || registered["project_id"] != actor["project_id"]
+                || registered["name"] != actor["name"]
+                || registered["inception_ts"] != actor["inception_ts"]
+                || registered["registration_token"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+            {
+                return Err(owned_proxy_error());
+            }
+            persist_sender_identity_token_from_agent_payload(config, project, &registered)
+                .map_err(|_| owned_proxy_error())?;
+            if project != project_key {
+                persist_sender_identity_token_from_agent_payload(config, project_key, &registered)
+                    .map_err(|_| owned_proxy_error())?;
+            }
+            if index == 0 && tool == "macro_contact_handshake" {
+                requester_token = Some(registered["registration_token"].clone());
+            }
+        }
+        if let Some(token) = requester_token {
+            // A welcome send verifies its explicit token as well as the
+            // session proof. The caller's pre-bootstrap token was rotated.
+            arguments["sender_token"] = token;
+        }
+        session
+            .tool("owned-mutation", tool, arguments)
+            .await
+            .map(Some)
+    }
+    .await;
+    session.close().await;
+    outcome
+}
+
 /// Shared server-or-local proxy primitive for the mutating contact verbs and
 /// the contact-handshake macro. Returns `Ok(Some(payload))` when the daemon
 /// handled the tool call, or `Ok(None)` when the caller should fall back to the
@@ -22761,6 +23259,41 @@ async fn call_contacts_tool_via_server(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> CliResult<Option<serde_json::Value>> {
+    let actor_field = match tool_name {
+        "request_contact" => Some("from_agent"),
+        "macro_contact_handshake" => Some("requester"),
+        "respond_contact"
+        | "set_contact_policy"
+        | "file_reservation_paths"
+        | "renew_file_reservations"
+        | "release_file_reservations" => Some("agent_name"),
+        _ => None,
+    };
+    if let Some(actor_field) = actor_field {
+        let project = arguments["project_key"]
+            .as_str()
+            .ok_or_else(owned_proxy_error)?
+            .to_string();
+        let actor = arguments[actor_field]
+            .as_str()
+            .ok_or_else(owned_proxy_error)?
+            .to_string();
+        let config = Config::from_env();
+        let result = call_owned_agent_tool_via_server(
+            &config, server_url, bearer, &project, &actor, tool_name, arguments,
+        )
+        .await?;
+        if result.is_none() {
+            reject_local_fallback_if_mailbox_owned(
+                command_label,
+                server_url,
+                "connection refused before initialization",
+                database_url,
+                storage_root,
+            )?;
+        }
+        return Ok(result);
+    }
     match try_call_server_tool(server_url, bearer, tool_name, arguments).await {
         ServerToolCall::Success(result) => {
             let payload = coerce_tool_result_json_or_error(tool_name, result)?;
@@ -24892,6 +25425,10 @@ const DEFAULT_SELF_UPDATE_API_URL: &str =
 const DEFAULT_SELF_UPDATE_RELEASES_BASE_URL: &str =
     "https://github.com/Dicklesworthstone/mcp_agent_mail_rust/releases/download";
 
+const PINNED_FORK_BUILDS_ONLY: bool = true;
+const PINNED_FORK_UPDATE_REFUSAL: &str =
+    "Self-update is disabled in this fork. Install a reviewed, pinned fork source build.";
+
 fn self_update_api_url() -> String {
     std::env::var("AM_SELF_UPDATE_API_URL")
         .ok()
@@ -24910,6 +25447,11 @@ fn self_update_releases_base_url() -> String {
 
 /// Check for updates against the GitHub releases API.
 fn check_for_update() -> UpdateCheckResult {
+    if PINNED_FORK_BUILDS_ONLY {
+        return UpdateCheckResult::CheckFailed {
+            reason: PINNED_FORK_UPDATE_REFUSAL.to_string(),
+        };
+    }
     let current = env!("CARGO_PKG_VERSION");
 
     // Respect NO_UPDATE_CHECK
@@ -26185,6 +26727,9 @@ fn refuse_symlink_replacement_target(target_path: &Path) -> Result<(), String> {
 ///
 /// Supports `--force` (reinstall current version) and `--version X` (specific version).
 fn handle_self_update_full(force: bool, target_version: Option<String>) -> CliResult<()> {
+    if PINNED_FORK_BUILDS_ONLY {
+        return Err(CliError::Other(PINNED_FORK_UPDATE_REFUSAL.to_string()));
+    }
     let current = env!("CARGO_PKG_VERSION");
 
     let version_to_install = if let Some(ref v) = target_version {
@@ -27344,6 +27889,7 @@ fn handle_bench(
 
     let mut bench_env = std::collections::BTreeMap::new();
     let mut seed_report = None;
+    let mut bench_project_key = None;
     let mut temp_workspace: Option<tempfile::TempDir> = None;
     if needs_seeded_db {
         let workspace_override = std::env::var_os("AM_BENCH_WORKSPACE")
@@ -27362,7 +27908,17 @@ fn handle_bench(
             temp_workspace = Some(workspace);
             path
         };
+        let workspace_path = workspace_path
+            .canonicalize()
+            .map_err(|err| CliError::Other(format!("failed to resolve bench workspace: {err}")))?;
         let db_path = workspace_path.join("bench.sqlite3");
+        let project_path = workspace_path.join("project");
+        std::fs::create_dir_all(&project_path).map_err(|err| {
+            CliError::Other(format!("failed to create bench project directory: {err}"))
+        })?;
+        let project_path = project_path.canonicalize().map_err(|err| {
+            CliError::Other(format!("failed to resolve bench project directory: {err}"))
+        })?;
         let storage_root = workspace_path.join("archive");
         std::fs::create_dir_all(&storage_root).map_err(|err| {
             CliError::Other(format!("failed to create bench archive root: {err}"))
@@ -27370,8 +27926,14 @@ fn handle_bench(
         let database_url = format!("sqlite:///{}", db_path.display());
         let conn =
             open_db_sync_with_database_url_and_storage_root(&database_url, Some(&storage_root))?;
-        let report = bench::seed_bench_database(&conn, false)
+        let report = bench::seed_bench_database(&conn, &project_path, false)
             .map_err(|err| CliError::Other(format!("benchmark seed failed: {err}")))?;
+        let sender_token = bench::bench_sender_token(&conn, report.project_id)
+            .map_err(|err| CliError::Other(format!("benchmark sender proof failed: {err}")))?;
+        let project_key = project_path.to_string_lossy().into_owned();
+        bench_env.insert("PROJECT_ALLOWED_ROOTS".to_string(), project_key.clone());
+        bench_env.insert(AGENT_MAIL_SENDER_TOKEN_ENV.to_string(), sender_token);
+        bench_project_key = Some(project_key);
         bench_env.insert("DATABASE_URL".to_string(), database_url);
         bench_env.insert(
             "STORAGE_ROOT".to_string(),
@@ -27392,6 +27954,18 @@ fn handle_bench(
         let mut command = vec![executable.clone()];
         command.extend(cfg.command.iter().cloned());
         let command_display = command.join(" ");
+        if cfg.requires_seeded_db {
+            // Keep the logical template in signatures/reports; only execution
+            // uses this run's existing, explicitly authorized private directory.
+            let project_key = bench_project_key
+                .as_ref()
+                .expect("seeded benchmark project");
+            for argument in &mut command {
+                if argument.as_str() == bench::BENCH_PROJECT_HUMAN_KEY {
+                    argument.clone_from(project_key);
+                }
+            }
+        }
         let mut benchmark_env = bench_env.clone();
         benchmark_env.extend(cfg.env.clone());
         if cfg.requires_seeded_db {
@@ -30168,6 +30742,11 @@ fn doctor_open_staged_family_copy_canonical(
 ) -> CliResult<DoctorCanonicalDiagnosticOpen> {
     let staged = mcp_agent_mail_db::pool::stage_sqlite_family_for_health_probe(db_path)
         .map_err(|error| match error {
+            error if mcp_agent_mail_db::pool::is_health_probe_contention(&error) => {
+                // Only the typed native contention witness permits the
+                // existing guarded, non-authoritative logical fallback.
+                CliError::Other(format!("{operation} staged family copy is busy: {error}"))
+            }
             mcp_agent_mail_db::sqlmodel_core::Error::Io(error) => CliError::Io(error),
             error => CliError::Other(format!(
                 "{operation} staged family copy of {} failed: {error}",
@@ -41552,7 +42131,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                     Some(&server_config.storage_root),
                     "mail inbox",
                 )?;
-                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
                 let proj = resolve_project_async(&cx, read_pool.pool(), &project_key).await?;
                 let pid = proj.id.unwrap_or(0);
                 let agent = resolve_agent_async(&cx, read_pool.pool(), pid, &agent_name).await?;
@@ -41664,7 +42243,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open()?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
             let pid = proj.id.unwrap_or(0);
             let agent = resolve_agent_async(&cx, &ctx.pool, pid, &agent_name).await?;
@@ -41737,7 +42316,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open()?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
             let pid = proj.id.unwrap_or(0);
             let agent = resolve_agent_async(&cx, &ctx.pool, pid, &agent_name).await?;
@@ -41927,7 +42506,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                     "mail search",
                 )
             })?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, read_pool.pool(), &project_key).await?;
             let pid = proj.id.unwrap_or(0);
 
@@ -42102,6 +42681,7 @@ fn build_server_register_agent_arguments(
     name: Option<&str>,
     task: Option<&str>,
     attachments_policy: &str,
+    registration_token: Option<&str>,
 ) -> serde_json::Value {
     let mut arguments = serde_json::Map::from_iter([
         ("project_key".to_string(), serde_json::json!(project_key)),
@@ -42122,6 +42702,9 @@ fn build_server_register_agent_arguments(
     }
     if let Some(task) = task {
         arguments.insert("task_description".to_string(), serde_json::json!(task));
+    }
+    if let Some(token) = registration_token {
+        arguments.insert("registration_token".to_string(), serde_json::json!(token));
     }
     serde_json::Value::Object(arguments)
 }
@@ -42218,6 +42801,7 @@ fn build_server_macro_start_session_arguments(
     reserve_reason: Option<&str>,
     reserve_ttl: i64,
     inbox_limit: usize,
+    registration_token: Option<&str>,
 ) -> serde_json::Value {
     let mut arguments = serde_json::Map::from_iter([
         ("human_key".to_string(), serde_json::json!(human_key)),
@@ -42230,6 +42814,9 @@ fn build_server_macro_start_session_arguments(
     }
     if let Some(task) = task {
         arguments.insert("task_description".to_string(), serde_json::json!(task));
+    }
+    if let Some(token) = registration_token {
+        arguments.insert("registration_token".to_string(), serde_json::json!(token));
     }
     if !reserve_paths.is_empty() {
         arguments.insert(
@@ -42514,6 +43101,9 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             if model.is_empty() {
                 return Err(CliError::InvalidArgument("model cannot be empty".into()));
             }
+            let registration_token = name.as_deref().and_then(|agent_name| {
+                load_sender_identity_token(&server_config, &project_key, agent_name)
+            });
 
             match try_call_server_tool(
                 &server_url,
@@ -42526,6 +43116,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                     name.as_deref(),
                     task.as_deref(),
                     &attachments_policy,
+                    registration_token.as_deref(),
                 ),
             )
             .await
@@ -42571,7 +43162,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             // Preserve CLI slug/human-key resolution and absolute-path creation,
             // then use the native tool for token rotation and archived identity.
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
-            let mcp_ctx = McpContext::new(cx, 1);
+            let mcp_ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
             // Absolute-path registration may have just created this project;
             // persist its canonical archive metadata as the session macro does.
             mcp_agent_mail_tools::identity::ensure_project(&mcp_ctx, proj.human_key.clone(), None)
@@ -42590,6 +43181,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                 None,
                 None,
                 Some(true),
+                registration_token,
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -42786,7 +43378,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open_for_read("agents list")?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
 
             let agents = match mcp_agent_mail_db::queries::list_active_agents_bounded(
@@ -42872,7 +43464,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             }
 
             let ctx = context::AsyncCliContext::open_for_read("agents show")?;
-            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+            let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
             let proj = resolve_project_async(&cx, &ctx.pool, &project_key).await?;
 
             let row = match mcp_agent_mail_db::queries::get_agent(
@@ -42938,7 +43530,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             if !std::path::Path::new(&project_key).is_absolute()
                 && let Ok(ctx) = context::AsyncCliContext::open_for_read("agents resolve-pane")
             {
-                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
                 if let Ok(proj) = resolve_project_async(&cx, &ctx.pool, &project_key).await
                     && proj.human_key != project_key
                 {
@@ -43204,7 +43796,7 @@ async fn handle_agent_token_change(
                 .and_then(serde_json::Value::as_str)
                 .filter(|token| !token.is_empty())
                 .ok_or_else(|| CliError::Other(
-                    "Token rotation completed, but the response omitted the replacement credential. Re-register the agent to recover; no token was printed.".into()
+                    "Token rotation completed, but the response omitted the replacement credential. Request trusted operator recovery; retrying with only the agent name cannot recover ownership. No token was printed.".into()
                 ))?;
             (replacement, "rotated", show_token)
         }
@@ -43212,7 +43804,7 @@ async fn handle_agent_token_change(
     };
     write_sender_identity_token_record(config, project_key, &canonical_name, replacement)
         .map_err(|error| CliError::Other(format!(
-            "The sender token was {status}, but private identity state could not be updated: {error}. The previous token no longer authorizes requests. Fix the identity-state path and re-register if a new token is needed. No token was printed."
+            "The sender token was {status}, but private identity state could not be updated: {error}. The previous token no longer authorizes requests. Repair the identity-state path and request trusted operator recovery if a new credential is needed. Retrying with only the agent name cannot recover ownership. No token was printed."
         )))?;
     if !show_token && let Some(fields) = payload.as_object_mut() {
         fields.remove("registration_token");
@@ -43262,7 +43854,7 @@ async fn handle_agents_set_reaper_exempt(
     };
     require_initialized_mailbox()?;
     let config = Config::from_env();
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let payload = if dry_run {
         // Unlike open_for_read, this path has no missing-mailbox fallback
         // that could create a database if the source disappears after the check.
@@ -43454,7 +44046,7 @@ async fn handle_agents_reap(
     } else {
         context::AsyncCliContext::open()?
     };
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let payload = agents_reap_payload(&cx, &ctx.pool, stale_days, project_key, dry_run).await?;
     render_agents_reap_payload(&payload, fmt, dry_run, stale_days);
     Ok(())
@@ -44010,6 +44602,9 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             let model = parse_cli_macro_required_text("macros start-session", "model", model)?;
             let agent_name = normalize_cli_macro_optional_agent_name(agent_name)?;
             let inbox_limit = parse_cli_macro_inbox_limit("macros start-session", inbox_limit)?;
+            let registration_token = agent_name
+                .as_deref()
+                .and_then(|name| load_sender_identity_token(&server_config, &human_key, name));
 
             match try_call_server_tool(
                 &server_url,
@@ -44025,6 +44620,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     reserve_reason.as_deref(),
                     reserve_ttl,
                     inbox_limit,
+                    registration_token.as_deref(),
                 ),
             )
             .await
@@ -44065,7 +44661,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             let cx = asupersync::Cx::current().ok_or_else(|| {
                 CliError::Other("macros start-session requires an active async context".into())
             })?;
-            let ctx = McpContext::new(cx, 1);
+            let ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
             let result = mcp_agent_mail_tools::macros::macro_start_session(
                 &ctx,
                 human_key.clone(),
@@ -44083,6 +44679,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 None,
                 None,
                 None,
+                registration_token,
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -44130,6 +44727,9 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     })?;
                 (program, model, Some(name))
             };
+            let registration_token = agent_name
+                .as_deref()
+                .and_then(|name| load_sender_identity_token(&server_config, &project_key, name));
             if let Some(payload) = call_contacts_tool_via_server(
                 &server_url,
                 bearer.as_deref(),
@@ -44149,6 +44749,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     "include_inbox_bodies": inbox_bodies,
                     "llm_mode": false,
                     "inbox_limit": inbox_limit,
+                    "registration_token": registration_token,
                 }),
             )
             .await?
@@ -44170,7 +44771,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             )?;
             let cx = asupersync::Cx::current()
                 .ok_or_else(|| CliError::Other("macro runtime did not install a context".into()))?;
-            let ctx = McpContext::new(cx, 1);
+            let ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
             let result = mcp_agent_mail_tools::macros::macro_prepare_thread(
                 &ctx,
                 project_key.clone(),
@@ -44188,6 +44789,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     CliError::InvalidArgument("inbox limit exceeds supported range".into())
                 })?),
                 None,
+                registration_token,
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -45284,6 +45886,77 @@ mod mail_server_cli_bridge_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn sender_identity_save_syncs_new_directory_chain_and_retains_replacement() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let anchor = td.path().canonicalize().unwrap();
+        let storage = anchor.join("new").join("archive");
+        let config = config_with_storage_root(&storage);
+        let path = super::sender_identity_state_path(&config, "fixture-project", "bluelake");
+        let directories = super::sender_identity_directory_sync_paths(&path).unwrap();
+        assert_eq!(
+            directories,
+            [
+                storage.join(".identity"),
+                storage.clone(),
+                anchor.join("new"),
+                anchor.clone()
+            ]
+        );
+        persist_sender_identity_token(
+            &config,
+            "fixture-project",
+            "BlueLake",
+            "original-private-proof",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            load_sender_identity_token(&config, "fixture-project", "BlueLake").as_deref(),
+            Some("original-private-proof")
+        );
+        assert_eq!(
+            super::sender_identity_directory_sync_paths(&path).unwrap(),
+            [storage.join(".identity")]
+        );
+        persist_sender_identity_token(
+            &config,
+            "fixture-project",
+            "BlueLake",
+            "replacement-private-proof",
+        )
+        .unwrap();
+        assert_eq!(
+            load_sender_identity_token(&config, "fixture-project", "BlueLake").as_deref(),
+            Some("replacement-private-proof")
+        );
+        super::write_sender_identity_token_record(&config, "fixture-project", "BlueLake", "")
+            .unwrap();
+        assert!(path.is_file(), "revocation retains its tokenless record");
+        assert_eq!(
+            load_sender_identity_token(&config, "fixture-project", "BlueLake"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sender_identity_directory_barrier_reports_real_open_failure() {
+        let td = tempfile::tempdir().unwrap();
+        let file = td.path().join("not-a-directory");
+        std::fs::write(&file, b"retained witness").unwrap();
+        let error = super::sync_sender_identity_directories(std::slice::from_ref(&file))
+            .expect_err("a failed directory barrier must not report completion");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        assert_eq!(std::fs::read(file).unwrap(), b"retained witness");
+    }
+
     #[test]
     fn sender_identity_registered_by_path_is_found_by_slug_and_any_name_case() {
         let td = tempfile::tempdir().unwrap();
@@ -45380,9 +46053,16 @@ mod mail_server_cli_bridge_tests {
             Some("BlueLake"),
             Some("Coordination"),
             "auto",
+            Some("retained-registration-proof"),
         );
 
         let object = args.as_object().expect("object arguments");
+        assert_eq!(
+            object
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str),
+            Some("retained-registration-proof")
+        );
         assert_eq!(
             object
                 .get("project_key")
@@ -45482,9 +46162,16 @@ mod mail_server_cli_bridge_tests {
             Some("br-123"),
             7200,
             20,
+            Some("retained-registration-proof"),
         );
 
         let object = args.as_object().expect("object arguments");
+        assert_eq!(
+            object
+                .get("registration_token")
+                .and_then(serde_json::Value::as_str),
+            Some("retained-registration-proof")
+        );
         assert_eq!(
             object.get("human_key").and_then(serde_json::Value::as_str),
             Some("/tmp/project")
@@ -45534,12 +46221,14 @@ mod mail_server_cli_bridge_tests {
             None,
             3600,
             10,
+            None,
         );
 
         let object = args.as_object().expect("object arguments");
         assert!(!object.contains_key("file_reservation_paths"));
         assert!(!object.contains_key("file_reservation_ttl_seconds"));
         assert!(!object.contains_key("file_reservation_reason"));
+        assert!(!object.contains_key("registration_token"));
         // No --agent-name: the server picks (pane reuse or a collision-free
         // fresh name), so nothing may be sent in its place.
         assert!(!object.contains_key("agent_name"));
@@ -46766,13 +47455,91 @@ fn detect_service_backend() -> CliResult<ServiceBackend> {
 // -- Install ----------------------------------------------------------------
 
 fn handle_service_install(host: Option<String>, port: Option<u16>, no_auth: bool) -> CliResult<()> {
+    if no_auth {
+        return Err(CliError::InvalidArgument(
+            "unauthenticated HTTP services are unsupported; configure a bearer token or JWT"
+                .to_string(),
+        ));
+    }
+    // Resolve the effective credential once, without changing the prior
+    // service definition or its files. An invalid explicit authority must
+    // refuse before trying the existing managed-service recovery source.
+    let mut config = Config::from_env();
+    config.validate_user_env_authority()?;
+    if config.http_jwt_enabled {
+        return Err(CliError::InvalidArgument(
+            "managed service installation does not support JWT authentication; use foreground serve-http with reviewed JWT configuration".to_string(),
+        ));
+    }
+    if config.http_operator_bearer_token.is_some() {
+        return Err(CliError::InvalidArgument(
+            "managed service installation does not support operator bearer credentials; use foreground serve-http with reviewed operator configuration".to_string(),
+        ));
+    }
+    if config.http_bearer_token.is_none() {
+        config.http_bearer_token = managed_service_bearer_token()?;
+    }
+    if config
+        .http_bearer_token
+        .as_ref()
+        .is_some_and(|token| token.trim().is_empty() || token.contains(['\n', '\r', '\0']))
+    {
+        return Err(CliError::Other(
+            "service bearer token must be nonempty and contain no newlines or NUL bytes"
+                .to_string(),
+        ));
+    }
+    mcp_agent_mail_server::validate_http_security(&config)?;
+    let scope = service_install_scope(&config)?;
+
     let am_bin = resolve_am_binary_path()?;
     let backend = detect_service_backend()?;
 
     match backend {
-        ServiceBackend::Systemd => service_install_systemd(&am_bin, host, port, no_auth),
-        ServiceBackend::Launchd => service_install_launchd(&am_bin, host, port, no_auth),
+        ServiceBackend::Systemd => {
+            service_install_systemd(&am_bin, &config, &scope, host, port, no_auth)
+        }
+        ServiceBackend::Launchd => {
+            service_install_launchd(&am_bin, &config, &scope, host, port, no_auth)
+        }
     }
+}
+
+struct ServiceInstallScope {
+    xdg_config_home: String,
+    project_allowed_roots: String,
+}
+
+fn service_install_scope(config: &Config) -> CliResult<ServiceInstallScope> {
+    let config_path = canonical_setup_config_env_path()?;
+    let xdg_config_home = config_path.parent().and_then(Path::parent).ok_or_else(|| {
+        CliError::InvalidArgument(
+            "managed service configuration needs an absolute XDG scope".to_string(),
+        )
+    })?;
+    let xdg_text = xdg_config_home.to_str().filter(|value| {
+        xdg_config_home.is_absolute()
+            && !xdg_config_home.components().any(|part| matches!(part, std::path::Component::ParentDir))
+            && !value.chars().any(char::is_control)
+    }).ok_or_else(|| CliError::InvalidArgument(
+        "managed service XDG scope must be absolute UTF-8 without control characters or parent traversal".to_string(),
+    ))?;
+    let mut roots = Vec::with_capacity(config.project_allowed_roots.len());
+    for root in &config.project_allowed_roots {
+        let root = config.authorize_project_path(root)?;
+        let text = root.to_str().filter(|value| {
+            value.trim() == *value
+                && !value.contains(',')
+                && !value.chars().any(char::is_control)
+        }).ok_or_else(|| CliError::InvalidArgument(
+            "managed service project roots must be UTF-8 without commas, control characters, or surrounding whitespace".to_string(),
+        ))?;
+        roots.push(text.to_string());
+    }
+    Ok(ServiceInstallScope {
+        xdg_config_home: xdg_text.to_string(),
+        project_allowed_roots: roots.join(","),
+    })
 }
 
 fn validate_service_bind_addr(host: &str, port: u16) -> CliResult<()> {
@@ -46935,6 +47702,7 @@ fn build_systemd_unit_content(
     http_port: u16,
     http_path: &str,
     http_bearer_token_file: Option<&Path>,
+    scope: &ServiceInstallScope,
 ) -> String {
     // StartLimit* + longer RestartSec: if WorkingDirectory is missing or the
     // binary is broken, systemd would otherwise hammer the journal in a tight
@@ -46944,6 +47712,11 @@ fn build_systemd_unit_content(
     let mut env_lines = vec![
         systemd_environment_line("RUST_LOG", "info"),
         systemd_environment_line("HOME", home),
+        systemd_environment_line("XDG_CONFIG_HOME", &scope.xdg_config_home),
+        systemd_environment_line("PROJECT_ALLOWED_ROOTS", &scope.project_allowed_roots),
+        systemd_environment_line("HTTP_JWT_ENABLED", "0"),
+        systemd_environment_line("HTTP_RBAC_ENABLED", "1"),
+        systemd_environment_line("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
         systemd_environment_line("DATABASE_URL", database_url),
         systemd_environment_line("STORAGE_ROOT", &storage_root.display().to_string()),
         systemd_environment_line("HTTP_HOST", http_host),
@@ -47020,27 +47793,14 @@ fn setup_endpoint_from(
     )
 }
 
-/// Persist the chosen service credential before publishing manager metadata.
+/// Persist the preflight-validated credential before publishing manager metadata.
 /// Managers only receive this path: the server reads the raw token itself, so
-/// systemctl/launchctl inspection never exposes it. Reinstall also migrates a
-/// legacy inline credential when no newer configured token is available.
-fn prepare_service_token_file(config: &Config, no_auth: bool) -> CliResult<Option<PathBuf>> {
-    if no_auth {
-        return Ok(None);
-    }
-    let token = match config.http_bearer_token.as_ref() {
-        Some(token) => Some(token.clone()),
-        None => managed_service_bearer_token()?,
-    };
-    let Some(token) = token else {
+/// systemctl/launchctl inspection never exposes it. Preflight has already
+/// resolved any trusted legacy inline credential needed for reinstallation.
+fn prepare_service_token_file(config: &Config) -> CliResult<Option<PathBuf>> {
+    let Some(token) = config.http_bearer_token.as_ref() else {
         return Ok(None);
     };
-    if token.trim().is_empty() || token.contains(['\n', '\r', '\0']) {
-        return Err(CliError::Other(
-            "service bearer token must be nonempty and contain no newlines or NUL bytes"
-                .to_string(),
-        ));
-    }
 
     let path = canonical_setup_config_env_path()?.with_file_name("service-token");
     setup::transform_config_atomic(&path, 0o600, false, true, |_| Ok(token.clone())).map_err(
@@ -47051,6 +47811,8 @@ fn prepare_service_token_file(config: &Config, no_auth: bool) -> CliResult<Optio
 
 fn service_install_systemd(
     am_bin: &Path,
+    config: &Config,
+    scope: &ServiceInstallScope,
     host: Option<String>,
     port: Option<u16>,
     no_auth: bool,
@@ -47061,8 +47823,7 @@ fn service_install_systemd(
 
     let unit_path = unit_dir.join(SYSTEMD_UNIT_NAME);
 
-    let config = mcp_agent_mail_core::Config::from_env();
-    let (listen_host, listen_port) = service_listen_addr(&config, host.as_deref(), port);
+    let (listen_host, listen_port) = service_listen_addr(config, host.as_deref(), port);
     let listen_host = listen_host.as_str();
     validate_service_bind_addr(listen_host, listen_port)?;
     let exec_args = build_systemd_exec_start(am_bin, listen_host, listen_port, no_auth);
@@ -47094,7 +47855,7 @@ fn service_install_systemd(
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
     ensure_real_file_target_path(&unit_path, "systemd unit")?;
-    let token_file = prepare_service_token_file(&config, no_auth)?;
+    let token_file = prepare_service_token_file(config)?;
     let unit_content = build_systemd_unit_content(
         &exec_args,
         &abs_storage_root,
@@ -47105,6 +47866,7 @@ fn service_install_systemd(
         listen_port,
         &config.http_path,
         token_file.as_deref(),
+        scope,
     );
 
     setup::transform_config_atomic(
@@ -47148,6 +47910,7 @@ fn build_launchd_plist_content(
     http_port: u16,
     http_path: &str,
     http_bearer_token_file: Option<&Path>,
+    scope: &ServiceInstallScope,
 ) -> String {
     // ThrottleInterval=30 mirrors the systemd unit's RestartSec=30 so a
     // crash-looping process doesn't hammer the logs on both macOS and Linux
@@ -47158,6 +47921,11 @@ fn build_launchd_plist_content(
     let mut env_entries = vec![
         launchd_env_entry("RUST_LOG", "info"),
         launchd_env_entry("HOME", home),
+        launchd_env_entry("XDG_CONFIG_HOME", &scope.xdg_config_home),
+        launchd_env_entry("PROJECT_ALLOWED_ROOTS", &scope.project_allowed_roots),
+        launchd_env_entry("HTTP_JWT_ENABLED", "0"),
+        launchd_env_entry("HTTP_RBAC_ENABLED", "1"),
+        launchd_env_entry("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
         launchd_env_entry("DATABASE_URL", database_url),
         launchd_env_entry("STORAGE_ROOT", &storage_root.display().to_string()),
         launchd_env_entry("HTTP_HOST", http_host),
@@ -47218,6 +47986,8 @@ fn build_launchd_plist_content(
 
 fn service_install_launchd(
     am_bin: &Path,
+    config: &Config,
+    scope: &ServiceInstallScope,
     host: Option<String>,
     port: Option<u16>,
     no_auth: bool,
@@ -47228,8 +47998,7 @@ fn service_install_launchd(
 
     let plist_path = agents_dir.join(format!("{LAUNCHD_LABEL}.plist"));
 
-    let config = mcp_agent_mail_core::Config::from_env();
-    let (listen_host, listen_port) = service_listen_addr(&config, host.as_deref(), port);
+    let (listen_host, listen_port) = service_listen_addr(config, host.as_deref(), port);
     let listen_host = listen_host.as_str();
     validate_service_bind_addr(listen_host, listen_port)?;
 
@@ -47258,7 +48027,7 @@ fn service_install_launchd(
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
     ensure_real_file_target_path(&plist_path, "LaunchAgent plist")?;
-    let token_file = prepare_service_token_file(&config, no_auth)?;
+    let token_file = prepare_service_token_file(config)?;
     let plist_content = build_launchd_plist_content(
         &args_xml,
         &log_dir,
@@ -47270,6 +48039,7 @@ fn service_install_launchd(
         listen_port,
         &config.http_path,
         token_file.as_deref(),
+        scope,
     );
 
     setup::transform_config_atomic(&plist_path, 0o600, false, false, |_| {
@@ -49558,6 +50328,13 @@ mod tests {
         );
     }
 
+    fn service_scope_fixture() -> ServiceInstallScope {
+        ServiceInstallScope {
+            xdg_config_home: "/home/user/config & <private>".to_string(),
+            project_allowed_roots: "/work/project one,/work/project-two".to_string(),
+        }
+    }
+
     #[test]
     fn build_systemd_unit_content_includes_absolute_paths() {
         let unit = build_systemd_unit_content(
@@ -49570,7 +50347,25 @@ mod tests {
             8765,
             "/mcp/",
             Some(Path::new("/home/user/.config/mcp-agent-mail/service-token")),
+            &service_scope_fixture(),
         );
+        for (key, expected) in [
+            ("XDG_CONFIG_HOME", "/home/user/config & <private>"),
+            (
+                "PROJECT_ALLOWED_ROOTS",
+                "/work/project one,/work/project-two",
+            ),
+            ("HTTP_JWT_ENABLED", "0"),
+            ("HTTP_RBAC_ENABLED", "1"),
+            ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
+        ] {
+            assert_eq!(
+                parse_systemd_environment_value(&unit, key)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
         assert!(
             unit.contains("WorkingDirectory=/home/user/projects/myapp"),
             "unit must contain absolute WorkingDirectory"
@@ -49696,6 +50491,16 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/",
             None,
+            &ServiceInstallScope {
+                project_allowed_roots: String::new(),
+                ..service_scope_fixture()
+            },
+        );
+        assert_eq!(
+            parse_systemd_environment_value(&unit, "PROJECT_ALLOWED_ROOTS")
+                .unwrap()
+                .as_deref(),
+            Some("")
         );
         assert!(
             unit.contains("StartLimitBurst=5"),
@@ -49734,6 +50539,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/?x=<y>",
             Some(Path::new("/home/user name/100%/service-token")),
+            &service_scope_fixture(),
         );
         assert!(
             unit.contains("Environment=\"HOME=/home/user name\""),
@@ -49824,7 +50630,17 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/",
             Some(Path::new("/Users/dev/.config/mcp-agent-mail/service-token")),
+            &service_scope_fixture(),
         );
+        for expected in [
+            "<key>XDG_CONFIG_HOME</key>\n        <string>/home/user/config &amp; &lt;private&gt;</string>",
+            "<key>PROJECT_ALLOWED_ROOTS</key>\n        <string>/work/project one,/work/project-two</string>",
+            "<key>HTTP_JWT_ENABLED</key>\n        <string>0</string>",
+            "<key>HTTP_RBAC_ENABLED</key>\n        <string>1</string>",
+            "<key>HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED</key>\n        <string>0</string>",
+        ] {
+            assert!(plist.contains(expected), "{plist}");
+        }
         assert!(
             plist.contains("<key>WorkingDirectory</key>"),
             "plist must contain WorkingDirectory key"
@@ -49891,6 +50707,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/",
             None,
+            &service_scope_fixture(),
         );
         // Check the key+value pair together so an unrelated `<integer>30</integer>`
         // elsewhere (e.g. a future StartInterval) can't silently mask a
@@ -49918,6 +50735,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/?x=<y>",
             Some(Path::new("/Users/dev/config & <private>/service-token")),
+            &service_scope_fixture(),
         );
         assert!(
             plist.contains("<string>/Users/dev/home &lt;dir&gt;</string>"),
@@ -74350,10 +75168,10 @@ startup_timeout_sec = 42
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
-        let db_path = tmp.path().join("explicit.sqlite3");
+        let storage_root = tmp.path().join("explicit-storage");
+        let db_path = storage_root.join("explicit.sqlite3");
         let db_url = format!("sqlite:///{}", db_path.display());
         let backup_dir = tmp.path().join("backups");
-        let storage_root = tmp.path().join("explicit-storage");
         let env_storage_root = tmp.path().join("env-storage");
         let env_db_path = tmp.path().join("env-default.sqlite3");
         let env_db_url = format!("sqlite:///{}", env_db_path.display());
@@ -74391,6 +75209,14 @@ startup_timeout_sec = 42
             "fixture should expose one message"
         );
 
+        // The target's own storage family supplies archive authority even
+        // when ambient configuration names another mailbox. Seal its real
+        // pre-damage state so recovery needs no implicit state-loss override.
+        mcp_agent_mail_db::reconstruct_from_archive(&db_path, &storage_root).unwrap();
+        let original =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&original, &storage_root).unwrap();
+        drop(original);
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
@@ -80369,16 +81195,61 @@ startup_timeout_sec = 42
         );
     }
 
+    fn seed_owned_reservations_db(db_path: &Path) -> mcp_agent_mail_db::DbConn {
+        let conn = seed_acks_and_reservations_db(db_path);
+        let storage_root = db_path.parent().unwrap().join("archive");
+        let project_root = db_path.parent().unwrap().join("project");
+        std::fs::create_dir_all(&project_root).expect("private reservation project");
+        let project_root = project_root.canonicalize().expect("canonical project");
+        let project_key = project_root.to_str().unwrap();
+        // The shared read-only fixture keeps its historical slug; mutations
+        // require a real canonical directory with explicit operator admission.
+        conn.execute_sync(
+            "UPDATE projects SET human_key = ? WHERE id = 1",
+            &[mcp_agent_mail_db::sqlmodel::Value::Text(
+                project_key.to_string(),
+            )],
+        )
+        .expect("seed actual reservation project path");
+        let config = Config {
+            storage_root,
+            ..Default::default()
+        };
+        for actor in ["BlueLake", "RedFox"] {
+            let token = format!("private-reservation-fixture-{actor}-credential");
+            conn.execute_sync(
+                "UPDATE agents SET registration_token = ? WHERE project_id = 1 AND name = ?",
+                &[
+                    mcp_agent_mail_db::sqlmodel::Value::Text(token.clone()),
+                    mcp_agent_mail_db::sqlmodel::Value::Text(actor.to_string()),
+                ],
+            )
+            .expect("seed matching actor credential");
+            write_sender_identity_token_record(&config, project_key, actor, &token)
+                .expect("retain private actor credential");
+        }
+        conn
+    }
+
     fn run_file_reservations_mutation_in_fixture(
         db_path: &Path,
         action: FileReservationsCommand,
     ) -> CliResult<()> {
         let database_url = format!("sqlite:///{}", db_path.display());
         let storage_root = db_path.parent().unwrap().join("archive");
+        let project_root = db_path.parent().unwrap().join("project");
+        let project_root = project_root
+            .canonicalize()
+            .expect("seeded canonical project");
+        let project_key = project_root.to_str().unwrap();
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(
             &[
                 ("DATABASE_URL", &database_url),
                 ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", project_key),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+                ("AGENT_MAIL_SENDER_TOKEN", ""),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
                 ("HTTP_HOST", "127.0.0.1"),
                 ("HTTP_PORT", "0"),
                 ("AGENT_MAIL_URL", "http://127.0.0.1:0/mcp/"),
@@ -80447,13 +81318,408 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn integration_file_reservations_require_current_actor_credential_before_mutation() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for state in ["missing", "wrong", "revoked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("test.sqlite3");
+            let conn = seed_owned_reservations_db(&db_path);
+            let project = dir.path().join("project").canonicalize().unwrap();
+            let config = Config {
+                storage_root: dir.path().join("archive"),
+                ..Default::default()
+            };
+            match state {
+                "missing" | "wrong" => {
+                    write_sender_identity_token_record(
+                        &config,
+                        project.to_str().unwrap(),
+                        "RedFox",
+                        if state == "missing" {
+                            ""
+                        } else {
+                            "wrong-credential"
+                        },
+                    )
+                    .unwrap();
+                }
+                "revoked" => {
+                    conn.execute_sync(
+                        "UPDATE agents SET registration_token = NULL WHERE id = 2",
+                        &[],
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let result = run_file_reservations_mutation_in_fixture(
+                &db_path,
+                FileReservationsCommand::Reserve {
+                    project: "test-proj".to_string(),
+                    agent: "RedFox".to_string(),
+                    paths: vec!["proof-denied/**".to_string()],
+                    ttl: 3600,
+                    exclusive: true,
+                    shared: false,
+                    reason: "credential refusal witness".to_string(),
+                },
+            );
+            let error = result.expect_err("unproved actor must not reserve");
+            assert!(
+                error.to_string().contains("current sender token"),
+                "{state}: {error}"
+            );
+            let rows = conn
+                .query_sync(
+                    "SELECT COUNT(*) AS n FROM file_reservations WHERE path_pattern = 'proof-denied/**'",
+                    &[],
+                )
+                .unwrap();
+            let count: i64 = rows[0].get_named("n").unwrap();
+            assert_eq!(count, 0, "{state}: unexpected reservation rows: {rows:?}");
+            assert!(
+                !config
+                    .storage_root
+                    .join("projects/test-proj/file_reservations")
+                    .exists()
+            );
+        }
+    }
+
+    struct OwnedProxyDaemon {
+        control:
+            asupersync::channel::mpsc::Sender<mcp_agent_mail_server::tui_bridge::ServerControlMsg>,
+        join: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    }
+
+    impl Drop for OwnedProxyDaemon {
+        fn drop(&mut self) {
+            let _ = self
+                .control
+                .try_send(mcp_agent_mail_server::tui_bridge::ServerControlMsg::Shutdown);
+            if let Some(join) = self.join.take() {
+                let outcome = join.join();
+                if !std::thread::panicking() {
+                    assert!(
+                        matches!(outcome, Ok(Ok(()))),
+                        "daemon did not shut down cleanly"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_proxy_session_headers_require_one_bounded_control_free_value() {
+        assert!(owned_session_header(&[]).is_err());
+        for value in [
+            String::new(),
+            "with space".into(),
+            "line\r\nbreak".into(),
+            "x".repeat(129),
+        ] {
+            assert!(owned_session_header(&[("Mcp-Session-Id".into(), value)]).is_err());
+        }
+        assert!(
+            owned_session_header(&[
+                ("Mcp-Session-Id".into(), "one".into()),
+                ("mcp-session-id".into(), "two".into())
+            ])
+            .is_err()
+        );
+        assert!(owned_session_header(&[("Mcp-Session-Id".into(), "safe-session".into())]).is_ok());
+    }
+
+    #[test]
+    fn integration_owned_http_proxy_proves_actors_and_retains_rotation_before_mutation() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.sqlite3");
+        let conn = seed_owned_reservations_db(&db_path);
+        let project = dir.path().join("project").canonicalize().unwrap();
+        let storage = dir.path().join("archive");
+        let database_url = format!("sqlite:///{}", db_path.display());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        let bearer = "owned-proxy-http-fixture-credential-32bytes";
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", storage.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", project.to_str().unwrap()),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+                ("HTTP_HOST", "127.0.0.1"),
+                ("HTTP_PORT", &port),
+                ("HTTP_BEARER_TOKEN", bearer),
+                ("HTTP_JWT_ENABLED", "false"),
+                ("HTTP_RBAC_ENABLED", "true"),
+                ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "false"),
+                ("HTTP_CORS_ORIGINS", ""),
+                ("HTTP_RATE_LIMIT_ENABLED", "false"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("AGENT_MAIL_SENDER_TOKEN", ""),
+                ("AM_ATC_ENABLED", "false"),
+                ("AM_ATC_WRITE_MODE", "off"),
+                ("LLM_ENABLED", "false"),
+                ("INTEGRITY_CHECK_ON_STARTUP", "false"),
+            ],
+            || {
+                let config = Config::from_env();
+                let endpoint = format!("http://127.0.0.1:{port}/mcp/");
+                let (control, receiver) = asupersync::channel::mpsc::channel(4);
+                let server_config = config.clone();
+                let _daemon = OwnedProxyDaemon {
+                    control,
+                    join: Some(std::thread::spawn(move || {
+                        mcp_agent_mail_server::run_http_with_control(&server_config, receiver)
+                    })),
+                };
+                let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                loop {
+                    if get_blocking_http_request(
+                        &format!("http://127.0.0.1:{port}/health/readiness"),
+                        1,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|response| response.status == 200)
+                    {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < ready_deadline,
+                        "real daemon did not become ready"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                let call = |client: &Config, actor: &str, tool: &str, args| {
+                    context::run_async(call_owned_agent_tool_via_server(
+                        client,
+                        &endpoint,
+                        Some(bearer),
+                        "test-proj",
+                        actor,
+                        tool,
+                        args,
+                    ))
+                };
+                let original =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                let profile = conn.query_sync("SELECT program, model, task_description, attachments_policy, contact_policy, reaper_exempt, inception_ts FROM agents WHERE id = 2", &[]).unwrap();
+                let granted = call(&config, "RedFox", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["owned-http/**"],"ttl_seconds":3600,"exclusive":true})).unwrap().unwrap();
+                assert_eq!(granted["granted"].as_array().unwrap().len(), 1);
+                let replacement =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                assert!(
+                    replacement != original,
+                    "registration must retain a replacement credential"
+                );
+                let after = conn.query_sync("SELECT program, model, task_description, attachments_policy, contact_policy, reaper_exempt, inception_ts FROM agents WHERE id = 2", &[]).unwrap();
+                assert_eq!(format!("{profile:?}"), format!("{after:?}"));
+                let renewed = call(&config, "RedFox", "renew_file_reservations", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["owned-http/**"],"extend_seconds":7200})).unwrap().unwrap();
+                assert_eq!(renewed["file_reservations"].as_array().unwrap().len(), 1);
+                let released = call(&config, "RedFox", "release_file_reservations", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["owned-http/**"]})).unwrap().unwrap();
+                assert_eq!(released["released"], 1);
+                let leases = conn.query_sync("SELECT id, released_ts FROM file_reservations WHERE path_pattern = 'owned-http/**'", &[]).unwrap();
+                assert_eq!(leases.len(), 1);
+                assert!(
+                    leases[0]
+                        .get_named::<Option<i64>>("released_ts")
+                        .unwrap()
+                        .is_some()
+                );
+                let lease_id: i64 = leases[0].get_named("id").unwrap();
+                assert!(!fixture_reservation_artifact(&db_path, lease_id)["released_ts"].is_null());
+                let policy = call(&config, "RedFox", "set_contact_policy", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","policy":"contacts_only"})).unwrap().unwrap();
+                assert_eq!(policy["policy"], "contacts_only");
+                call(&config, "RedFox", "request_contact", serde_json::json!({"project_key":"test-proj","from_agent":"RedFox","to_agent":"BlueLake","reason":"owned proxy"})).unwrap().unwrap();
+                let response = call(&config, "BlueLake", "respond_contact", serde_json::json!({"project_key":"test-proj","agent_name":"BlueLake","from_agent":"RedFox","accept":true})).unwrap().unwrap();
+                assert_eq!(response["approved"], true);
+                let handshake = call(&config, "RedFox", "macro_contact_handshake", serde_json::json!({"project_key":"test-proj","requester":"RedFox","target":"BlueLake","auto_accept":true,"register_if_missing":false,"welcome_subject":"Owned HTTP welcome","welcome_body":"Retained requester proof"})).unwrap().unwrap();
+                assert!(!handshake["welcome_message"].is_null());
+                let welcomes = conn.query_sync("SELECT COUNT(*) AS n FROM messages WHERE subject = 'Owned HTTP welcome' AND sender_id = 2", &[]).unwrap();
+                assert_eq!(welcomes[0].get_named::<i64>("n").unwrap(), 1);
+                let links_before = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                let requester_only = Config {
+                    storage_root: dir.path().join("requester-only"),
+                    ..config.clone()
+                };
+                let requester_token =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                write_sender_identity_token_record(
+                    &requester_only,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                    &requester_token,
+                )
+                .unwrap();
+                assert!(call(&requester_only, "RedFox", "macro_contact_handshake", serde_json::json!({"project_key":"test-proj","requester":"RedFox","target":"BlueLake","auto_accept":true,"register_if_missing":false})).is_err());
+                let links_after = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                assert_eq!(format!("{links_before:?}"), format!("{links_after:?}"));
+                // The requester proved its identity before the target refusal;
+                // keep its actual rotation for the remaining test operations.
+                let requester_token = load_sender_identity_token(
+                    &requester_only,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                )
+                .unwrap();
+                write_sender_identity_token_record(
+                    &config,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                    &requester_token,
+                )
+                .unwrap();
+                for state in ["missing", "wrong", "stale", "unknown"] {
+                    let client = Config {
+                        storage_root: dir.path().join(format!("client-{state}")),
+                        ..config.clone()
+                    };
+                    let actor = if state == "unknown" {
+                        "MissingAgent"
+                    } else {
+                        "RedFox"
+                    };
+                    if matches!(state, "wrong" | "stale") {
+                        write_sender_identity_token_record(
+                            &client,
+                            project.to_str().unwrap(),
+                            actor,
+                            if state == "stale" {
+                                &original
+                            } else {
+                                "wrong-private-proof"
+                            },
+                        )
+                        .unwrap();
+                    }
+                    let error = call(&client, actor, "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":actor,"paths":["denied-http/**"],"ttl_seconds":3600})).expect_err("unproved actor must be refused").to_string();
+                    for secret in [
+                        original.as_str(),
+                        replacement.as_str(),
+                        bearer,
+                        "wrong-private-proof",
+                    ] {
+                        assert!(
+                            !error.contains(secret),
+                            "owned-session error disclosed a credential"
+                        );
+                    }
+                }
+                // Admission succeeded, but the mutation itself fails. It must
+                // remain a terminal error, never the None allowing local replay.
+                assert!(context::run_async(call_contacts_tool_via_server(
+                    &endpoint, Some(bearer), &database_url, &storage,
+                    "owned proxy terminal refusal", "file_reservation_paths",
+                    serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":[],"ttl_seconds":3600}),
+                )).is_err());
+                // Lifecycle changes also traverse the real server. The cached
+                // private credential must not resurrect revoked/retired actors.
+                let invoke = |tool: &str, args| {
+                    context::run_async(async {
+                        let cx = asupersync::Cx::current().unwrap();
+                        let mut session = OwnedAgentHttpSession::open(&cx, &endpoint, Some(bearer))
+                            .await?
+                            .unwrap();
+                        let result = session.tool("fixture-lifecycle", tool, args).await;
+                        session.close().await;
+                        result
+                    })
+                };
+                let actor = invoke("register_agent", serde_json::json!({"project_key":"test-proj","name":"GreenStone","program":"test","model":"test","return_registration_token":true})).unwrap();
+                persist_sender_identity_token_from_agent_payload(
+                    &config,
+                    project.to_str().unwrap(),
+                    &actor,
+                )
+                .unwrap();
+                invoke("revoke_agent_token", serde_json::json!({"project_key":"test-proj","agent_name":"GreenStone","registration_token":actor["registration_token"]})).unwrap();
+                assert!(call(&config, "GreenStone", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"GreenStone","paths":["denied-http/**"],"ttl_seconds":3600})).is_err());
+                let token =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "BlueLake")
+                        .unwrap();
+                invoke("retire_agent", serde_json::json!({"project_key":"test-proj","agent_name":"BlueLake","registration_token":token})).unwrap();
+                assert!(call(&config, "BlueLake", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"BlueLake","paths":["denied-http/**"],"ttl_seconds":3600})).is_err());
+                let client = Config {
+                    storage_root: dir.path().join("save-failure"),
+                    ..config.clone()
+                };
+                let current =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                write_sender_identity_token_record(
+                    &client,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                    &current,
+                )
+                .unwrap();
+                let (alias, actor) = sender_identity_key("test-proj", "RedFox");
+                std::fs::create_dir_all(sender_identity_state_path(&client, &alias, &actor))
+                    .unwrap();
+                assert!(call(&client, "RedFox", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["denied-http/**"],"ttl_seconds":3600})).is_err());
+                let before = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                assert!(call(&client, "RedFox", "set_contact_policy", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","policy":"open"})).is_err());
+                let after = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                assert_eq!(format!("{before:?}"), format!("{after:?}"));
+                let policy = conn
+                    .query_sync("SELECT contact_policy FROM agents WHERE id = 2", &[])
+                    .unwrap();
+                assert_eq!(
+                    policy[0].get_named::<String>("contact_policy").unwrap(),
+                    "contacts_only"
+                );
+                let rows = conn.query_sync("SELECT COUNT(*) AS n FROM file_reservations WHERE path_pattern = 'denied-http/**'", &[]).unwrap();
+                assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 0);
+                context::run_async(async {
+                    let cx = asupersync::Cx::current().unwrap();
+                    let mut session = OwnedAgentHttpSession::open(&cx, &endpoint, Some(bearer))
+                        .await?
+                        .unwrap();
+                    let id = session.id.clone();
+                    session.close().await;
+                    session.id = id;
+                    assert!(
+                        session
+                            .rpc("closed-session", "ping", serde_json::json!({}))
+                            .await
+                            .is_err()
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            },
+        );
+    }
+
+    #[test]
     fn integration_file_reservations_reserve_creates_entries() {
         let _guard = stdio_capture_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -80505,7 +81771,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         for agent in ["BlueLake", "RedFox"] {
             run_file_reservations_mutation_in_fixture(
                 &db_path,
@@ -80573,7 +81839,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "DELETE FROM projects WHERE id = ?",
             &[sqlmodel_core::Value::BigInt(1)],
@@ -80626,7 +81892,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         // BlueLake already has src/api/*.rs exclusive — RedFox requesting overlapping path.
         let capture = ftui_runtime::StdioCapture::install().unwrap();
@@ -80672,7 +81938,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -80722,7 +81988,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         // Inject damage after migration: v23 intentionally scrubs pre-existing
         // orphan leases during upgrade, which is a different behavior.
         migrate_seeded_test_db(&conn, "orphan reservation holder fixture");
@@ -80779,7 +82045,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -80812,7 +82078,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         // Get original expiry.
         let before = conn
@@ -80862,7 +82128,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "UPDATE file_reservations SET path_pattern = ? WHERE id = 1",
             &[sqlmodel_core::Value::Text("src/**/*.rs".to_string())],
@@ -80912,7 +82178,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -80954,7 +82220,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "UPDATE file_reservations SET path_pattern = ? WHERE id = 1",
             &[sqlmodel_core::Value::Text("src/**/*.rs".to_string())],
@@ -81007,7 +82273,7 @@ startup_timeout_sec = 42
         let release = |ids: Vec<i64>| {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("test.sqlite3");
-            drop(seed_acks_and_reservations_db(&db_path));
+            drop(seed_owned_reservations_db(&db_path));
             let capture = ftui_runtime::StdioCapture::install().unwrap();
             let result = run_file_reservations_mutation_in_fixture(
                 &db_path,
@@ -81057,7 +82323,7 @@ startup_timeout_sec = 42
         let renew = |ids: Vec<i64>| {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("test.sqlite3");
-            drop(seed_acks_and_reservations_db(&db_path));
+            drop(seed_owned_reservations_db(&db_path));
             let capture = ftui_runtime::StdioCapture::install().unwrap();
             let result = run_file_reservations_mutation_in_fixture(
                 &db_path,
@@ -81177,7 +82443,7 @@ startup_timeout_sec = 42
         // Renew: the literal value matches nothing, the split parts renew id 1.
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
             &db_path,
@@ -81225,7 +82491,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "UPDATE file_reservations SET path_pattern = ? WHERE id = 1",
             &[sqlmodel_core::Value::Text("docs/a,b.md".to_string())],
@@ -81257,7 +82523,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let release = run_file_reservations_mutation_in_fixture(
@@ -81320,7 +82586,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -81606,7 +82872,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let result = run_file_reservations_mutation_in_fixture(
             &db_path,
@@ -81630,7 +82896,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let result = run_file_reservations_mutation_in_fixture(
             &db_path,
@@ -101897,7 +103163,7 @@ async fn post_jsonrpc_request_with_client(
 
     // Production request-scoped Cx minted from the running runtime (asupersync
     // 0.5 makes both `Cx::for_testing()` and `Cx::for_request()` test-only).
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let request = Box::pin(client.request(&cx, Method::Post, server_url, headers, body));
     let response = match timeout(wall_now(), Duration::from_secs(timeout_seconds), request).await {
         Ok(Ok(resp)) => resp,
@@ -103149,7 +104415,7 @@ async fn call_send_message_tool_locally(
     sender_token: Option<&str>,
 ) -> CliResult<serde_json::Value> {
     let ctx = McpContext::new(
-        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE),
+        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?,
         1,
     );
     let payload = mcp_agent_mail_tools::messaging::send_message(
@@ -103186,7 +104452,7 @@ async fn call_reply_message_tool_locally(
     sender_token: Option<&str>,
 ) -> CliResult<serde_json::Value> {
     let ctx = McpContext::new(
-        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE),
+        mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?,
         1,
     );
     let payload = mcp_agent_mail_tools::messaging::reply_message(
@@ -103618,7 +104884,7 @@ async fn handle_products_async(action: ProductsCommand) -> CliResult<()> {
     let bearer_token = local_server_bearer_token(&config);
     let bearer = bearer_token.as_deref();
 
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let canonical_read_pool;
     let live_pool;
     let pool = match classify_products_pool_mode(&action) {
@@ -104995,7 +106261,7 @@ async fn apply_agent_start_fix(report: &AgentStartReport) -> CliResult<AgentStar
 
     reject_local_registration_if_proof_gate_enabled("agent-start --fix")?;
     let ctx = context::AsyncCliContext::open()?;
-    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
+    let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
     let project = resolve_project_async(&cx, &ctx.pool, &report.project.key).await?;
     let project_id = project.id.unwrap_or(0);
     let agent = outcome_to_result(
@@ -108364,6 +109630,23 @@ fn clap_parses_self_update_version() {
         }
         _ => panic!("expected SelfUpdate"),
     }
+}
+
+#[test]
+fn fork_self_update_refuses_all_replacement_modes() {
+    for (force, version) in [
+        (false, None),
+        (true, None),
+        (false, Some("0.3.41".to_string())),
+    ] {
+        let error = handle_self_update_full(force, version)
+            .expect_err("fork binaries require a reviewed pinned source build");
+        assert!(error.to_string().contains(PINNED_FORK_UPDATE_REFUSAL));
+    }
+    assert!(matches!(
+        check_for_update(),
+        UpdateCheckResult::CheckFailed { reason } if reason == PINNED_FORK_UPDATE_REFUSAL
+    ));
 }
 
 #[test]

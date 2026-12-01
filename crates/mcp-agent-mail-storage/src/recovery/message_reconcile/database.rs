@@ -19,7 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::queries::{
     MessagePruneReport, capture_message_prune_candidate, list_prunable_message_ids,
@@ -1775,8 +1777,11 @@ fn prune_retention_candidate(
     report: &mut ArchivePruneReport,
     stop: &AtomicBool,
 ) -> Result<PruneAttempt, String> {
-    let candidate = outcome(block_on(capture_message_prune_candidate(cx, pool, id)))?
-        .ok_or("retention source is missing, oversized or incomplete")?;
+    let candidate = outcome(poll_on_cx(
+        cx,
+        capture_message_prune_candidate(cx, pool, id),
+    ))?
+    .ok_or("retention source is missing, oversized or incomplete")?;
     let prepared = source::prepare_source_rows(id, candidate.source_rows())?;
     match payload_admission(report.payload_bytes, prepared.payload_bytes) {
         PayloadAdmission::NextBatch => return Ok(PruneAttempt::NextBatch),
@@ -1818,13 +1823,16 @@ fn prune_retention_candidate(
                 if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
                     return Ok(PruneAttempt::Interrupted);
                 }
-                let pruned = outcome(block_on(prune_verified_settled_messages(
+                let pruned = outcome(poll_on_cx(
                     cx,
-                    pool,
-                    older_than_us,
-                    1,
-                    std::slice::from_ref(&candidate),
-                )))
+                    prune_verified_settled_messages(
+                        cx,
+                        pool,
+                        older_than_us,
+                        1,
+                        std::slice::from_ref(&candidate),
+                    ),
+                ))
                 .map_err(super::invalid)?;
                 Ok(PruneAttempt::Pruned(pruned))
             },
@@ -1866,7 +1874,7 @@ pub fn prune_archived_message_batch(
         .ok_or("archive-verified retention deferred: recovery promotion or admission contention")?;
     validate_pool_binding(pool, config)?;
     {
-        let conn = outcome(block_on(pool.acquire(cx)))?;
+        let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
         let rows = conn
             .query_sync("PRAGMA query_only", &[])
             .map_err(source_error)?;
@@ -1881,14 +1889,17 @@ pub fn prune_archived_message_batch(
             ..Default::default()
         };
     }
-    let page = outcome(block_on(list_prunable_message_ids(
+    let page = outcome(poll_on_cx(
         cx,
-        pool,
-        older_than_us,
-        cursor.after,
-        cursor.ceiling,
-        mcp_agent_mail_db::queries::MESSAGE_PRUNE_MAX_CANDIDATES,
-    )))?;
+        list_prunable_message_ids(
+            cx,
+            pool,
+            older_than_us,
+            cursor.after,
+            cursor.ceiling,
+            mcp_agent_mail_db::queries::MESSAGE_PRUNE_MAX_CANDIDATES,
+        ),
+    ))?;
     cursor.ceiling = Some(page.ceiling);
     let mut completed_page = true;
     for id in page.ids {

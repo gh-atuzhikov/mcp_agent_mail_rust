@@ -177,7 +177,14 @@ fn exact_reservation_artifact_for_generation(
         && let Some(generation) = current_generation.filter(|value| is_hex_token(value))
     {
         let path = reservations_dir.join(reservation_artifact_filename(Some(generation), id));
-        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_file()) {
+        if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_file())
+            // Case-insensitive filesystems may resolve another generation's
+            // spelling. Verify the actual final entry name without scanning
+            // unrelated archive history; misses keep the existing fallback.
+            && path
+                .canonicalize()
+                .is_ok_and(|canonical| canonical.file_name() == path.file_name())
+        {
             return Some(path);
         }
     }
@@ -434,6 +441,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn exact_lookup_does_not_borrow_another_generations_case_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let stamped = dir.path().join("id-5-gaabb.json");
+        std::fs::write(&stamped, b"{}").unwrap();
+        assert_eq!(
+            find_reservation_artifact_for_generation(dir.path(), 5, Some("aabb")),
+            Some(stamped)
+        );
+        assert_eq!(
+            find_reservation_artifact_for_generation(dir.path(), 5, Some("AABB")),
+            None
+        );
+        let legacy = dir.path().join("id-5.json");
+        std::fs::write(&legacy, b"{}").unwrap();
+        assert_eq!(
+            find_reservation_artifact_for_generation(dir.path(), 5, Some("AABB")),
+            Some(legacy)
+        );
     }
 
     #[test]

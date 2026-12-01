@@ -6425,6 +6425,20 @@ fn same_agent_incarnation(expected: &AgentRow, current: &AgentRow) -> bool {
         && expected.inception_ts == current.inception_ts
 }
 
+fn same_agent_registration_authority(expected: &AgentRow, current: &AgentRow) -> bool {
+    same_agent_incarnation(expected, current)
+        && match (
+            expected.registration_token.as_deref(),
+            current.registration_token.as_deref(),
+        ) {
+            (Some(expected), Some(current)) => {
+                mcp_agent_mail_core::setup::constant_time_str_eq(expected, current)
+            }
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 fn changed_session_incarnation() -> DbError {
     DbError::invalid(
         "session_identity_mismatch",
@@ -6504,7 +6518,7 @@ pub async fn register_agent_guarded(
                 if let Some(expected) = expected_identity
                     && !existing
                         .as_ref()
-                        .is_some_and(|current| same_agent_incarnation(expected, current))
+                        .is_some_and(|current| same_agent_registration_authority(expected, current))
                 {
                     rollback_tx(cx, &tracked).await;
                     return Outcome::Err(changed_session_incarnation());
@@ -6710,7 +6724,7 @@ pub async fn update_agent_registration_token_guarded(
         if !rows
             .first()
             .map(decode_agent_row_indexed)
-            .is_some_and(|current| same_agent_incarnation(expected, &current))
+            .is_some_and(|current| same_agent_registration_authority(expected, &current))
         {
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(changed_session_incarnation());
@@ -12885,9 +12899,8 @@ fn read_and_archive_inbox_delivery_events(
     // Cleanup releases only the reader's savepoint even after cancellation;
     // a cancelled observation must not publish a cursor or a partial page.
     let checked = crate::sync::inbox::CancellableRead::new(conn, cx);
-    let result = crate::sync::inbox_delivery_events_from_conn(
-        &checked, project_id, agent_id, after, limit,
-    );
+    let result =
+        crate::sync::inbox_delivery_events_from_conn(&checked, project_id, agent_id, after, limit);
     match checked.finish(result) {
         Outcome::Ok(page) => {
             if let Err(error) = archive_issued_delivery_cursor(pool, page.tail_cursor) {
@@ -23925,7 +23938,11 @@ mod tests {
             }
         }
         impl crate::pool::SyncQuery for Interrupt<'_> {
-            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>, SqlError> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> std::result::Result<Vec<SqlRow>, SqlError> {
                 if self.cx.is_cancel_requested() {
                     self.queries_after_cancel
                         .set(self.queries_after_cancel.get() + 1);
@@ -23935,7 +23952,7 @@ mod tests {
                 Ok(rows)
             }
 
-            fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+            fn execute_raw(&self, sql: &str) -> std::result::Result<(), SqlError> {
                 if self.cx.is_cancel_requested() && sql == "RELEASE SAVEPOINT am_inbox_read" {
                     self.releases_after_cancel
                         .set(self.releases_after_cancel.get() + 1);
@@ -23988,10 +24005,9 @@ mod tests {
             )
             .unwrap();
         }
-        conn.execute_raw("COMMIT; PRAGMA query_only = ON")
-            .unwrap();
+        conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
         let limit = usize::try_from(message_count).unwrap();
-        let expected = crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 1, Some(0), limit)
+        let expected = crate::sync::inbox_delivery_events_from_conn(&**conn, 1, 1, Some(0), limit)
             .expect("complete real database control");
         assert_eq!(expected.events.len(), limit);
         assert!(!expected.has_more);
@@ -24074,7 +24090,14 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
         let retry = runtime
-            .block_on(fetch_inbox_delivery_events(&cx, &pool, 1, 1, Some(0), limit))
+            .block_on(fetch_inbox_delivery_events(
+                &cx,
+                &pool,
+                1,
+                1,
+                Some(0),
+                limit,
+            ))
             .into_result()
             .expect("a fresh request resumes the same complete delivery page");
         assert_eq!(retry, expected);
@@ -26971,6 +26994,91 @@ mod tests {
             Outcome::Panicked(payload) => std::panic::resume_unwind(Box::new(payload)),
         }
         (cx, pool, dir)
+    }
+
+    #[test]
+    fn registration_cannot_reuse_a_credential_after_concurrent_rotation() {
+        let (cx, pool, _dir) = setup_test_pool("registration-stale-credential.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("registration runtime");
+        runtime.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/registration-stale-credential")
+                .await
+                .into_result()
+                .unwrap();
+            let agent = register_agent(
+                &cx,
+                &pool,
+                project.id.unwrap(),
+                "BlueLake",
+                "codex-cli",
+                "gpt-5",
+                Some("original profile"),
+                Some("file"),
+                None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            update_agent_registration_token(&cx, &pool, agent.id.unwrap(), "old-token")
+                .await
+                .into_result()
+                .unwrap();
+            let authorized = get_agent_by_id_fresh(&cx, &pool, agent.id.unwrap())
+                .await
+                .into_result()
+                .unwrap();
+            let rotated = compare_and_swap_agent_registration_token(
+                &cx,
+                &pool,
+                authorized.project_id,
+                authorized.id.unwrap(),
+                &authorized.name,
+                "old-token",
+                Some("new-token"),
+            )
+            .await
+            .into_result()
+            .unwrap()
+            .unwrap();
+
+            assert!(matches!(
+                register_agent_guarded(
+                    &cx,
+                    &pool,
+                    authorized.project_id,
+                    &authorized.name,
+                    "attacker",
+                    "attacker",
+                    Some("unauthorized profile"),
+                    None,
+                    None,
+                    Some(&authorized),
+                )
+                .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "session_identity_mismatch",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                update_agent_registration_token_guarded(&cx, &pool, &authorized, "stolen-token")
+                    .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "session_identity_mismatch",
+                    ..
+                })
+            ));
+            let current = get_agent_by_id_fresh(&cx, &pool, authorized.id.unwrap())
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(current).unwrap(),
+                serde_json::to_value(rotated).unwrap()
+            );
+        });
     }
 
     #[test]
@@ -31286,7 +31394,7 @@ mod tests {
     }
 
     /// br-v0ucm: while any concurrent transaction is active FrankenSQLite
-    /// refuses every checkpoint, so an over-limit WAL is only reset if new
+    /// cannot fully checkpoint, so an over-limit WAL is only reset if new
     /// transactions are held off until the in-flight one finishes.
     #[test]
     fn over_limit_wal_reset_waits_for_the_in_flight_transaction() {
@@ -31342,9 +31450,17 @@ mod tests {
             .query_sync("PRAGMA wal_checkpoint(PASSIVE);", &[])
             .expect("passive checkpoint");
         let progress = wal_checkpoint_progress(&rows).expect("checkpoint tuple");
+        // fsqlite-core 0.5.1 (bd-s4lco) follows SQLite's PASSIVE contract:
+        // blocked readers do not set busy, but still prevent publication.
         assert_eq!(
-            progress.busy, 1,
-            "the engine refuses checkpoints while a concurrent transaction is active: {progress:?}"
+            progress.busy, 0,
+            "PASSIVE does not report SQLITE_BUSY for an active transaction: {progress:?}"
+        );
+        assert_eq!(progress.checkpointed, 0);
+        assert!(progress.log > 0);
+        assert!(
+            !progress.fully_published(),
+            "incomplete PASSIVE is not publication: {progress:?}"
         );
         assert!(
             wal_exceeds_journal_size_limit(&conn, progress.log),
@@ -32873,13 +32989,28 @@ mod tests {
                 "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state",
             ).unwrap();
             drop(conn);
-            assert_eq!(
-                mark_all_messages_read_in_project(&cx, &pool, 1, 2)
-                    .await.into_result().unwrap(),
-                1,
-                "a genuinely absent shared schema still permits direct-only reads"
+            // This pool was fully migrated and checkpointed. Renaming every
+            // shared object damages its installed authority; it does not make
+            // this a legacy mailbox whose durable publication may omit a lane.
+            let outcome = mark_all_messages_read_in_project(&cx, &pool, 1, 2).await;
+            assert!(
+                matches!(outcome, Outcome::Err(DbError::Internal(ref message))
+                    if message.contains("bulk receipt snapshot")
+                        && message.contains("recovery completeness is not confirmed")),
+                "missing shared receipts must refuse publication: {outcome:?}"
+            );
+            assert!(
+                crate::recovery_state::read_revision_witness(pool.storage_root())
+                    .unwrap()
+                    .is_none(),
+                "incomplete publication must leave the recovery revision unsealed"
             );
             let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn.query_sync("SELECT read_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2", &[]).unwrap();
+            assert!(
+                rows[0].get_named::<Option<i64>>("read_ts").unwrap().is_some(),
+                "the direct database write precedes the refused archive publication"
+            );
             conn.execute_raw("UPDATE message_recipients SET read_ts = NULL WHERE message_id = 1 AND agent_id = 2;").unwrap();
             conn.execute_sync(
                 crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,

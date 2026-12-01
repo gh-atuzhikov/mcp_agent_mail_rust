@@ -40,10 +40,19 @@ where
     let db_path = format!("/tmp/validation-error-parity-{env_suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/validation-error-storage-{env_suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
     with_process_env_overrides_for_test(
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", projects_root.to_str().unwrap()),
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+            ("MESSAGING_SESSION_IDENTITY", "true"),
+            ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true"),
         ],
         || {
             Config::reset_cached();
@@ -83,6 +92,7 @@ async fn setup_project_and_agent(ctx: &McpContext, project_key: &str, agent: &st
         None,
         None,
         None,
+        None,
     )
     .await
     .expect("register_agent");
@@ -103,10 +113,10 @@ async fn setup_project_and_agent(ctx: &McpContext, project_key: &str, agent: &st
 #[test]
 fn test_invalid_timestamp_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/inv_ts-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("inv_ts-{}", unique_suffix()));
         eprintln!("Testing validation: input=invalid since_ts...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = fetch_inbox(
@@ -178,10 +188,10 @@ fn test_invalid_timestamp_message() {
 #[test]
 fn test_invalid_thread_id_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/inv_tid-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("inv_tid-{}", unique_suffix()));
         eprintln!("Testing validation: input=invalid thread_id...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = send_message(
@@ -255,9 +265,9 @@ fn test_invalid_thread_id_message() {
 #[test]
 fn test_numeric_thread_id_reserved_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/inv_tid_numeric-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("inv_tid_numeric-{}", unique_suffix()));
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = send_message(
@@ -308,10 +318,10 @@ fn test_numeric_thread_id_reserved_message() {
 #[test]
 fn test_empty_program_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/empty_prog-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("empty_prog-{}", unique_suffix()));
         eprintln!("Testing validation: input=empty program...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -322,6 +332,7 @@ fn test_empty_program_message() {
             "   ".to_string(), // whitespace-only
             "gpt-5".to_string(),
             Some("BlueLake".to_string()),
+            None,
             None,
             None,
             None,
@@ -357,10 +368,10 @@ fn test_empty_program_message() {
 #[test]
 fn test_empty_model_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/empty_model-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("empty_model-{}", unique_suffix()));
         eprintln!("Testing validation: input=empty model...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -371,6 +382,7 @@ fn test_empty_model_message() {
             "codex-cli".to_string(),
             "  ".to_string(), // whitespace-only
             Some("BlueLake".to_string()),
+            None,
             None,
             None,
             None,
@@ -406,10 +418,10 @@ fn test_empty_model_message() {
 #[test]
 fn test_invalid_limit_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/inv_limit-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("inv_limit-{}", unique_suffix()));
         eprintln!("Testing validation: input=invalid limit...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = fetch_inbox(
@@ -459,10 +471,10 @@ fn test_invalid_limit_message() {
 #[test]
 fn test_invalid_limit_negative() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/inv_limit_neg-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("inv_limit_neg-{}", unique_suffix()));
         eprintln!("Testing validation: input=negative limit...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = fetch_inbox(
@@ -500,10 +512,10 @@ fn test_invalid_limit_negative() {
 #[test]
 fn test_limit_capped_at_1000() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/limit_cap-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("limit_cap-{}", unique_suffix()));
         eprintln!("Testing validation: input=limit > 1000 caps...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         // Should succeed (capped at 1000, not error)
@@ -539,10 +551,10 @@ fn test_limit_capped_at_1000() {
 #[test]
 fn test_subject_truncation_at_200() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/subj_trunc-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("subj_trunc-{}", unique_suffix()));
         eprintln!("Testing validation: input=subject > 200 chars...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
         setup_project_and_agent(&ctx, &project_key, "RedStone").await;
 
@@ -589,10 +601,10 @@ fn test_subject_truncation_at_200() {
 #[test]
 fn test_subject_exactly_200_not_truncated() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/subj_200-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("subj_200-{}", unique_suffix()));
         eprintln!("Testing validation: input=subject exactly 200 chars...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
         setup_project_and_agent(&ctx, &project_key, "RedStone").await;
 
@@ -638,10 +650,10 @@ fn test_subject_exactly_200_not_truncated() {
 #[test]
 fn test_empty_paths_validation_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/empty_paths-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("empty_paths-{}", unique_suffix()));
         eprintln!("Testing validation: input=empty paths array...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = file_reservation_paths(
@@ -681,10 +693,10 @@ fn test_empty_paths_validation_message() {
 #[test]
 fn test_invalid_reservation_glob_validation_message() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/invalid_res_glob-{}", unique_suffix());
+        let project_key = crate::project_fixture(&format!("invalid_res_glob-{}", unique_suffix()));
         eprintln!("Testing validation: input=invalid reservation glob...");
 
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = file_reservation_paths(

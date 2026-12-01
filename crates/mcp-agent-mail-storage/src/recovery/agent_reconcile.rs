@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use git2::{ErrorCode, ObjectType, Oid, Repository, Tree};
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbConn, DbError, DbPool, corruption_circuit_breaker};
@@ -201,7 +203,7 @@ fn select_ids(
         };
     }
     durability::seed_retries(config, cursor);
-    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
     // Discovery gates both the roster and retries. Quarantine a failed reader
     // without catching publication or replacing the retry queue's lifetime lock.
     // Its scan hints remain local until every query and decode has succeeded.
@@ -284,7 +286,7 @@ fn timestamp(value: i64) -> Result<String, String> {
 }
 
 fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<AgentSource, Failure> {
-    let conn = outcome(block_on(pool.acquire(cx))).map_err(Failure::transient)?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx))).map_err(Failure::transient)?;
     let result = read_source_connection(&conn, id);
     if result.as_ref().is_err_and(|error| error.transient) {
         // A failed pager must not be returned to the worker's single idle
@@ -609,7 +611,7 @@ fn reconcile_agent(
     let checkout = pool.acquire(cx);
     #[cfg(test)]
     let checkout = tests::observe_checkout_pending(checkout);
-    let conn = outcome(block_on(checkout)).map_err(Failure::transient)?;
+    let conn = outcome(poll_on_cx(cx, checkout)).map_err(Failure::transient)?;
     // A complete observation is revalidated after checkout, including any wait.
     // It never authorizes publication: a failed observation is dropped before
     // the guarded path rereads both source and archive below.
@@ -935,6 +937,7 @@ pub fn reconcile_agent_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mcp_agent_mail_db::sqlmodel_core::Value as SqlValue;
 
     #[test]
     fn agent_enable_override_defaults_on_and_invalid_values_fail_disabled() {
@@ -1154,12 +1157,18 @@ mod tests {
             .unwrap();
             let cx = Cx::for_testing();
             let conn = outcome(block_on(pool.acquire(&cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', '/project', 1)").unwrap();
+            conn.execute_sync("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', ?, 1)", &[SqlValue::Text(project_key(&config, "project"))]).unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts, registration_token) \
                 VALUES(101, 101, 'BlueLake', 'test', 'test', 'coordination', 1000000, 2000000, 'never-archive-this-secret')").unwrap();
             drop(conn);
             test(&cx, &pool, &config, temp.path());
         });
+    }
+
+    pub(super) fn project_key(config: &Config, label: &str) -> String {
+        let path = config.storage_root.parent().unwrap().join(label);
+        fs::create_dir_all(&path).unwrap();
+        path.canonicalize().unwrap().to_str().unwrap().to_string()
     }
 
     fn reconcile(cx: &Cx, pool: &DbPool, config: &Config) -> AgentReconcileReport {
@@ -1198,7 +1207,11 @@ mod tests {
     fn agent_source_point_lookup_preserves_projection_with_unrelated_roster() {
         with_mailbox(|cx, pool, config, _| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', '/other', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', ?, 1)",
+                &[SqlValue::Text(project_key(config, "other"))],
+            )
+            .unwrap();
             // The same name in another project does not make this identity
             // ambiguous, and its independent tombstone must not leak across.
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(102, 102, 'BlueLake', 'other', 'other', 3000000, 4000000)").unwrap();
@@ -1238,7 +1251,7 @@ mod tests {
             assert_eq!(source.project_id, 101);
             assert_eq!(source.project_created_at, 1);
             assert_eq!(source.project_slug, "project");
-            assert_eq!(source.project_key, "/project");
+            assert_eq!(source.project_key, project_key(config, "project"));
             assert_eq!(
                 source.profile,
                 json!({
@@ -1286,7 +1299,11 @@ mod tests {
     fn agent_source_point_lookup_preserves_ambiguity_lifecycle_and_byte_bounds() {
         with_mailbox(|cx, pool, config, _| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', '/other', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', ?, 1)",
+                &[SqlValue::Text(project_key(config, "other"))],
+            )
+            .unwrap();
             // Model legacy/recovered authority without the newer NOCASE
             // uniqueness guard. Recovery must independently reject ambiguity,
             // even when that schema protection is absent.
@@ -1327,12 +1344,23 @@ mod tests {
                     .detail
                     .contains("must be absolute")
             );
-            conn.execute_raw("UPDATE projects SET human_key = '/project' WHERE id = 101")
-                .unwrap();
+            let key = project_key(config, "project");
+            conn.execute_sync(
+                "UPDATE projects SET human_key = ? WHERE id = 101",
+                &[SqlValue::Text(key.clone())],
+            )
+            .unwrap();
 
             conn.execute_raw("UPDATE agents SET program = 'pi', model = '模型', task_description = 'λ' WHERE id = 101").unwrap();
             let fields = [
-                "BlueLake", "pi", "模型", "λ", "auto", "auto", "project", "/project",
+                "BlueLake",
+                "pi",
+                "模型",
+                "λ",
+                "auto",
+                "auto",
+                "project",
+                key.as_str(),
             ];
             let raw_bytes = fields.into_iter().map(str::len).sum::<usize>();
             assert_eq!(
@@ -1832,7 +1860,7 @@ mod tests {
             let project = read_artifact(&config.storage_root.join("projects/project/project.json"))
                 .unwrap()
                 .unwrap();
-            assert_eq!(project.value["human_key"], "/project");
+            assert_eq!(project.value["human_key"], project_key(config, "project"));
         });
     }
 
@@ -2646,7 +2674,11 @@ mod tests {
             crate::write_json(&profile_path(config), &profile, true).unwrap();
             let before = fs::read(profile_path(config)).unwrap();
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', '/other', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', ?, 1)",
+                &[SqlValue::Text(project_key(config, "other"))],
+            )
+            .unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(102, 102, 'GreenStone', 'test', 'test', 1000000, 2000000)").unwrap();
             drop(conn);
             outcome(block_on(mcp_agent_mail_db::queries::set_agent_retired_at(
@@ -2858,7 +2890,11 @@ mod tests {
             assert_eq!(reconcile(cx, pool, config).repaired, 1);
             let before = fs::read(profile_path(config)).unwrap();
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', '/other', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(102, 'other', ?, 1)",
+                &[SqlValue::Text(project_key(config, "other"))],
+            )
+            .unwrap();
             for id in 102..182 {
                 conn.execute_sync(
                     "INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES(?, 102, ?, 'test', 'test', '', 1000000, 2000000)",
@@ -3643,7 +3679,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             if seed {
                 let conn = outcome(block_on(pool.acquire(&cx))).unwrap();
-                conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', '/project', 1)").unwrap();
+                conn.execute_sync("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', ?, 1)", &[SqlValue::Text(project_key(&config, "project"))]).unwrap();
                 conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts, registration_token) VALUES(101, 101, 'BlueLake', 'test', 'test', 'coordination', 1000000, 2000000, 'never-archive-this-secret')").unwrap();
                 drop(conn);
                 install_deregistration_conflict(&cx, &pool, &config);

@@ -36,6 +36,14 @@ for cmd in curl python3; do
     fi
 done
 
+FIXTURE_BEARER="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+FIXTURE_OPERATOR="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+if [ "${FIXTURE_OPERATOR}" = "${FIXTURE_BEARER}" ]; then
+    e2e_fail "fixture operator and agent credentials must differ"
+    exit 1
+fi
+AUTHZ="Authorization: Bearer ${FIXTURE_BEARER}"
+
 e2e_fatal() {
     local msg="$1"
     e2e_fail "${msg}"
@@ -90,23 +98,29 @@ http_request() {
         -X "${method}"
         "${url}"
     )
+    local h safe_header safe_headers=""
     for h in "$@"; do
         args+=(-H "$h")
+        safe_header="$h"
+        case "${h}" in
+            Authorization:*|Mcp-Session-Id:*) safe_header="${h%%:*}: <redacted>" ;;
+        esac
+        printf -v safe_headers '%s%q ' "${safe_headers}" "${safe_header}"
     done
 
     # Save a human-readable curl invocation (no secrets embedded).
-    e2e_save_artifact "${case_id}_curl_args.txt" "$(printf "curl -X %q %q %s\n" "${method}" "${url}" "$(printf "%q " "$@")")"
-    printf "curl -X %q %q %s\n" "${method}" "${url}" "$(printf "%q " "$@")" > "${case_curl_args_file}"
+    e2e_save_artifact "${case_id}_curl_args.txt" "$(printf "curl -X %q %q %s\n" "${method}" "${url}" "${safe_headers}")"
+    printf "curl -X %q %q %s\n" "${method}" "${url}" "${safe_headers}" > "${case_curl_args_file}"
 
     set +e
-    local start_ns end_ns elapsed_ms
-    start_ns="$(date +%s%N)"
+    local start_ms end_ms elapsed_ms
+    start_ms="$(_e2e_now_ms)"
     local status
     status="$(curl "${args[@]}" 2>"${case_curl_stderr_file}")"
     local rc=$?
     set -e
-    end_ns="$(date +%s%N)"
-    elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+    end_ms="$(_e2e_now_ms)"
+    elapsed_ms=$(( end_ms - start_ms ))
 
     echo "${status}" > "${case_status_file}"
     echo "${elapsed_ms}" > "${case_timing_file}"
@@ -156,6 +170,23 @@ http_post_json() {
     status="$(cat "${status_file}" 2>/dev/null || echo "")"
     if [ -z "${status}" ] || [ "${status}" = "000" ]; then
         e2e_fatal "${case_id}: curl failed (status=${status:-missing})"
+    fi
+}
+
+assert_tool_call_succeeded() {
+    local case_id="$1"
+    if python3 - "${E2E_ARTIFACT_DIR}/${case_id}_body.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as response:
+    payload = json.load(response)
+result = payload.get("result")
+raise SystemExit(0 if "error" not in payload and isinstance(result, dict)
+                 and not result.get("isError", False) else 1)
+PY
+    then
+        e2e_pass "${case_id} tool result succeeded"
+    else
+        e2e_fatal "${case_id} did not return a successful tool result"
     fi
 }
 
@@ -510,20 +541,28 @@ start_server() {
         "STORAGE_ROOT=${storage_root}"
         "HTTP_HOST=127.0.0.1"
         "HTTP_PORT=${port}"
-        "HTTP_RBAC_ENABLED=0"
+        "HTTP_RBAC_ENABLED=1"
         "HTTP_RATE_LIMIT_ENABLED=0"
         "HTTP_JWT_ENABLED=0"
+        "HTTP_CORS_ENABLED=0"
+        "HTTP_CORS_ORIGINS="
         "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0"
-        "HTTP_BEARER_TOKEN="
+        "HTTP_BEARER_TOKEN=${FIXTURE_BEARER}"
+        "HTTP_OPERATOR_BEARER_TOKEN=${FIXTURE_OPERATOR}"
+        "PROJECT_ALLOWED_ROOTS="
+        "AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1"
     )
     local override
     for override in "${env_overrides[@]}"; do
         cmd_parts+=("${override}")
     done
-    cmd_parts+=("${bin}" serve --host 127.0.0.1 --port "${port}")
+    cmd_parts+=("${bin}" serve --host 127.0.0.1 --port "${port}" --no-tui)
     local server_cmd=""
     local part
     for part in "${cmd_parts[@]}"; do
+        case "${part}" in
+            HTTP_BEARER_TOKEN=*|HTTP_OPERATOR_BEARER_TOKEN=*) part="${part%%=*}=<redacted>" ;;
+        esac
         printf -v server_cmd '%s %q' "${server_cmd}" "${part}"
     done
     server_cmd="${server_cmd# }"
@@ -535,20 +574,26 @@ start_server() {
         export HTTP_PORT="${port}"
 
         # Conservative defaults; suite cases override as needed.
-        export HTTP_RBAC_ENABLED="0"
+        export HTTP_RBAC_ENABLED="1"
         export HTTP_RATE_LIMIT_ENABLED="0"
         export HTTP_JWT_ENABLED="0"
+        export HTTP_CORS_ENABLED="0"
+        export HTTP_CORS_ORIGINS=""
         export HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED="0"
         # Ensure the suite is hermetic even if the developer has a token in
         # ~/.mcp_agent_mail/.env (full_env_value() would otherwise pick it up).
-        export HTTP_BEARER_TOKEN=""
+        export HTTP_BEARER_TOKEN="${FIXTURE_BEARER}"
+        unset HTTP_BEARER_TOKEN_FILE
+        export HTTP_OPERATOR_BEARER_TOKEN="${FIXTURE_OPERATOR}"
+        export PROJECT_ALLOWED_ROOTS=""
+        export AM_ALLOW_EPHEMERAL_PROJECT_ROOTS="1"
 
         # Optional overrides passed as KEY=VALUE pairs in remaining args.
         for override in "${env_overrides[@]}"; do
             export "${override}"
         done
 
-        "${bin}" serve --host 127.0.0.1 --port "${port}"
+        "${bin}" serve --host 127.0.0.1 --port "${port}" --no-tui
     ) >"${server_log}" 2>&1 &
     local pid="$!"
     startup_write_start_artifacts "${label}" "${started_ms}" "${pid}" "${server_log}" "headless" "${server_cmd}"
@@ -607,6 +652,68 @@ run_subsuite() {
 BIN="$(e2e_ensure_binary "mcp-agent-mail" | tail -n 1)"
 AM_BIN="$(e2e_ensure_binary "am" | tail -n 1)"
 
+# Authentication is mandatory even for loopback development listeners.
+e2e_case_banner "Unauthenticated HTTP startup is rejected"
+WORK_NO_AUTH="$(e2e_mktemp "e2e_http_no_auth")"
+set +e
+HTTP_BEARER_TOKEN="" HTTP_JWT_ENABLED=0 \
+HTTP_OPERATOR_BEARER_TOKEN="${FIXTURE_OPERATOR}" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
+DATABASE_URL="sqlite:////${WORK_NO_AUTH}/db.sqlite3" \
+STORAGE_ROOT="${WORK_NO_AUTH}/archive" \
+    python3 - "${BIN}" "$(pick_port)" <<'PY' \
+    >"${E2E_ARTIFACT_DIR}/unauthenticated_startup.log" 2>&1
+import os, subprocess, sys
+env = dict(os.environ)
+env.pop("HTTP_BEARER_TOKEN_FILE", None)
+try:
+    result = subprocess.run([sys.argv[1], "serve", "--host", "127.0.0.1", "--port",
+                             sys.argv[2], "--no-tui"], env=env, timeout=10)
+except subprocess.TimeoutExpired:
+    raise SystemExit("unauthenticated startup did not reject within the negative probe bound")
+raise SystemExit(result.returncode)
+PY
+NO_AUTH_RC=$?
+set -e
+if [ "${NO_AUTH_RC}" -ne 0 ]; then
+    e2e_pass "unauthenticated HTTP startup exits nonzero"
+else
+    e2e_fatal "unauthenticated HTTP startup unexpectedly succeeded"
+fi
+e2e_assert_contains "startup rejection explains missing HTTP authority" \
+    "$(cat "${E2E_ARTIFACT_DIR}/unauthenticated_startup.log")" \
+    "HTTP requires HTTP_BEARER_TOKEN or JWT authentication"
+
+e2e_case_banner "Authenticated HTTP startup rejects wildcard CORS"
+WORK_WILDCARD="$(e2e_mktemp "e2e_http_wildcard")"
+set +e
+HTTP_BEARER_TOKEN="${FIXTURE_BEARER}" HTTP_JWT_ENABLED=0 HTTP_RBAC_ENABLED=1 \
+HTTP_OPERATOR_BEARER_TOKEN="${FIXTURE_OPERATOR}" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
+HTTP_CORS_ENABLED=1 HTTP_CORS_ORIGINS='*' \
+DATABASE_URL="sqlite:////${WORK_WILDCARD}/db.sqlite3" \
+STORAGE_ROOT="${WORK_WILDCARD}/archive" \
+    python3 - "${BIN}" "$(pick_port)" <<'PY' \
+    >"${E2E_ARTIFACT_DIR}/wildcard_startup.log" 2>&1
+import os, subprocess, sys
+env = dict(os.environ)
+env.pop("HTTP_BEARER_TOKEN_FILE", None)
+try:
+    result = subprocess.run([sys.argv[1], "serve", "--host", "127.0.0.1", "--port",
+                             sys.argv[2], "--no-tui"], env=env, timeout=10)
+except subprocess.TimeoutExpired:
+    raise SystemExit("wildcard startup did not reject within the negative probe bound")
+raise SystemExit(result.returncode)
+PY
+WILDCARD_RC=$?
+set -e
+if [ "${WILDCARD_RC}" -ne 0 ]; then
+    e2e_pass "wildcard CORS startup exits nonzero"
+else
+    e2e_fatal "wildcard CORS startup unexpectedly succeeded"
+fi
+e2e_assert_contains "startup rejection identifies wildcard CORS" \
+    "$(cat "${E2E_ARTIFACT_DIR}/wildcard_startup.log")" \
+    "HTTP_CORS_ORIGINS requires explicit origins, not a wildcard"
+
 # ---------------------------------------------------------------------------
 # Run 1: health + bearer auth + OPTIONS bypass + CORS + well-known
 # ---------------------------------------------------------------------------
@@ -618,14 +725,14 @@ DB1="${WORK1}/db.sqlite3"
 STORAGE1="${WORK1}/storage_root"
 PORT1="$(pick_port)"
 
-TOKEN="e2e-token"
+TOKEN="${FIXTURE_BEARER}"
 URL_BASE="http://127.0.0.1:${PORT1}"
 API_URL="${URL_BASE}/api/"
 
 PID1="$(start_server "run1" "${PORT1}" "${DB1}" "${STORAGE1}" "${BIN}" \
     "HTTP_BEARER_TOKEN=${TOKEN}" \
     "HTTP_CORS_ENABLED=1" \
-    "HTTP_CORS_ORIGINS=*" \
+    "HTTP_CORS_ORIGINS=https://example.test" \
     "HTTP_CORS_ALLOW_CREDENTIALS=0" \
     "HTTP_CORS_ALLOW_METHODS=GET,POST,OPTIONS" \
     "HTTP_CORS_ALLOW_HEADERS=Content-Type,Authorization" \
@@ -669,6 +776,17 @@ else
     e2e_fail "expected 200 or 204 (got ${S_OPT})"
 fi
 e2e_assert_contains "has access-control-allow-origin" "$(cat "${E2E_ARTIFACT_DIR}/run1_options_api_headers.txt" 2>/dev/null || true)" "access-control-allow-origin"
+OPTIONS_ORIGIN="$(python3 - "${E2E_ARTIFACT_DIR}/run1_options_api_headers.txt" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8") as headers:
+    for line in headers:
+        name, _, value = line.partition(":")
+        if name.lower() == "access-control-allow-origin":
+            print(value.strip())
+            break
+PY
+)"
+e2e_assert_eq "OPTIONS allows only the reviewed origin" "https://example.test" "${OPTIONS_ORIGIN}"
 
 e2e_case_banner "POST /api/ without Authorization returns 401"
 PAYLOAD_HC="$(jsonrpc_tools_call_payload "health_check" "{}")"
@@ -734,7 +852,7 @@ e2e_banner "Run 3: tool filtering (baseline/minimal/custom)"
 run_tools_list() {
     local case_id="$1"
     local api_url="$2"
-    http_post_json "${case_id}" "${api_url}" '{"jsonrpc":"2.0","method":"tools/list","id":1,"params":{}}'
+    http_post_json "${case_id}" "${api_url}" '{"jsonrpc":"2.0","method":"tools/list","id":1,"params":{}}' "${AUTHZ}"
     e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/${case_id}_status.txt")"
 }
 
@@ -784,7 +902,7 @@ fi
 
 e2e_case_banner "resource://tooling/directory reflects filtered set (minimal)"
 PAYLOAD_DIR="$(jsonrpc_resources_read_payload "resource://tooling/directory")"
-http_post_json "run3_min_tooling_dir" "${URL3B}" "${PAYLOAD_DIR}"
+http_post_json "run3_min_tooling_dir" "${URL3B}" "${PAYLOAD_DIR}" "${AUTHZ}"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run3_min_tooling_dir_status.txt")"
 e2e_assert_contains "tooling directory returned" "$(cat "${E2E_ARTIFACT_DIR}/run3_min_tooling_dir_body.json" 2>/dev/null || true)" "\"contents\""
 
@@ -816,7 +934,7 @@ else
 fi
 
 PAYLOAD_DIR2="$(jsonrpc_resources_read_payload "resource://tooling/directory")"
-http_post_json "run3_custom_tooling_dir" "${URL3C}" "${PAYLOAD_DIR2}"
+http_post_json "run3_custom_tooling_dir" "${URL3C}" "${PAYLOAD_DIR2}" "${AUTHZ}"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run3_custom_tooling_dir_status.txt")"
 DIR_CUSTOM="$(extract_resource_text_from_read_response "${E2E_ARTIFACT_DIR}/run3_custom_tooling_dir_body.json")"
 e2e_save_artifact "run3_custom_tooling_directory.json" "${DIR_CUSTOM}"
@@ -841,11 +959,13 @@ DB4="${WORK4}/db.sqlite3"
 STORAGE4="${WORK4}/storage_root"
 PROJECT_DIR4="${WORK4}/proj"
 mkdir -p "${PROJECT_DIR4}"
+PROJECT_DIR4="$(cd "${PROJECT_DIR4}" && pwd -P)"
 PORT4="$(pick_port)"
 URL4="http://127.0.0.1:${PORT4}"
 API4="${URL4}/api/"
 
 PID4="$(start_server "run4" "${PORT4}" "${DB4}" "${STORAGE4}" "${BIN}" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_DIR4}" \
     "INSTRUMENTATION_ENABLED=1" \
     "INSTRUMENTATION_SLOW_QUERY_MS=0" \
     "LOG_JSON_ENABLED=0" \
@@ -855,7 +975,8 @@ wait_for_server_start_or_fail "run4" "${PID4}" "${PORT4}" "server run4 failed to
 
 e2e_case_banner "ensure_project triggers DB-backed tool call"
 PAYLOAD_EP="$(jsonrpc_tools_call_payload "ensure_project" "$(python3 -c "import json,sys; print(json.dumps({'human_key': sys.argv[1]}))" "${PROJECT_DIR4}")")"
-http_post_json "run4_ensure_project" "${API4}" "${PAYLOAD_EP}"
+http_post_json "run4_ensure_project" "${API4}" "${PAYLOAD_EP}" "${AUTHZ}"
+assert_tool_call_succeeded "run4_ensure_project"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run4_ensure_project_status.txt")"
 
 stop_server "${PID4}"
@@ -879,11 +1000,13 @@ DB5="${WORK5}/db.sqlite3"
 STORAGE5="${WORK5}/storage_root"
 PROJECT_DIR5="${WORK5}/proj"
 mkdir -p "${PROJECT_DIR5}"
+PROJECT_DIR5="$(cd "${PROJECT_DIR5}" && pwd -P)"
 PORT5="$(pick_port)"
 URL5="http://127.0.0.1:${PORT5}"
 API5="${URL5}/api/"
 
 PID5="$(start_server "run5" "${PORT5}" "${DB5}" "${STORAGE5}" "${BIN}" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_DIR5}" \
     "ACK_TTL_ENABLED=1" \
     "ACK_TTL_SECONDS=0" \
     "ACK_TTL_SCAN_INTERVAL_SECONDS=1" \
@@ -896,21 +1019,46 @@ PID5="$(start_server "run5" "${PORT5}" "${DB5}" "${STORAGE5}" "${BIN}" \
 trap 'stop_server "${PID5}" || true' EXIT
 wait_for_server_start_or_fail "run5" "${PID5}" "${PORT5}" "server run5 failed to start"
 
+e2e_case_banner "Initialize the sender's real HTTP MCP session"
+http_post_json "run5_initialize" "${API5}" \
+    '{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"http-ack-fixture","version":"1"}}}' \
+    "${AUTHZ}"
+assert_tool_call_succeeded "run5_initialize"
+e2e_assert_eq "initialize HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run5_initialize_status.txt")"
+SESSION5="$(python3 - "${E2E_ARTIFACT_DIR}/run5_initialize_headers.txt" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8") as headers:
+    for line in headers:
+        key, _, value = line.partition(":")
+        if key.lower() == "mcp-session-id":
+            print(value.strip())
+            break
+PY
+)"
+[ -n "${SESSION5}" ] || e2e_fatal "initialize did not return an MCP session"
+SESSION_HEADER5="Mcp-Session-Id: ${SESSION5}"
+http_post_json "run5_initialized" "${API5}" \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' "${AUTHZ}" "${SESSION_HEADER5}"
+e2e_assert_eq "initialized notification HTTP 202" "202" "$(cat "${E2E_ARTIFACT_DIR}/run5_initialized_status.txt")"
+
 e2e_case_banner "Create ack_required message"
 PAYLOAD_PROJ="$(jsonrpc_tools_call_payload "ensure_project" "$(python3 -c "import json,sys; print(json.dumps({'human_key': sys.argv[1]}))" "${PROJECT_DIR5}")")"
-http_post_json "run5_ensure_project" "${API5}" "${PAYLOAD_PROJ}"
+http_post_json "run5_ensure_project" "${API5}" "${PAYLOAD_PROJ}" "${AUTHZ}" "${SESSION_HEADER5}"
+assert_tool_call_succeeded "run5_ensure_project"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run5_ensure_project_status.txt")"
 PROJECT_JSON5="$(extract_tool_text_from_tools_call "${E2E_ARTIFACT_DIR}/run5_ensure_project_body.json")"
 PROJECT_SLUG5="$(json_get_field "${PROJECT_JSON5}" "slug")"
 e2e_save_artifact "run5_project.json" "${PROJECT_JSON5}"
 
 PAYLOAD_REG_SENDER="$(jsonrpc_tools_call_payload "register_agent" "$(python3 -c "import json,sys; print(json.dumps({'project_key': sys.argv[1], 'program':'e2e','model':'test','name':'BlueLake','task_description':'e2e'}))" "${PROJECT_DIR5}")")"
-http_post_json "run5_register_sender" "${API5}" "${PAYLOAD_REG_SENDER}"
+http_post_json "run5_register_sender" "${API5}" "${PAYLOAD_REG_SENDER}" "${AUTHZ}" "${SESSION_HEADER5}"
+assert_tool_call_succeeded "run5_register_sender"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run5_register_sender_status.txt")"
 e2e_assert_contains "register_agent sender returns JSON-RPC result" "$(cat "${E2E_ARTIFACT_DIR}/run5_register_sender_body.json" 2>/dev/null || true)" "\"result\""
 
 PAYLOAD_REG_RECIP="$(jsonrpc_tools_call_payload "register_agent" "$(python3 -c "import json,sys; print(json.dumps({'project_key': sys.argv[1], 'program':'e2e','model':'test','name':'GreenCastle','task_description':'e2e'}))" "${PROJECT_DIR5}")")"
-http_post_json "run5_register_recipient" "${API5}" "${PAYLOAD_REG_RECIP}"
+http_post_json "run5_register_recipient" "${API5}" "${PAYLOAD_REG_RECIP}" "${AUTHZ}" "${SESSION_HEADER5}"
+assert_tool_call_succeeded "run5_register_recipient"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run5_register_recipient_status.txt")"
 e2e_assert_contains "register_agent recipient returns JSON-RPC result" "$(cat "${E2E_ARTIFACT_DIR}/run5_register_recipient_body.json" 2>/dev/null || true)" "\"result\""
 
@@ -929,7 +1077,8 @@ print(json.dumps({
 }))
 PY
 )")"
-http_post_json "run5_send_ack_required" "${API5}" "${PAYLOAD_SEND}"
+http_post_json "run5_send_ack_required" "${API5}" "${PAYLOAD_SEND}" "${AUTHZ}" "${SESSION_HEADER5}"
+assert_tool_call_succeeded "run5_send_ack_required"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run5_send_ack_required_status.txt")"
 e2e_assert_contains "send_message returns JSON-RPC result" "$(cat "${E2E_ARTIFACT_DIR}/run5_send_ack_required_body.json" 2>/dev/null || true)" "\"result\""
 
@@ -953,7 +1102,7 @@ fi
 e2e_case_banner "Escalation creates a file reservation (smoke via resource read)"
 if [ -n "${PROJECT_SLUG5}" ]; then
     PAYLOAD_LOCKS="$(jsonrpc_resources_read_payload "resource://file_reservations/${PROJECT_SLUG5}?active_only=true")"
-    http_post_json "run5_file_reservations" "${API5}" "${PAYLOAD_LOCKS}"
+    http_post_json "run5_file_reservations" "${API5}" "${PAYLOAD_LOCKS}" "${AUTHZ}" "${SESSION_HEADER5}"
     e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run5_file_reservations_status.txt")"
     LOCKS_JSON="$(extract_resource_text_from_read_response "${E2E_ARTIFACT_DIR}/run5_file_reservations_body.json")"
     e2e_save_artifact "run5_file_reservations.json" "${LOCKS_JSON}"
@@ -990,6 +1139,7 @@ DB6="${WORK6}/db.sqlite3"
 STORAGE6="${WORK6}/storage_root"
 PROJECT_DIR6="${WORK6}/proj"
 mkdir -p "${PROJECT_DIR6}"
+PROJECT_DIR6="$(cd "${PROJECT_DIR6}" && pwd -P)"
 PORT6="$(pick_port)"
 URL6="http://127.0.0.1:${PORT6}"
 API6="${URL6}/api/"
@@ -1009,7 +1159,10 @@ run6_cli() {
     HTTP_HOST="127.0.0.1" \
     HTTP_PORT="${PORT6}" \
     HTTP_PATH="/api/" \
-        "${AM_BIN}" "$@" >"${stdout_file}" 2>"${stderr_file}"
+    HTTP_BEARER_TOKEN="${FIXTURE_BEARER}" \
+    PROJECT_ALLOWED_ROOTS="${PROJECT_DIR6}" \
+    AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1 \
+        env -u HTTP_BEARER_TOKEN_FILE "${AM_BIN}" "$@" >"${stdout_file}" 2>"${stderr_file}"
     local rc=$?
     set -e
     printf '%s\n' "${rc}" >"${status_file}"
@@ -1027,7 +1180,9 @@ run6_cli() {
         "mailbox mutation refused"
 }
 
-PID6="$(start_server "run6" "${PORT6}" "${DB6}" "${STORAGE6}" "${BIN}")"
+PID6="$(start_server "run6" "${PORT6}" "${DB6}" "${STORAGE6}" "${BIN}" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_DIR6}" \
+)"
 trap 'stop_server "${PID6}" || true' EXIT
 wait_for_server_start_or_fail "run6" "${PID6}" "${PORT6}" "server run6 failed to start"
 wait_for_readiness_or_fail "run6" "${PID6}" "${PORT6}" "${URL6}/health/readiness"
@@ -1106,12 +1261,17 @@ e2e_assert_contains \
 
 e2e_case_banner "HTTP send_message survives and server remains ready"
 PAYLOAD_RUN6_SEND="$(jsonrpc_tools_call_payload "send_message" "$(
-python3 - <<PY "${PROJECT_DIR6}"
-import json,sys
+python3 - <<'PY' "${PROJECT_DIR6}" "${STORAGE6}/.identity"
+import json, pathlib, sys
 proj=sys.argv[1]
+records = [json.loads(path.read_text()) for path in pathlib.Path(sys.argv[2]).glob("*.json")]
+tokens = [record["sender_token"] for record in records if record.get("agent_name") == "BlueLake"]
+if len(tokens) != 1 or not tokens[0]:
+    raise SystemExit("CLI registration did not retain exactly one BlueLake proof")
 print(json.dumps({
   "project_key": proj,
   "sender_name": "BlueLake",
+  "sender_token": tokens[0],
   "to": ["GreenCastle"],
   "subject": "run6 send_message survival",
   "body_md": "Proves HTTP send_message returns normally with the current fsqlite trigger path.",
@@ -1120,12 +1280,27 @@ print(json.dumps({
 }))
 PY
 )")"
-http_post_json "run6_send_message" "${API6}" "${PAYLOAD_RUN6_SEND}"
+http_post_json "run6_send_message" "${API6}" "${PAYLOAD_RUN6_SEND}" "${AUTHZ}"
+assert_tool_call_succeeded "run6_send_message"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run6_send_message_status.txt")"
 e2e_assert_contains \
     "send_message returns JSON-RPC result" \
     "$(cat "${E2E_ARTIFACT_DIR}/run6_send_message_body.json" 2>/dev/null || true)" \
     "\"result\""
+RUN6_DELIVERED="$(python3 - "${DB6}" "${PROJECT_DIR6}" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as conn:
+    row = conn.execute(
+        """SELECT COUNT(*) FROM messages m JOIN projects p ON p.id = m.project_id
+           JOIN agents a ON a.id = m.sender_id
+           WHERE p.human_key = ? AND a.name = 'BlueLake'
+             AND m.thread_id = 'run6-send-message-survival'
+             AND m.subject = 'run6 send_message survival'""", (sys.argv[2],)
+    ).fetchone()
+print(row[0])
+PY
+)"
+e2e_assert_eq "owned HTTP send persists exactly one intended message" "1" "${RUN6_DELIVERED}"
 http_request "run6_health_after_send" "GET" "${URL6}/health/readiness"
 e2e_assert_eq "HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run6_health_after_send_status.txt")"
 e2e_assert_contains \
@@ -1152,14 +1327,23 @@ STORAGE7="${WORK7}/storage_root"
 PROJECT_A7="${WORK7}/backend_core"
 PROJECT_B7="${WORK7}/backend_core_ui"
 mkdir -p "${PROJECT_A7}" "${PROJECT_B7}"
+PROJECT_A7="$(cd "${PROJECT_A7}" && pwd -P)"
+PROJECT_B7="$(cd "${PROJECT_B7}" && pwd -P)"
 PORT7="$(pick_port)"
 URL7="http://127.0.0.1:${PORT7}"
 API7="${URL7}/api/"
-TOKEN7="e2e-sibling-token"
+TOKEN7="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 AUTHZ7="Authorization: Bearer ${TOKEN7}"
+OPERATOR7="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+if [ "${OPERATOR7}" = "${TOKEN7}" ]; then
+    e2e_fatal "run7 operator and agent credentials must differ"
+fi
+OP_AUTHZ7="Authorization: Bearer ${OPERATOR7}"
 
 PID7="$(start_server "run7_seed" "${PORT7}" "${DB7}" "${STORAGE7}" "${BIN}" \
     "HTTP_BEARER_TOKEN=${TOKEN7}" \
+    "HTTP_OPERATOR_BEARER_TOKEN=${OPERATOR7}" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_A7},${PROJECT_B7}" \
 )"
 trap 'stop_server "${PID7}" || true' EXIT
 wait_for_server_start_or_fail "run7_seed" "${PID7}" "${PORT7}" "server run7 seed phase failed to start"
@@ -1169,11 +1353,13 @@ e2e_case_banner "Create the two real projects through MCP"
 PROJECT_ARGS_A7="$(python3 -c 'import json,sys; print(json.dumps({"human_key": sys.argv[1]}))' "${PROJECT_A7}")"
 PAYLOAD_PROJECT_A7="$(jsonrpc_tools_call_payload "ensure_project" "${PROJECT_ARGS_A7}")"
 http_post_json "run7_ensure_project_a" "${API7}" "${PAYLOAD_PROJECT_A7}" "${AUTHZ7}"
+assert_tool_call_succeeded "run7_ensure_project_a"
 e2e_assert_eq "project A ensure HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run7_ensure_project_a_status.txt")"
 
 PROJECT_ARGS_B7="$(python3 -c 'import json,sys; print(json.dumps({"human_key": sys.argv[1]}))' "${PROJECT_B7}")"
 PAYLOAD_PROJECT_B7="$(jsonrpc_tools_call_payload "ensure_project" "${PROJECT_ARGS_B7}")"
 http_post_json "run7_ensure_project_b" "${API7}" "${PAYLOAD_PROJECT_B7}" "${AUTHZ7}"
+assert_tool_call_succeeded "run7_ensure_project_b"
 e2e_assert_eq "project B ensure HTTP 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run7_ensure_project_b_status.txt")"
 
 read -r PROJECT_A_ID7 PROJECT_B_ID7 < <(
@@ -1286,6 +1472,8 @@ URL7="http://127.0.0.1:${PORT7}"
 SIBLING_URL7="${URL7}/mail/api/projects/${PROJECT_B_ID7}/siblings/${PROJECT_A_ID7}"
 PID7="$(start_server "run7_transition" "${PORT7}" "${DB7}" "${STORAGE7}" "${BIN}" \
     "HTTP_BEARER_TOKEN=${TOKEN7}" \
+    "HTTP_OPERATOR_BEARER_TOKEN=${OPERATOR7}" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_A7},${PROJECT_B7}" \
 )"
 trap 'stop_server "${PID7}" || true' EXIT
 wait_for_server_start_or_fail "run7_transition" "${PID7}" "${PORT7}" "server run7 transition phase failed to start"
@@ -1297,13 +1485,19 @@ e2e_assert_eq "unauthenticated sibling POST is 401" "401" "$(cat "${E2E_ARTIFACT
 
 e2e_case_banner "Sibling mutation rejects cross-origin browser requests"
 http_post_json "run7_sibling_cross_origin" "${SIBLING_URL7}" '{"action":"confirm"}' \
-    "${AUTHZ7}" \
+    "${OP_AUTHZ7}" \
     "Origin: https://untrusted.example"
 e2e_assert_eq "cross-origin sibling POST is 403" "403" "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_cross_origin_status.txt")"
 e2e_assert_contains \
     "cross-origin response explains rejection" \
     "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_cross_origin_body.json" 2>/dev/null || true)" \
     "cross-origin request rejected"
+
+e2e_case_banner "Ordinary writer cannot mutate sibling state"
+http_post_json "run7_sibling_writer" "${SIBLING_URL7}" '{"action":"confirm"}' "${AUTHZ7}"
+e2e_assert_eq "ordinary writer sibling POST is 403" "403" "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_writer_status.txt")"
+e2e_assert_contains "writer rejection requires operator authority" \
+    "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_writer_body.json")" "operator authority"
 
 e2e_case_banner "Rejected requests cannot mutate sibling state"
 RUN7_REJECTED_STATE="$(python3 - "${DB7}" <<'PY'
@@ -1326,7 +1520,7 @@ e2e_assert_eq "rejected requests do not set confirmed_ts" "None" "$(json_get_fie
 e2e_assert_eq "rejected requests do not set dismissed_ts" "None" "$(json_get_field "${RUN7_REJECTED_STATE}" "dismissed_ts")"
 
 e2e_case_banner "Confirm sibling suggestion through real HTTP"
-http_post_json "run7_sibling_confirm" "${SIBLING_URL7}" '{"action":"confirm"}' "${AUTHZ7}"
+http_post_json "run7_sibling_confirm" "${SIBLING_URL7}" '{"action":"confirm"}' "${OP_AUTHZ7}"
 e2e_assert_eq "confirm sibling POST is 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_confirm_status.txt")"
 e2e_assert_contains \
     "confirm response reports committed state" \
@@ -1334,7 +1528,7 @@ e2e_assert_contains \
     '"status":"confirmed"'
 
 e2e_case_banner "Repeat confirm is idempotent"
-http_post_json "run7_sibling_confirm_retry" "${SIBLING_URL7}" '{"action":"confirm"}' "${AUTHZ7}"
+http_post_json "run7_sibling_confirm_retry" "${SIBLING_URL7}" '{"action":"confirm"}' "${OP_AUTHZ7}"
 e2e_assert_eq "repeated confirm sibling POST is 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_confirm_retry_status.txt")"
 CONFIRMED_TS7="$(python3 - "${E2E_ARTIFACT_DIR}/run7_sibling_confirm_body.json" <<'PY'
 import json, sys
@@ -1351,7 +1545,7 @@ PY
 e2e_assert_eq "idempotent confirm preserves audit timestamp" "${CONFIRMED_TS7}" "${CONFIRMED_RETRY_TS7}"
 
 e2e_case_banner "Dismiss sibling suggestion through real HTTP"
-http_post_json "run7_sibling_dismiss" "${SIBLING_URL7}" '{"action":"dismiss"}' "${AUTHZ7}"
+http_post_json "run7_sibling_dismiss" "${SIBLING_URL7}" '{"action":"dismiss"}' "${OP_AUTHZ7}"
 e2e_assert_eq "dismiss sibling POST is 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_dismiss_status.txt")"
 e2e_assert_contains \
     "dismiss response reports committed state" \
@@ -1359,7 +1553,7 @@ e2e_assert_contains \
     '"status":"dismissed"'
 
 e2e_case_banner "Reset sibling suggestion through real HTTP"
-http_post_json "run7_sibling_reset" "${SIBLING_URL7}" '{"action":"reset"}' "${AUTHZ7}"
+http_post_json "run7_sibling_reset" "${SIBLING_URL7}" '{"action":"reset"}' "${OP_AUTHZ7}"
 e2e_assert_eq "reset sibling POST is 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_reset_status.txt")"
 e2e_assert_contains \
     "reset response reports suggested state" \
@@ -1383,7 +1577,7 @@ e2e_assert_eq \
     "$(mail_sibling_element_count "${E2E_ARTIFACT_DIR}/run7_projects_after_reset_body.txt" suggested "${PROJECT_B_ID7}" "${PROJECT_A_ID7}")"
 
 e2e_case_banner "Restore confirmed state before restart proof"
-http_post_json "run7_sibling_confirm_final" "${SIBLING_URL7}" '{"action":"confirm"}' "${AUTHZ7}"
+http_post_json "run7_sibling_confirm_final" "${SIBLING_URL7}" '{"action":"confirm"}' "${OP_AUTHZ7}"
 e2e_assert_eq "final confirm sibling POST is 200" "200" "$(cat "${E2E_ARTIFACT_DIR}/run7_sibling_confirm_final_status.txt")"
 
 e2e_case_banner "Projects read surface reflects the confirmed relation"
@@ -1433,6 +1627,8 @@ PORT7_RESTART="$(pick_port)"
 URL7_RESTART="http://127.0.0.1:${PORT7_RESTART}"
 PID7="$(start_server "run7_restart" "${PORT7_RESTART}" "${DB7}" "${STORAGE7}" "${BIN}" \
     "HTTP_BEARER_TOKEN=${TOKEN7}" \
+    "HTTP_OPERATOR_BEARER_TOKEN=${OPERATOR7}" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_A7},${PROJECT_B7}" \
 )"
 trap 'stop_server "${PID7}" || true' EXIT
 wait_for_server_start_or_fail "run7_restart" "${PID7}" "${PORT7_RESTART}" "server run7 restart phase failed to start"
@@ -1469,3 +1665,4 @@ else
 fi
 
 e2e_summary
+printf 'complete\n' > "${E2E_ARTIFACT_DIR}/http-suite-complete.txt"

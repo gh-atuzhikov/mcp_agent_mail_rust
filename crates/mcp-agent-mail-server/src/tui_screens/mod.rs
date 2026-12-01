@@ -22,8 +22,10 @@ pub mod threads;
 pub mod timeline;
 pub mod tool_metrics;
 
+#[cfg(test)]
 use asupersync::Cx;
 use fastmcp::prelude::McpContext;
+#[cfg(test)]
 use fastmcp_core::block_on;
 use ftui::layout::Rect;
 use ftui_runtime::program::Cmd;
@@ -91,11 +93,87 @@ pub fn contains_ci(text: &str, query_lower: &str) -> bool {
 /// operator's so the agent is not recorded as active
 /// (`tool_util::operator_context`). Create this context inside an
 /// [`operator_task`] so tool admission and database waits stay off the UI loop.
-pub(crate) fn operator_tool_context() -> McpContext {
-    let cx = block_on(async {
-        Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
-    });
-    mcp_agent_mail_tools::tool_util::operator_context(cx)
+pub(crate) fn operator_tool_context() -> Result<McpContext, String> {
+    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE)
+        .map_err(|error| error.to_string())?;
+    Ok(mcp_agent_mail_tools::tool_util::operator_context(cx))
+}
+
+/// Grant one trusted local console action the selected canonical actor only.
+/// This adapter is not registered as a tool and never accepts a wire context.
+pub(crate) fn operator_tool_context_for(
+    project_key: &str,
+    agent_name: &str,
+) -> Result<McpContext, String> {
+    let ctx = operator_tool_context()?;
+    fastmcp_core::runtime::poll_on_cx(ctx.cx(), async {
+        let pool =
+            mcp_agent_mail_tools::tool_util::get_db_pool().map_err(|error| error.to_string())?;
+        let project =
+            mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, project_key)
+                .await
+                .map_err(|error| error.to_string())?;
+        let (agent, deregistered_at) = mcp_agent_mail_db::queries::get_agent_for_operator(
+            ctx.cx(),
+            &pool,
+            project
+                .id
+                .ok_or_else(|| "Project has no canonical identity".to_string())?,
+            agent_name,
+        )
+        .await
+        .into_result()
+        .map_err(|error| error.to_string())?;
+        if agent_name.eq_ignore_ascii_case(crate::tui_compose::OVERSEER_AGENT_NAME) {
+            if !console_overseer_profile_matches(
+                &agent.name,
+                &agent.program,
+                &agent.model,
+                &agent.task_description,
+                agent.registration_token.as_deref(),
+            ) {
+                return Err(
+                    "HumanOverseer identity collides with a non-console profile".to_string()
+                );
+            }
+            if agent.retired_at.is_some() || deregistered_at.is_some() {
+                return Err(
+                    "HumanOverseer is retired or deregistered; refresh its lifecycle before acting"
+                        .to_string(),
+                );
+            }
+        }
+        mcp_agent_mail_tools::session_identity::bind(&ctx, &agent);
+        if !mcp_agent_mail_tools::session_identity::holds(&ctx, &agent) {
+            return Err("Could not establish the selected operator actor".to_string());
+        }
+        Ok(())
+    })?;
+    Ok(ctx)
+}
+
+pub(crate) fn console_overseer_profile_matches(
+    name: &str,
+    program: &str,
+    model: &str,
+    task_description: &str,
+    registration_token: Option<&str>,
+) -> bool {
+    name == crate::tui_compose::OVERSEER_AGENT_NAME
+        && registration_token.is_none()
+        && matches!(
+            (program, model, task_description),
+            (
+                "am-tui",
+                "human",
+                "Human operator composing messages in TUI"
+                    | "Human operator providing guidance and oversight to agents"
+            ) | (
+                "WebUI",
+                "Human",
+                "Human operator providing guidance and oversight to agents"
+            )
+        )
 }
 
 /// An operator task's human-readable outcome and screen-specific result data.
@@ -161,11 +239,15 @@ pub(crate) fn operator_task(
     run: impl FnOnce() -> Result<OperatorTaskResult, String> + Send + 'static,
 ) -> Cmd<MailScreenMsg> {
     let operation = operation.to_string();
+    let runtime = crate::tui_state_handle().and_then(|state| state.runtime());
     Cmd::task_named(format!("operator:{operation}"), move || {
         // The runtime cannot construct an application completion message for
         // a panicking closure. Settle pending UI state even in that case;
         // writes may already have succeeded, so never promise a safe retry.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.map_or_else(
+            || Err("Operator runtime unavailable; reopen the console".to_string()),
+            |runtime| runtime.block_on(async { run() }),
+        ))).unwrap_or_else(|_| {
             Err("Operator task stopped unexpectedly; refresh and check mailbox state before retrying".to_string())
         });
         MailScreenMsg::OperatorCompleted {
@@ -230,6 +312,45 @@ fn drain_operator_test_archive_writes() -> OperatorTestArchiveDrain {
     }
 }
 
+#[cfg(test)]
+static OPERATOR_RUNTIME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+struct OperatorTestRuntime {
+    runtime: asupersync::runtime::Runtime,
+    previous: Option<std::sync::Arc<crate::tui_bridge::TuiSharedState>>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl OperatorTestRuntime {
+    fn new() -> Self {
+        let lock = OPERATOR_RUNTIME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .worker_threads(1)
+            .build()
+            .expect("owned operator runtime");
+        let state = crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::get());
+        state.set_runtime(runtime.clone());
+        let previous = crate::tui_state_handle();
+        crate::set_tui_state_handle(Some(state));
+        Self {
+            runtime,
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for OperatorTestRuntime {
+    fn drop(&mut self) {
+        crate::set_tui_state_handle(self.previous.take());
+    }
+}
+
 /// Run `f` against a fresh file-backed mailbox in a tempdir, with the tool
 /// layer's `DATABASE_URL` and `STORAGE_ROOT` pointing at it. `f` receives the
 /// absolute key of a project directory inside that tempdir. Archive workers
@@ -249,11 +370,15 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
             &[
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root.as_str()),
+                ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true"),
                 // The project root is a `.tmpXXXXXX` tempdir inside this isolated
                 // mailbox, which the ephemeral-root guard otherwise refuses.
                 ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
             ],
             || {
+                let runtime = OperatorTestRuntime::new();
                 mcp_agent_mail_storage::wbq_start();
                 let before = drain_operator_test_archive_writes();
                 mcp_agent_mail_storage::clear_durability_degraded();
@@ -265,7 +390,7 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
                     mcp_agent_mail_storage::archive_backlog_recover(
                         &mcp_agent_mail_core::Config::get(),
                     );
-                    f(&project_key)
+                    runtime.runtime.block_on(async { f(&project_key) })
                 }));
                 // Keep the test's mailbox authority and filesystem alive until
                 // publishers have stopped and their final Git work is flushed.
@@ -310,7 +435,7 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
 /// contact policy, through the tools. Returns the project's slug.
 #[cfg(test)]
 pub(crate) fn seed_operator_test_project(project_key: &str, agents: &[&str]) -> String {
-    let ctx = operator_tool_context();
+    let ctx = operator_tool_context().expect("owned operator test runtime");
     let project: serde_json::Value = serde_json::from_str(
         &block_on(mcp_agent_mail_tools::ensure_project(
             &ctx,
@@ -327,6 +452,7 @@ pub(crate) fn seed_operator_test_project(project_key: &str, agents: &[&str]) -> 
             "codex-cli".to_string(),
             "gpt-5".to_string(),
             Some((*name).to_string()),
+            None,
             None,
             None,
             None,
@@ -882,10 +1008,154 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn selected_console_context_does_not_authorize_another_actor() {
+        with_operator_test_mailbox(|project_key| {
+            assert!(Config::get().messaging_session_identity);
+            assert!(Config::get().messaging_fail_closed_send_profile);
+            let slug = seed_operator_test_project(project_key, &["BlueLake", "GreenCastle"]);
+            let selected = operator_tool_context_for(&slug, "BlueLake").unwrap();
+            let bindings = mcp_agent_mail_tools::session_identity::session_bindings(&selected);
+            assert_eq!(bindings.len(), 1);
+            assert_eq!(bindings[0].agent_name, "BlueLake");
+            let denied = fastmcp_core::runtime::poll_on_cx(
+                selected.cx(),
+                mcp_agent_mail_tools::reservations::file_reservation_paths(
+                    &selected,
+                    slug.clone(),
+                    "GreenCastle".to_string(),
+                    vec!["private/**".to_string()],
+                    Some(3600),
+                    Some(true),
+                    None,
+                    None,
+                ),
+            )
+            .expect_err("a selected actor cannot borrow another actor's name");
+            assert_eq!(
+                denied.data.as_ref().map(|data| &data["error"]["type"]),
+                Some(&serde_json::json!("SESSION_IDENTITY_MISMATCH")),
+                "{denied}"
+            );
+            let granted = fastmcp_core::runtime::poll_on_cx(
+                selected.cx(),
+                mcp_agent_mail_tools::reservations::file_reservation_paths(
+                    &selected,
+                    slug.clone(),
+                    "BlueLake".to_string(),
+                    vec!["private/**".to_string()],
+                    Some(3600),
+                    Some(true),
+                    None,
+                    None,
+                ),
+            )
+            .expect("the selected actor can reserve");
+            let granted: serde_json::Value = serde_json::from_str(&granted).unwrap();
+            let id = granted["granted"][0]["id"].as_i64().unwrap();
+            fastmcp_core::runtime::poll_on_cx(
+                selected.cx(),
+                mcp_agent_mail_tools::reservations::release_file_reservations(
+                    &selected,
+                    slug,
+                    "BlueLake".to_string(),
+                    None,
+                    Some(vec![id]),
+                ),
+            )
+            .expect("the selected actor can release its reservation");
+            with_operator_test_conn(|conn| {
+                let rows = conn
+                    .query_sync(
+                        "SELECT released_ts FROM file_reservations WHERE id = ?",
+                        &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(id)],
+                    )
+                    .unwrap();
+                assert!(
+                    rows[0]
+                        .get_named::<Option<i64>>("released_ts")
+                        .unwrap()
+                        .is_some()
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn console_overseer_binding_preserves_web_profile_and_refuses_collision_or_retirement() {
+        with_operator_test_mailbox(|project_key| {
+            let slug = seed_operator_test_project(project_key, &["BlueLake"]);
+            let ctx = operator_tool_context().unwrap();
+            let pool = mcp_agent_mail_tools::tool_util::get_db_pool().unwrap();
+            let project = fastmcp_core::runtime::poll_on_cx(
+                ctx.cx(),
+                mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, &slug),
+            )
+            .unwrap();
+            fastmcp_core::runtime::poll_on_cx(
+                ctx.cx(),
+                mcp_agent_mail_db::queries::insert_system_agent(
+                    ctx.cx(),
+                    &pool,
+                    project.id.unwrap(),
+                    "HumanOverseer",
+                    "WebUI",
+                    "Human",
+                    "Human operator providing guidance and oversight to agents",
+                ),
+            )
+            .into_result()
+            .unwrap();
+            let selected = operator_tool_context_for(&slug, "HumanOverseer").unwrap();
+            assert_eq!(
+                mcp_agent_mail_tools::session_identity::session_bindings(&selected).len(),
+                1
+            );
+            with_operator_test_conn(|conn| {
+                conn.execute_raw(
+                    "UPDATE agents SET program = 'agent-client' WHERE name = 'HumanOverseer'",
+                )
+                .unwrap();
+                let error = crate::tui_operator_message::ensure_compose_sender_on_connection(
+                    conn,
+                    &Config::get(),
+                    project.id.unwrap(),
+                    &slug,
+                )
+                .expect_err("compose must reject a collision before touching it");
+                assert!(error.contains("collides"), "{error}");
+                let rows = conn
+                    .query_sync(
+                        "SELECT program FROM agents WHERE name = 'HumanOverseer'",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rows[0].get_named::<String>("program").unwrap(),
+                    "agent-client"
+                );
+            });
+            assert!(
+                operator_tool_context_for(&slug, "HumanOverseer")
+                    .unwrap_err()
+                    .contains("collides")
+            );
+            with_operator_test_conn(|conn| {
+                conn.execute_raw("UPDATE agents SET program = 'WebUI', retired_at = 123 WHERE name = 'HumanOverseer'").unwrap();
+            });
+            assert!(
+                operator_tool_context_for(&slug, "HumanOverseer")
+                    .unwrap_err()
+                    .contains("retired")
+            );
+        });
+    }
+
+    #[test]
     fn operator_task_defers_work_and_preserves_origin() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        let _runtime = OperatorTestRuntime::new();
         let ran = Arc::new(AtomicBool::new(false));
         let worker_ran = Arc::clone(&ran);
         let cmd = operator_task(MailScreenId::Messages, "acknowledge", move || {
@@ -918,6 +1188,7 @@ mod tests {
 
     #[test]
     fn operator_task_panic_returns_a_failure_completion() {
+        let _runtime = OperatorTestRuntime::new();
         let cmd = operator_task(MailScreenId::Reservations, "release", || {
             panic!("failure after a possible partial write")
         });

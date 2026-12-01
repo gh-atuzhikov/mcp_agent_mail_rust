@@ -1100,7 +1100,10 @@ fn gh383_populated_maintenance_paces_cpu_and_reaches_old_orphan() {
                         super::super::shutdown();
                     }
                 }
-                super::super::start(&fixture.config);
+                let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                    .build()
+                    .expect("owned production maintenance test runtime");
+                super::super::start(&fixture.config, &runtime);
                 let worker = Worker;
                 let warmup_started = Instant::now();
                 let warmup = Duration::from_secs(9);

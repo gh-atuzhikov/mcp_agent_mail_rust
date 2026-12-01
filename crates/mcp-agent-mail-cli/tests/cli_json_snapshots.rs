@@ -202,6 +202,29 @@ fn normalize_json(v: Value, tmp_root: &Path) -> Value {
                 }
                 if let Some(check_name) = out.get("check").and_then(Value::as_str) {
                     match check_name {
+                        // Doctor tries the installed zsh/bash login shells in
+                        // order. Keep status and the exact private binary path;
+                        // only the successful supported shell label may vary.
+                        "binary_resolution"
+                            if out.get("status").and_then(Value::as_str) == Some("ok") =>
+                        {
+                            const EXPECTED: &str =
+                                "'am' resolves to <TMP_ROOT>/home/.local/bin/am ";
+                            if let Some(shell) = out
+                                .get("detail")
+                                .and_then(Value::as_str)
+                                .and_then(|detail| detail.strip_prefix(EXPECTED))
+                            {
+                                assert!(
+                                    matches!(shell, "(zsh)" | "(bash)"),
+                                    "unexpected successful login shell: {shell}"
+                                );
+                                out.insert(
+                                    "detail".to_string(),
+                                    Value::String(format!("{EXPECTED}(<LOGIN_SHELL>)")),
+                                );
+                            }
+                        }
                         // Environment-dependent connector inventory.
                         "installed_agents" => {
                             out.insert(

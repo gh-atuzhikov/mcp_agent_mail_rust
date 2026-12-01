@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use asupersync::Cx;
-use fastmcp::prelude::McpContext;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use ftui::layout::Rect;
 use ftui::text::{Line, Span, Text};
 use ftui::widgets::Widget;
@@ -55,7 +55,7 @@ use crate::tui_persist::{
 };
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context_for,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1801,35 +1801,34 @@ impl MessageBrowserScreen {
                     payload.thread_id = Some(format!("tui-{micros}"));
                 }
 
-                let cx = block_on(async {
-                    Cx::current()
-                        .expect("Runtime::block_on installs an ambient Cx for the polled future")
-                });
-                let ctx = McpContext::new(cx, 1);
-                block_on(mcp_agent_mail_tools::messaging::send_message(
-                    &ctx,
-                    payload.project_slug.clone(),
-                    COMPOSE_SENDER_NAME.to_string(),
-                    payload.to.clone(),
-                    payload.subject.clone(),
-                    payload.body_md.clone(),
-                    if payload.cc.is_empty() {
-                        None
-                    } else {
-                        Some(payload.cc.clone())
-                    },
-                    None,
-                    None,
-                    None,
-                    Some(payload.importance.clone()),
-                    Some(payload.ack_required),
-                    payload.thread_id.clone(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None, // idempotency_key
-                ))
+                let ctx = operator_tool_context_for(&payload.project_slug, COMPOSE_SENDER_NAME)?;
+                poll_on_cx(
+                    ctx.cx(),
+                    mcp_agent_mail_tools::messaging::send_message(
+                        &ctx,
+                        payload.project_slug.clone(),
+                        COMPOSE_SENDER_NAME.to_string(),
+                        payload.to.clone(),
+                        payload.subject.clone(),
+                        payload.body_md.clone(),
+                        if payload.cc.is_empty() {
+                            None
+                        } else {
+                            Some(payload.cc.clone())
+                        },
+                        None,
+                        None,
+                        None,
+                        Some(payload.importance.clone()),
+                        Some(payload.ack_required),
+                        payload.thread_id.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None, // idempotency_key
+                    ),
+                )
                 .map_err(|error| error.to_string())?;
                 let to_summary = if payload.to.is_empty() {
                     if let Some(first) = payload.cc.first() {
@@ -1903,27 +1902,33 @@ impl MessageBrowserScreen {
                             .collect::<Result<Vec<_>, _>>()
                     })?
                 };
-                let ctx = operator_tool_context();
                 let mut receipts = 0_usize;
                 for plan in plans {
                     let id = plan.message_id;
                     for agent in plan.recipients {
                         let project = plan.project_key.clone();
+                        let ctx = operator_tool_context_for(&project, &agent)?;
                         let result = if acknowledge {
-                            block_on(mcp_agent_mail_tools::messaging::acknowledge_message(
-                                &ctx,
-                                project,
-                                agent.clone(),
-                                id,
-                                None,
-                            ))
+                            poll_on_cx(
+                                ctx.cx(),
+                                mcp_agent_mail_tools::messaging::acknowledge_message(
+                                    &ctx,
+                                    project,
+                                    agent.clone(),
+                                    id,
+                                    None,
+                                ),
+                            )
                         } else {
-                            block_on(mcp_agent_mail_tools::messaging::mark_message_read(
-                                &ctx,
-                                project,
-                                agent.clone(),
-                                id,
-                            ))
+                            poll_on_cx(
+                                ctx.cx(),
+                                mcp_agent_mail_tools::messaging::mark_message_read(
+                                    &ctx,
+                                    project,
+                                    agent.clone(),
+                                    id,
+                                ),
+                            )
                         };
                         result.map_err(|err| {
                             format!(
@@ -2039,28 +2044,27 @@ impl MessageBrowserScreen {
                 verify_form_mailbox_source(&config, Some(displayed_source))?;
                 Self::ensure_compose_sender(&context.project_slug, &config)?;
 
-                let cx = block_on(async {
-                    Cx::current()
-                        .expect("Runtime::block_on installs an ambient Cx for the polled future")
-                });
-                let ctx = McpContext::new(cx, 1);
-                block_on(mcp_agent_mail_tools::messaging::reply_message(
-                    &ctx,
-                    context.project_slug.clone(),
-                    context.message_id,
-                    COMPOSE_SENDER_NAME.to_string(),
-                    body_md,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    ack_required,
-                    None,
-                    None,
-                    None, // sender_token
-                    None, // idempotency_key
-                ))
+                let ctx = operator_tool_context_for(&context.project_slug, COMPOSE_SENDER_NAME)?;
+                poll_on_cx(
+                    ctx.cx(),
+                    mcp_agent_mail_tools::messaging::reply_message(
+                        &ctx,
+                        context.project_slug.clone(),
+                        context.message_id,
+                        COMPOSE_SENDER_NAME.to_string(),
+                        body_md,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        ack_required,
+                        None,
+                        None,
+                        None, // sender_token
+                        None, // idempotency_key
+                    ),
+                )
                 .map_err(|error| error.to_string())?;
                 let thread = context.thread_id.as_deref().unwrap_or("derived");
                 let ack = if ack_required == Some(true) {
@@ -4451,10 +4455,12 @@ fn run_message_search_via_service(
     let pool_cfg = DbPoolConfig::from_env();
     let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
         .map_err(|e| format!("failed to initialize DB pool: {e}"))?;
-    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::search_service::execute_search_simple(
-        &cx, &pool, query,
-    )) {
+    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE)
+        .map_err(|error| error.to_string())?;
+    match poll_on_cx(
+        &cx,
+        mcp_agent_mail_db::search_service::execute_search_simple(&cx, &pool, query),
+    ) {
         asupersync::Outcome::Ok(resp) => Ok(resp),
         asupersync::Outcome::Err(e) => Err(e.to_string()),
         asupersync::Outcome::Cancelled(_) => Err("request cancelled".to_string()),
@@ -4480,18 +4486,6 @@ fn ensure_synthetic_project_row(
     project_id: i64,
     project_slug: &str,
 ) -> Result<i64, String> {
-    let now = unix_epoch_micros_now().unwrap_or(0);
-    conn.execute_sync(
-        "INSERT OR IGNORE INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
-        &[
-            Value::BigInt(project_id),
-            Value::Text(project_slug.to_string()),
-            Value::Text(project_slug.to_string()),
-            Value::BigInt(now),
-        ],
-    )
-    .map_err(|e| format!("Failed to ensure placeholder project: {e}"))?;
-
     let existing_slug = conn
         .query_sync(
             "SELECT slug FROM projects WHERE id = ? LIMIT 1",
@@ -6947,6 +6941,8 @@ first body
     fn ensure_compose_sender_uses_live_mailbox_when_screen_reads_archive_snapshot() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
+        let project_root = dir.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open db");
         live_conn
             .execute_sync(
@@ -6954,7 +6950,7 @@ first body
                 &[
                     Value::BigInt(1),
                     Value::Text("ahead-project".to_string()),
-                    Value::Text("/ahead-project".to_string()),
+                    Value::Text(project_root.to_string_lossy().into_owned()),
                     Value::BigInt(0),
                 ],
             )
@@ -6973,11 +6969,10 @@ first body
             "screen should be in archive-snapshot mode for this regression"
         );
 
-        MessageBrowserScreen::ensure_compose_sender(
-            "ahead-project",
-            &MessageBrowserScreen::runtime_config_from_state(Some(&state)),
-        )
-        .expect("ensure compose sender");
+        let mut config = MessageBrowserScreen::runtime_config_from_state(Some(&state));
+        config.project_allowed_roots = vec![project_root];
+        MessageBrowserScreen::ensure_compose_sender("ahead-project", &config)
+            .expect("ensure compose sender");
 
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
@@ -7011,7 +7006,7 @@ first body
     }
 
     #[test]
-    fn ensure_compose_sender_accepts_placeholder_project_identifier() {
+    fn ensure_compose_sender_refuses_to_create_placeholder_project_identity() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("compose-placeholder.db");
         let storage_root = dir.path().join("storage");
@@ -7043,11 +7038,15 @@ first body
             storage_root,
             ..Default::default()
         });
-        MessageBrowserScreen::ensure_compose_sender(
+        let error = MessageBrowserScreen::ensure_compose_sender(
             "[unknown-project-77]",
             &MessageBrowserScreen::runtime_config_from_state(Some(&state)),
         )
-        .expect("ensure compose sender");
+        .expect_err("a display placeholder cannot create an authorized project");
+        assert!(
+            error.contains("Failed to ensure placeholder project"),
+            "{error}"
+        );
 
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
@@ -7063,7 +7062,10 @@ first body
             .next()
             .and_then(|row| row.get_named::<i64>("c").ok())
             .unwrap_or_default();
-        assert_eq!(sender_count, 1, "compose sender should be created");
+        assert_eq!(
+            sender_count, 0,
+            "an unresolved project has no operator identity"
+        );
     }
 
     #[test]
@@ -7987,6 +7989,7 @@ first body
 
     #[test]
     fn quick_reply_snapshot_draft_stays_untrusted_after_browser_returns_to_live_database() {
+        let _runtime = crate::tui_screens::OperatorTestRuntime::new();
         let snapshot_root = tempdir().unwrap();
         let (storage_root, db_path) = write_archive_ahead_fixture(snapshot_root.path());
         let snapshot_state = TuiSharedState::new(&mcp_agent_mail_core::Config {
@@ -9125,20 +9128,33 @@ first body
 
     fn compose_lifecycle_fixture() -> (tempfile::TempDir, mcp_agent_mail_core::Config, DbConn) {
         let dir = tempdir().expect("fixture directory");
+        let project_root = dir.path().canonicalize().expect("canonical fixture root");
+        let project = project_root.join("proj");
+        let other_project = project_root.join("other");
+        std::fs::create_dir(&project).expect("project directory");
+        std::fs::create_dir(&other_project).expect("other project directory");
         let db_path = dir.path().join("compose-lifecycle.sqlite3");
         let config = mcp_agent_mail_core::Config {
             database_url: format!("sqlite:///{}", db_path.display()),
             storage_root: dir.path().join("archive"),
+            project_allowed_roots: vec![project_root],
             ..Default::default()
         };
         std::fs::create_dir_all(&config.storage_root).expect("archive directory");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("real database");
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
             .expect("mailbox schema");
-        conn.execute_raw(
+        conn.execute_sync(
             "INSERT INTO projects (id, slug, human_key, created_at) \
-             VALUES (77, 'proj', '/proj', 1), (88, 'other', '/other', 1); \
-             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (77, 'proj', ?, 1), (88, 'other', ?, 1)",
+            &[
+                Value::Text(project.to_string_lossy().into_owned()),
+                Value::Text(other_project.to_string_lossy().into_owned()),
+            ],
+        )
+        .expect("approved lifecycle projects");
+        conn.execute_raw(
+            "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
              VALUES (1, 77, 'BlueLake', 'test', 'test', 1, 1), \
                     (2, 77, 'GreenStone', 'test', 'test', 1, 1), \
                     (3, 77, 'bluelake', 'test', 'test', 2, 2), \
@@ -9164,6 +9180,20 @@ first body
         .flat_map(|sql| conn.query_sync(sql, &[]).expect("retained transcript"))
         .map(|row| row.values().cloned().collect())
         .collect()
+    }
+
+    fn with_compose_lifecycle_roots<T>(dir: &Path, f: impl FnOnce() -> T) -> T {
+        let root = dir.canonicalize().expect("canonical lifecycle root");
+        let root = root.to_string_lossy();
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("PROJECT_ALLOWED_ROOTS", root.as_ref())],
+            || {
+                // Submission captures this actual runtime and the operator's
+                // configured roots before the scoped globals are restored.
+                let _runtime = crate::tui_screens::OperatorTestRuntime::new();
+                f()
+            },
+        )
     }
 
     #[test]
@@ -9282,7 +9312,8 @@ first body
             ["BlueLake", "GreenStone"]
         );
 
-        let cmd = screen.submit_compose_form(Some(&state));
+        let cmd =
+            with_compose_lifecycle_roots(_dir.path(), || screen.submit_compose_form(Some(&state)));
         assert!(screen.compose_form.as_ref().unwrap().is_submitting());
         assert!(
             screen
@@ -9317,7 +9348,8 @@ first body
              CREATE TABLE agent_deregistrations (unexpected TEXT);",
         )
         .unwrap();
-        let cmd = screen.submit_compose_form(Some(&state));
+        let cmd =
+            with_compose_lifecycle_roots(_dir.path(), || screen.submit_compose_form(Some(&state)));
         let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
         assert_eq!(status, "error");
         let form = screen
@@ -9367,7 +9399,9 @@ first body
             .execute_raw("INSERT INTO agent_deregistrations VALUES (1, 30)")
             .unwrap();
 
-        let cmd = screen.submit_quick_reply_form(Some(&state));
+        let cmd = with_compose_lifecycle_roots(_dir.path(), || {
+            screen.submit_quick_reply_form(Some(&state))
+        });
         assert!(screen.quick_reply_form.as_ref().unwrap().is_submitting());
         assert!(
             screen
@@ -9494,7 +9528,9 @@ first body
             let admission = MessageBrowserScreen::live_quick_reply_recipient(&context, &config);
             if let Some(reason) = refusal {
                 assert!(admission.unwrap_err().contains(reason));
-                let cmd = screen.submit_quick_reply_form(Some(&state));
+                let cmd = with_compose_lifecycle_roots(_dir.path(), || {
+                    screen.submit_quick_reply_form(Some(&state))
+                });
                 let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
                 assert_eq!(status, "error");
                 let form = screen
@@ -9549,7 +9585,9 @@ first body
                 .execute_raw(change)
                 .unwrap();
             let before = compose_history_values(screen.db_conn.as_ref().unwrap());
-            let cmd = screen.submit_quick_reply_form(Some(&state));
+            let cmd = with_compose_lifecycle_roots(_dir.path(), || {
+                screen.submit_quick_reply_form(Some(&state))
+            });
             let (status, _, _) = crate::tui_screens::complete_operator_task(&mut screen, cmd);
             assert_eq!(status, "error");
             let form = screen
@@ -11152,7 +11190,8 @@ first body
     fn send_to_bluelake_cc_redfox(project_key: &str, subject: &str) -> i64 {
         let sent: serde_json::Value = serde_json::from_str(
             &block_on(mcp_agent_mail_tools::messaging::send_message(
-                &operator_tool_context(),
+                &operator_tool_context_for(project_key, "GreenCastle")
+                    .expect("selected operator actor"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 vec!["BlueLake".to_string()],
@@ -11174,9 +11213,7 @@ first body
             .expect("send_message"),
         )
         .expect("send_message JSON");
-        sent["deliveries"][0]["payload"]["id"]
-            .as_i64()
-            .expect("message id")
+        sent["message_id"].as_i64().expect("message id")
     }
 
     /// `(agent, read, acked)` for each recipient of one message, from the mailbox.
@@ -11325,7 +11362,8 @@ first body
         }
         let sent: serde_json::Value = serde_json::from_str(
             &block_on(mcp_agent_mail_tools::messaging::send_message(
-                &operator_tool_context(),
+                &operator_tool_context_for(project_key, "GreenCastle")
+                    .expect("selected operator actor"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 recipients,
@@ -11347,9 +11385,7 @@ first body
             .expect("send shared message"),
         )
         .expect("shared send JSON");
-        sent["deliveries"][0]["payload"]["id"]
-            .as_i64()
-            .expect("shared message id")
+        sent["message_id"].as_i64().expect("shared message id")
     }
 
     fn shared_recipient_receipts(id: i64) -> Vec<(String, Option<i64>, Option<i64>)> {

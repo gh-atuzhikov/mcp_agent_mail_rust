@@ -532,20 +532,43 @@ admissions.close()
         copied.chmod(0o600)
         repo.lease()
         self.assert_refused(repo.guard("pre-push", base=admitted))
-        repo.git("config", "core.ignorecase", "true")
+        original_case_policy = repo.git("config", "--bool", "core.ignorecase", check=False)
+        changed_case_policy = "false" if original_case_policy == "true" else "true"
+        repo.git("config", "core.ignorecase", changed_case_policy)
+        self.assertNotEqual(repo.git("config", "--bool", "core.ignorecase"), original_case_policy)
         self.assert_refused(repo.guard("pre-push", tip=admitted))
 
     def test_undecodable_git_path_is_never_certified_as_empty(self):
         repo = self.repository()
-        path = os.fsencode(repo.repo) + b"/\xff"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.write(fd, b"opaque path\n")
-        os.close(fd)
-        repo.git("add", "--all")
-        repo.git("commit", "-qm", "opaque path")
+        # Git trees retain raw byte paths even when APFS refuses to create
+        # their worktree spelling. Exercise the same immutable-commit guard
+        # with a real blob/index/tree/commit, without a substitute diff result.
+        blob = repo.git("hash-object", "-w", "--stdin", data="opaque path\n")
+        index_record = f"100644 {blob}\t".encode() + b"\xff\0"
+        indexed = subprocess.run(
+            ["git", "update-index", "-z", "--index-info"],
+            cwd=repo.repo, env=repo.env, input=index_record,
+            capture_output=True, timeout=20,
+        )
+        self.assertEqual(indexed.returncode, 0, indexed.stderr)
+        tree = repo.git("write-tree")
+        tip = repo.git("commit-tree", tree, "-p", repo.base, "-m", "opaque path")
+        repo.git("update-ref", "HEAD", tip)
+        committed = subprocess.run(
+            ["git", "ls-tree", "-z", tip], cwd=repo.repo, env=repo.env,
+            capture_output=True, timeout=20,
+        )
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.assertIn(b"\t\xff\0", committed.stdout)
+        index = repo.repo / ".git" / "index"
+        index_before = index.read_bytes()
         repo.install("post-commit")
-        self.assertIn("commit remains unadmitted", repo.guard("post-commit").stderr)
+        refused = repo.guard("post-commit")
+        self.assertIn("commit remains unadmitted", refused.stderr)
+        self.assertIn("can't decode byte 0xff", refused.stderr)
         self.assertEqual(repo.records(), [])
+        self.assertEqual(repo.git("rev-parse", "HEAD"), tip)
+        self.assertEqual(index.read_bytes(), index_before)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+throw "Binary installation is disabled in this fork. Build the reviewed fork commit with cargo build --locked --release --no-default-features --features portable; no upstream release is installed."
+
 $Owner = "Dicklesworthstone"
 $Repo = "mcp_agent_mail_rust"
 $Target = "x86_64-pc-windows-msvc"

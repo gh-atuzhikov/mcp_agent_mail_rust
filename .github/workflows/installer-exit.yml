@@ -1,5 +1,5 @@
 # Run offline lock/exit regressions for installer changes on each stock shell.
-# Full signed-release installation remains available through manual dispatch.
+# Manual dispatch also checks the original file/stdin policy refusal paths.
 name: Installer lock and exit status
 
 on:
@@ -7,11 +7,13 @@ on:
     branches: [main]
     paths:
       - install.sh
+      - install-local.sh
       - tests/installer/test_install_exit_status.sh
       - .github/workflows/installer-exit.yml
   pull_request:
     paths:
       - install.sh
+      - install-local.sh
       - tests/installer/test_install_exit_status.sh
       - .github/workflows/installer-exit.yml
   workflow_dispatch:
@@ -29,34 +31,30 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Check shell syntax and offline exit invariants
         shell: /bin/bash --noprofile --norc -e {0}
         run: |
           /bin/bash -n install.sh
           /bin/bash -n tests/installer/test_install_exit_status.sh
           /bin/bash tests/installer/test_install_exit_status.sh --unit
-      - name: Install signature verifier
-        if: github.event_name == 'workflow_dispatch'
-        shell: /bin/bash --noprofile --norc -e {0}
-        run: |
-          if [ "$(uname -s)" = Darwin ]; then
-            command -v minisign >/dev/null || brew install minisign
-          else
-            sudo apt-get update -qq
-            sudo apt-get install -y minisign
-          fi
-      - name: Verify full file and stdin installer exit paths
+      - name: Verify file and stdin binary-install refusal paths
         if: github.event_name == 'workflow_dispatch'
         shell: /bin/bash --noprofile --norc -e {0}
         run: /bin/bash tests/installer/test_install_exit_status.sh
+      - name: Package reproduction fixtures without following symlinks
+        if: always()
+        shell: /bin/bash --noprofile --norc -e {0}
+        run: COPYFILE_DISABLE=1 tar -czf .slop/installer-exit-evidence.tar.gz -C .slop installer-exit
       - name: Retain reproduction source and exit traces
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: installer-exit-${{ runner.os }}
           path: |
             install.sh
+            install-local.sh
             tests/installer/test_install_exit_status.sh
-            tests/artifacts/installer-exit/
+            .slop/installer-exit-evidence.tar.gz
+          include-hidden-files: true
           retention-days: 7

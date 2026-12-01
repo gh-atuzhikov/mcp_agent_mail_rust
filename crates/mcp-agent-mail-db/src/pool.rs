@@ -3586,9 +3586,10 @@ fn apply_journal_size_limit(conn: &DbConn, bytes: u64) -> Result<(), SqlError> {
 /// Holds new pool checkouts while one commit resets an over-limit WAL
 /// (br-v0ucm).
 ///
-/// FrankenSQLite refuses every checkpoint (`busy = 1`, nothing backfilled)
-/// while any concurrent transaction is active, and its autocheckpoint defers
-/// on the same condition. Under continuous load no such idle moment comes, so
+/// An active concurrent transaction prevents full checkpoint publication.
+/// PASSIVE can report `busy = 0` with nothing backfilled; blocking checkpoint
+/// modes report busy, and autocheckpoint defers on the same condition.
+/// Under continuous load no such idle moment comes, so
 /// the WAL grows without bound: 216-283 MB in 300 s of a paced 60-agent load.
 /// Every fresh connection rescans the whole WAL on open, so each one gets
 /// slower. A commit that finds the WAL past `journal_size_limit` closes this
@@ -14690,7 +14691,12 @@ struct HealthProbeContention {
     cause: std::io::Error,
 }
 
-fn is_health_probe_contention(error: &SqlError) -> bool {
+/// True only for an exhausted native family-staging contention witness.
+///
+/// Generic I/O failures, including unrelated `WouldBlock` errors, are not
+/// authority to retry diagnostics through a guarded logical snapshot.
+#[must_use]
+pub fn is_health_probe_contention(error: &SqlError) -> bool {
     matches!(error, SqlError::Io(io) if io.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<HealthProbeContention>))
 }
 
@@ -23722,7 +23728,9 @@ mod tests {
             }
         }
 
-        let root = tempfile::tempdir().unwrap();
+        // Snapshot allocation freezes the canonical root. Enumerate that same
+        // spelling so the parent's live lease is not counted as a child lease.
+        let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         let live = EphemeralSnapshotTempDir::new_in(KINDS[0], root.path()).unwrap();
         let mut child = ChildGuard(
             std::process::Command::new(std::env::current_exe().unwrap())
@@ -32715,15 +32723,54 @@ mod tests {
         );
     }
 
+    fn checkpointed_startup_recovery_fixture(
+        seed: &Path,
+        storage_root: &Path,
+    ) -> (Vec<(i64, i64, String)>, i64) {
+        seed_reconstructed_primary_from_archive(seed, storage_root);
+        let source = DbConn::open_file(seed.to_str().unwrap()).unwrap();
+        source
+            .execute_raw("UPDATE message_recipients SET read_ts = 1000000, ack_ts = 2000000")
+            .unwrap();
+        let identities = source
+            .query_sync("SELECT id, project_id, name FROM agents ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("id").unwrap(),
+                    row.get_named("project_id").unwrap(),
+                    row.get_named("name").unwrap(),
+                )
+            })
+            .collect();
+        let recipient: i64 = source
+            .query_sync("SELECT agent_id FROM message_recipients", &[])
+            .unwrap()[0]
+            .get_named("agent_id")
+            .unwrap();
+        // Seal the intact mailbox's real identities, receipts and cursor
+        // authority before losing the live primary. Archive-only salvage
+        // without these witnesses must continue to refuse state loss.
+        crate::reconstruct_state::checkpoint_cursor(&source, storage_root).unwrap();
+        crate::reconstruct_state::record_issued_cursor(storage_root, 70_000).unwrap();
+        let checkpoint = crate::recovery_state::ensure_checkpoint(&source, storage_root).unwrap();
+        assert_eq!(checkpoint.receipts, 1);
+        crate::close_db_conn(source, "seal startup recovery fixture");
+        (identities, recipient)
+    }
+
     #[test]
     fn startup_integrity_check_recovers_corrupt_primary_under_admission() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+            .expect("canonical tempdir");
         let primary = dir.path().join("startup_corrupt.db");
         let storage_root = dir.path().join("archive");
         // Archive-aware startup must restore durable mail, never turn an
         // unrecoverable mailbox into an empty healthy database. Reuse the
         // real archive fixture, with its seed DB outside the primary family.
-        seed_reconstructed_primary_from_archive(&dir.path().join("seed.db"), &storage_root);
+        let (identities_before, recipient) =
+            checkpointed_startup_recovery_fixture(&dir.path().join("seed.db"), &storage_root);
         std::fs::write(&primary, b"not-a-sqlite-file").expect("write corrupt file");
         let breaker_lock = crate::recovery_breaker::breaker_lock_path(&primary);
         assert!(
@@ -32771,6 +32818,32 @@ mod tests {
             rows[0].get_named::<String>("body_md").unwrap().trim(),
             "first body"
         );
+        let identities = recovered
+            .query_sync("SELECT id, project_id, name FROM agents ORDER BY id", &[])
+            .unwrap();
+        assert_eq!(identities.len(), identities_before.len());
+        for (row, (id, project, name)) in identities.iter().zip(identities_before) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), id);
+            assert_eq!(row.get_named::<i64>("project_id").unwrap(), project);
+            assert_eq!(row.get_named::<String>("name").unwrap(), name);
+        }
+        let receipts = recovered
+            .query_sync(
+                "SELECT agent_id, read_ts, ack_ts FROM message_recipients",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].get_named::<i64>("agent_id").unwrap(), recipient);
+        assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 1_000_000);
+        assert_eq!(receipts[0].get_named::<i64>("ack_ts").unwrap(), 2_000_000);
+        let cursors = recovered
+            .query_sync(
+                "SELECT MIN(pruned_through_seq) AS floor FROM inbox_delivery_cursor_state",
+                &[],
+            )
+            .unwrap();
+        assert!(cursors[0].get_named::<i64>("floor").unwrap() > 70_000);
         assert!(
             std::fs::read_dir(dir.path())
                 .expect("read recovery artifacts")
@@ -35154,7 +35227,9 @@ mod tests {
             "activation_failure",
             "opened_owner",
         ] {
-            let dir = tempfile::tempdir().unwrap();
+            // This calls the inner promotion boundary directly; supply the
+            // canonical paths established by its public entrypoint.
+            let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
             let primary = dir.path().join("handoff.sqlite3");
             let candidate = dir.path().join("candidate.sqlite3");
             let storage = dir.path().join("archive");
@@ -40172,6 +40247,29 @@ mod tests {
         assert_eq!(cleared.consecutive_failures, 0);
     }
 
+    #[test]
+    fn health_probe_contention_requires_native_typed_witness() {
+        for kind in [
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::NotFound,
+        ] {
+            let error = SqlError::Io(std::io::Error::new(
+                kind,
+                "database is busy: failed to stage source-byte-neutral SQLite health probe",
+            ));
+            assert!(!is_health_probe_contention(&error));
+        }
+        let error = SqlError::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            HealthProbeContention {
+                path: PathBuf::from("unopened-test-path"),
+                cause: std::io::Error::from(std::io::ErrorKind::WouldBlock),
+            },
+        ));
+        assert!(is_health_probe_contention(&error));
+    }
+
     /// br-txx8u: recovery that fails because the host ran out of space, quota
     /// or writable storage says nothing about the database, so repeated such
     /// failures never trip the breaker, and they leave earlier history as it
@@ -42178,12 +42276,16 @@ mod tests {
             "---json\n{not json\n---\n",
         )
         .unwrap();
+        let bytes_before = std::fs::read(&primary).unwrap();
+        let identity_before = primary_identity(&primary);
         let outcome = crate::reconstruct::apply_archive_ahead_delta(&primary, &storage_root, 64)
             .expect("apply");
         assert!(
-            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r.contains("failed to parse")),
+            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r == "1 archive message file(s) or directory entries could not be read or parsed; a partial delta must not be applied"),
             "{outcome:?}"
         );
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes_before);
+        assert_eq!(primary_identity(&primary), identity_before);
         assert_eq!(
             count_messages(&primary),
             1,
@@ -46457,9 +46559,8 @@ mod tests {
             .build()
             .expect("build runtime");
         let cx = asupersync::Cx::for_testing();
-        let tmp = tempfile::TempDir::new_in("/tmp").expect("tempdir");
-        let storage_root = tmp.path().join("storage");
-        std::fs::create_dir_all(&storage_root).expect("storage root");
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical fixture root");
         let busy = || {
             SqlError::Custom(
                 "sqlite init stage=migrate_to_latest_base failed: Query error: database is busy"
@@ -46467,7 +46568,12 @@ mod tests {
             )
         };
         let init = |name: &str, faults: Vec<SqlError>| {
-            let db_path = tmp.path().join(name);
+            let db_path = root.join(name);
+            // A successful initialization emits durable recovery evidence.
+            // Separate mailboxes keep that evidence from preempting a later
+            // case's independent open/migration failure injection.
+            let storage_root = root.join(format!("{name}.storage"));
+            std::fs::create_dir_all(&storage_root).expect("case storage root");
             SQLITE_INIT_FAULTS.with(|queue| *queue.borrow_mut() = faults.into());
             SQLITE_INIT_BUSY_RETRIES.with(|retries| retries.set(0));
             let out = rt.block_on(initialize_sqlite_file_once(

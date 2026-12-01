@@ -26,19 +26,19 @@ e2e_init_artifacts
 e2e_banner "HTTP Streamable (Stateless JSON) E2E Test Suite"
 
 if ! command -v curl >/dev/null 2>&1; then
-    e2e_log "curl not found; skipping suite"
-    e2e_skip "curl required"
+    e2e_log "curl not found; cannot execute the suite"
+    e2e_fail "curl required"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
     e2e_summary
-    exit 0
+    exit 1
 fi
 
 if ! command -v python3 >/dev/null 2>&1; then
-    e2e_log "python3 not found; skipping suite"
-    e2e_skip "python3 required"
+    e2e_log "python3 not found; cannot execute the suite"
+    e2e_fail "python3 required"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
     e2e_summary
-    exit 0
+    exit 1
 fi
 
 fail_fast_if_needed() {
@@ -58,7 +58,7 @@ http_post_json() {
     local case_dir="${E2E_ARTIFACT_DIR}/${case_id}"
     local flat_curl_args="${E2E_ARTIFACT_DIR}/${case_id}_curl_args.txt"
 
-    if ! e2e_rpc_call_raw "${case_id}" "${url}" "${payload}" "$@"; then
+    if ! e2e_rpc_call_raw "${case_id}" "${url}" "${payload}" "Authorization: Bearer ${TOKEN}" "$@"; then
         :
     fi
 
@@ -89,8 +89,9 @@ raw_http_post_missing_content_type() {
     local request_txt="${E2E_ARTIFACT_DIR}/${case_id}_raw_request.txt"
     local response_txt="${E2E_ARTIFACT_DIR}/${case_id}_raw_response.txt"
 
-    python3 - <<'PY' "$host" "$port" "$path" "$payload" "$out_json" "$request_txt" "$response_txt"
+    E2E_STREAMABLE_TOKEN="${TOKEN}" python3 - <<'PY' "$host" "$port" "$path" "$payload" "$out_json" "$request_txt" "$response_txt"
 import json
+import os
 import socket
 import sys
 
@@ -105,6 +106,7 @@ resp_path = sys.argv[7]
 req = (
     f"POST {path} HTTP/1.1\r\n"
     f"Host: {host}:{port}\r\n"
+    f"Authorization: Bearer {os.environ['E2E_STREAMABLE_TOKEN']}\r\n"
     f"Content-Length: {len(payload)}\r\n"
     f"Connection: close\r\n"
     f"\r\n"
@@ -191,12 +193,13 @@ case_headers() {
 WORK="$(e2e_mktemp "e2e_http_streamable")"
 DB_PATH="${WORK}/db.sqlite3"
 STORAGE_ROOT="${WORK}/storage_root"
-TOKEN="e2e-token"
+TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 
 if ! e2e_start_server_with_logs "${DB_PATH}" "${STORAGE_ROOT}" "http_streamable" \
     "HTTP_BEARER_TOKEN=${TOKEN}" \
-    "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=1" \
-    "HTTP_RBAC_ENABLED=0" \
+    "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0" \
+    "HTTP_RBAC_ENABLED=1" \
+    "TUI_ENABLED=false" \
     "HTTP_RATE_LIMIT_ENABLED=0" \
     "HTTP_JWT_ENABLED=0"; then
     e2e_fail "server failed to start"

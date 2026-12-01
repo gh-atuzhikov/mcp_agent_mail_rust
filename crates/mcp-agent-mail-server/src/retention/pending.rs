@@ -307,9 +307,17 @@ struct ReplayWorker {
 }
 
 impl ReplayWorker {
-    fn spawn(config: &Config, kind: journal_scan::Kind) -> std::io::Result<Self> {
+    fn spawn(
+        config: &Config,
+        kind: journal_scan::Kind,
+        runtime: &asupersync::runtime::Runtime,
+    ) -> std::io::Result<Self> {
         let config = config.clone();
-        Self::spawn_with(kind, move |shutdown| run(&config, kind, shutdown))
+        let runtime = runtime.clone();
+        Self::spawn_with(kind, move |shutdown| {
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            fastmcp_core::runtime::with_caller_context(&cx, || run(&config, kind, shutdown));
+        })
     }
 
     fn spawn_with(
@@ -405,7 +413,7 @@ fn selected_replay_group<'a>(
     })
 }
 
-pub(super) fn start(config: &Config) {
+pub(super) fn start(config: &Config, runtime: &asupersync::runtime::Runtime) {
     // There is no persistent mailbox to recover for an in-memory database.
     if mcp_agent_mail_core::disk::sqlite_file_path_from_database_url(&config.database_url).is_none()
     {
@@ -414,7 +422,7 @@ pub(super) fn start(config: &Config) {
     let mut workers = WORKERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let service = workers.get_or_insert_with(|| supervision::Service::new(config));
+    let service = workers.get_or_insert_with(|| supervision::Service::new(config, runtime));
     let retargeted = service.config.database_url != config.database_url
         || service.config.storage_root != config.storage_root;
     let started = service.ensure_running();
@@ -496,9 +504,16 @@ fn run(config: &Config, kind: journal_scan::Kind, shutdown: &AtomicBool) {
                 ),
             }
         }
-        let [ack, release] = fastmcp_core::block_on(async {
-            match Cx::current() {
-                Some(cx) => {
+        let [ack, release] = Cx::current().map_or_else(
+            || {
+                [
+                    Err("durable replay has no runtime context".to_string()),
+                    Err("durable replay has no runtime context".to_string()),
+                ]
+            },
+            |cx| {
+                fastmcp_core::runtime::poll_on_cx(
+                    &cx,
                     replay_snapshots(
                         &cx,
                         pool.as_ref(),
@@ -506,15 +521,10 @@ fn run(config: &Config, kind: journal_scan::Kind, shutdown: &AtomicBool) {
                         &mut cursors,
                         shutdown,
                         snapshots,
-                    )
-                    .await
-                }
-                None => [
-                    Err("durable replay has no runtime context".to_string()),
-                    Err("durable replay has no runtime context".to_string()),
-                ],
-            }
-        });
+                    ),
+                )
+            },
+        );
         let result = match kind {
             journal_scan::Kind::Ack => ack,
             journal_scan::Kind::Release => release,
@@ -1032,6 +1042,9 @@ mod tests {
 
             // Declare the replay slots first so unwinding drops/unlocks the
             // lock owner before joining a replay which may be waiting on it.
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("owned replay test runtime");
             let mut workers: ReplayWorkerSlots = [None, None];
             let (locked_tx, locked_rx) = std::sync::mpsc::channel();
             let (unlocked_tx, unlocked_rx) = std::sync::mpsc::channel();
@@ -1053,7 +1066,8 @@ mod tests {
             })
             .unwrap();
             locked_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            workers[1] = Some(ReplayWorker::spawn(&config, journal_scan::Kind::Release).unwrap());
+            workers[1] =
+                Some(ReplayWorker::spawn(&config, journal_scan::Kind::Release, &runtime).unwrap());
             let release_applied = wait_for_replay_observation(|| {
                 fastmcp_core::block_on(queries::get_reservations_by_ids(&cx, &pool, &[lease_id]))
                     .into_result()
@@ -1065,8 +1079,9 @@ mod tests {
                 &config, "replay", "BlueLake", message_id, "test", "outage", None,
             )
             .unwrap();
-            let spawn_errors =
-                ensure_replay_workers(&mut workers, |kind| ReplayWorker::spawn(&config, kind));
+            let spawn_errors = ensure_replay_workers(&mut workers, |kind| {
+                ReplayWorker::spawn(&config, kind, &runtime)
+            });
             let ack_completed = wait_for_replay_observation(|| {
                 journal::read_queued_ack_intents(&config).is_ok_and(|intents| intents.is_empty())
             });

@@ -815,6 +815,10 @@ fn main() {
                     std::process::exit(2);
                 }
             }
+            if let Err(err) = mcp_agent_mail_server::validate_http_security(&config) {
+                eprintln!("Error: {err}");
+                std::process::exit(2);
+            }
             let reuse_running_enabled = resolve_reuse_running_setting(
                 reuse_running,
                 no_reuse_running,

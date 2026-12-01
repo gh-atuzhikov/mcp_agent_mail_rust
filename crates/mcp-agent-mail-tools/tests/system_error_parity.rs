@@ -41,10 +41,17 @@ where
     let db_path = format!("/tmp/system-error-parity-{env_suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/system-error-storage-{env_suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
     with_process_env_overrides_for_test(
         &[
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", projects_root.to_str().unwrap()),
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
             ("DATABASE_POOL_SIZE", "1"),
             ("DATABASE_MAX_OVERFLOW", "0"),
         ],
@@ -155,8 +162,9 @@ fn resource_busy_matches_python() {
 #[test]
 fn register_agent_under_sqlite_lock_maps_to_resource_busy() {
     run_serial_async_with_env(|cx, db_path| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/resource-busy-tool-path-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key =
+            crate::project_fixture(&format!("resource-busy-tool-path-{}", unique_suffix()));
 
         ensure_project(&ctx, project_key.clone(), None)
             .await
@@ -190,6 +198,7 @@ fn register_agent_under_sqlite_lock_maps_to_resource_busy() {
             "gpt-5".to_string(),
             Some("BlueLake".to_string()),
             Some("system error parity test".to_string()),
+            None,
             None,
             None,
             None,

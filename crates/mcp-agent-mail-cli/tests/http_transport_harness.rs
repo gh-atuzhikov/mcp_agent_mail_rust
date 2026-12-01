@@ -219,7 +219,7 @@ fn native_http_transport_gate() {
         suite_spec.suite_name,
         run_root.display()
     );
-    let strict_mode = bool_env("AM_E2E_HTTP_REQUIRE_PASS");
+    let strict_mode = bool_env("CI") || bool_env("AM_E2E_HTTP_REQUIRE_PASS");
     let include_focused_subsuites = if suite_spec.supports_focused_subsuites {
         std::env::var("AM_E2E_HTTP_INCLUDE_FOCUSED_SUBSUITES")
             .map(|raw| raw != "0")
@@ -272,13 +272,37 @@ fn native_http_transport_gate() {
         Some(dst.display().to_string())
     });
 
-    let passed = outcome.exit_code == Some(0) && !outcome.timed_out;
+    let completed_http = suite_spec.suite_name != "http"
+        || new_runs.iter().any(|run_name| {
+            let root = legacy_root.join(run_name);
+            if fs::read_to_string(root.join("http-suite-complete.txt"))
+                .ok()
+                .as_deref()
+                != Some("complete\n")
+            {
+                return false;
+            }
+            let Ok(bytes) = fs::read(root.join("summary.json")) else {
+                return false;
+            };
+            let Ok(summary) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return false;
+            };
+            summary["suite"] == "http"
+                && summary["fail"].as_u64() == Some(0)
+                && summary["skip"].as_u64() == Some(0)
+                && summary["pass"].as_u64().is_some_and(|passed| passed > 0)
+        });
+    let passed = outcome.exit_code == Some(0) && !outcome.timed_out && completed_http;
     let mut notes = Vec::new();
     if new_runs.is_empty() {
         notes.push("No new legacy HTTP artifact run was detected.".to_string());
     }
     if outcome.timed_out {
         notes.push("Adapter execution timed out.".to_string());
+    }
+    if !completed_http {
+        notes.push("HTTP adapter did not complete all scenarios with passing assertions and a final completion marker.".to_string());
     }
     if outcome.exit_code != Some(0) {
         notes.push(format!(
@@ -317,10 +341,11 @@ fn native_http_transport_gate() {
     if strict_mode {
         assert!(
             passed,
-            "{} adapter failed (exit={:?}, timed_out={})\nstdout:\n{}\nstderr:\n{}",
+            "{} adapter failed (exit={:?}, timed_out={}, completed_http={})\nstdout:\n{}\nstderr:\n{}",
             suite_spec.suite_name,
             outcome.exit_code,
             outcome.timed_out,
+            completed_http,
             outcome.stdout,
             outcome.stderr
         );

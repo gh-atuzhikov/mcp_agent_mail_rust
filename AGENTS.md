@@ -101,12 +101,12 @@ We only use **Cargo** in this project, NEVER any other package manager.
 
 | Crate | Purpose |
 |-------|---------|
-| `asupersync` (`=0.5.0`, Git revision `2946438a5d2bd164c9aee73a5ea079afe0c13907`) | Structured async runtime (channels, sync, regions, HTTP, testing); immutable 0.5 repair returns HTTP errors for malformed request heads and includes the resume-factory Send fix, without splitting the shared runtime type graph |
-| `fastmcp-rust` (`0.13.0`, crates.io; imported as `fastmcp`) | MCP protocol implementation; `Cargo.lock` selects the 0.13.0 registry family on Asupersync 0.5 |
-| `sqlmodel` (`=0.5.1`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; core/pool/FrankenSQLite driver use immutable revision `ca959f89` for cancellation-safe acquisition, bounded teardown and synchronous driver retirement. Runtime `DbConn` uses FrankenSQLite `=0.4.13` with only `fsqlite-core` patched to immutable Git revision `e7ffeff4` (package version 0.4.14) for transaction-bound archive headers and bounded zero-filled WAL certificate recovery with validated enclosing records; its other 19 engine packages remain registry 0.4.13 |
-| `sqlmodel-sqlite` (`=0.5.1`, bundles C SQLite statically) | `CanonicalDbConn`: verification and recovery cross-checks only (doctor double-probe, reconstruct, legacy import); never the runtime mailbox path |
+| `asupersync` (`=0.6.2`, crates.io) | Structured async runtime; published source descends from the earlier `2946438` repair. The locked runtime family must remain unified |
+| `fastmcp-rust` (`0.14.0`; imported as `fastmcp`) | MCP protocol implementation; the eight-crate family is pinned to official Git revision `7f6c8302bd90cdc4f7610726c6ae49017d5b02f0` for the URL 2.5.9 repair on Asupersync 0.6.2 |
+| `sqlmodel` (`=0.6.0`, crates.io) + `sqlmodel-frankensqlite` | SQLite ORM; the published family descends from `ca959f89`. Runtime FrankenSQLite `=0.5.1` descends from the earlier `e7ffeff4` recovery repair; Cargo.lock pins registry checksums |
+| `sqlmodel-sqlite` (`=0.6.0`, bundles C SQLite statically) | `CanonicalDbConn`: verification and recovery cross-checks only (doctor double-probe, reconstruct, legacy import); never the runtime mailbox path |
 | `ftui` / `ftui-*` (`0.7.0`, FrankenTUI) | TUI rendering for operations console; facade defaults disabled, platform-specific backends selected by the server |
-| `frankensearch` (`0.6.1`, git revision `616c9a7a6bdada97d81f760808996911ba3be294`, aligned with dist.yml's `FRANKENSEARCH_COMMIT`) | Optional `hybrid` integration for semantic retrieval and reranking; portable lexical Search V3 uses the local `TantivyBridge`. Cargo uses the immutable revision directly; no sibling checkout is required. Its reranker shares the Asupersync 0.5 caller context, and its rustix 1.1.5 requirement agrees with FastMCP |
+| `frankensearch` (`=0.8.0`, crates.io; component crates `=0.5.0`) | Optional `hybrid` retrieval and reranking; portable lexical Search V3 uses the local `TantivyBridge`. Published source descends from `616c9a7`, shares Asupersync 0.6.2, and is aligned with dist.yml's source revision. Remaining advisory dispositions require the exact source and feature evidence described in SECURITY.md |
 | `br` (installed external CLI) | Issue tracking integration; database-free directory discovery through `br --no-db config path --json`, then workspace-pinned read-only queries. No embedded Beads storage engine |
 | `franken-agent-detection` (`0.3.7`) | Installed coding-agent detection for setup/doctor |
 | `serde` + `serde_json` | JSON serialization for MCP protocol |
@@ -724,7 +724,7 @@ documented (GH#290).
 - **Write-behind cache** — dual-indexed ReadCache with deferred touch batching (30s flush)
 - **Async git commit coalescer** — batches writes to avoid commit storms
 - **i64 microseconds** for all timestamps — no chrono NaiveDateTime in storage layer
-- **Search V3** — portable lexical retrieval uses the local `TantivyBridge`; release binaries (dist.yml, Dockerfiles) use `--features portable`. Optional FrankenSearch semantic retrieval and hybrid fusion require the `hybrid` feature (enabled in default-feature source builds such as `install-local.sh`) and the runtime opt-in `AM_SEARCH_SEMANTIC_ENABLED=true`.
+- **Search V3** — portable lexical retrieval uses the local `TantivyBridge`; release binaries (dist.yml, Dockerfiles) use `--features portable`. Optional FrankenSearch semantic retrieval and hybrid fusion require the `hybrid` feature (enabled in reviewed default-feature `--from-source` builds) and the runtime opt-in `AM_SEARCH_SEMANTIC_ENABLED=true`.
 - **Compatibility testing** against intentionally retained Python wire contracts,
   plus Rust-native durability and behavior fixtures. The Rust implementation is
   authoritative; legacy parity never overrides reliability, security, bounded

@@ -2267,6 +2267,16 @@ fn live_read_lane_does_not_retain_request_scopes() {
 #[test]
 fn live_read_lane_observes_profile_policy_inbox_and_retirement_writes() {
     let (pool, dir) = make_pool();
+    // This pre-migrated fixture skips startup initialization. Materialize its
+    // archive authority before retaining a live wrapper, as normal startup
+    // does; otherwise the first receipt publication adds a directory identity
+    // to the pool-cache key and correctly selects a different engine wrapper.
+    std::fs::create_dir_all(pool.storage_root()).expect("materialize private archive authority");
+    assert_eq!(
+        pool.storage_root().canonicalize().unwrap(),
+        pool.storage_root(),
+        "the test holds one canonical filesystem authority across its writes"
+    );
     let project_id = setup_project(&pool);
     let agent_id = setup_agent(&pool, project_id, "GoldFox");
     let message_id = send_msg(

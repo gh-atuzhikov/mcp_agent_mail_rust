@@ -484,6 +484,13 @@ async fn resolve_authorized_agent_name(
         other => db_outcome_to_mcp_result(other)?,
     };
     crate::session_identity::authorize_actor(ctx, &agent, false, "manage build slots")?;
+    if let Some(agent_id) = agent.id {
+        // Cleanup may act for an inactive holder, but a cached prior
+        // incarnation must never release a replacement identity's leases.
+        agent = db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, agent_id).await,
+        )?;
+    }
     let deregistered_at = if !matches!(operation, SlotOperation::Release)
         && let Some(agent_id) = agent.id
     {
@@ -491,9 +498,6 @@ async fn resolve_authorized_agent_name(
         // lifecycle to admit new filesystem work. Another process can retire
         // it without invalidating this process's cache, and a permanent ledger
         // entry is authoritative even when the profile has no tombstone text.
-        agent = db_outcome_to_mcp_result(
-            mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, agent_id).await,
-        )?;
         db_outcome_to_mcp_result(
             mcp_agent_mail_db::queries::get_agent_deregistered_at(ctx.cx(), pool, agent_id).await,
         )?
@@ -2290,28 +2294,24 @@ mod tests {
     fn lifecycle_mailbox(
         test: impl FnOnce(&McpContext, &mcp_agent_mail_db::DbPool, &Config, &str),
     ) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage_root = temp.path().join("archive");
-        let project = temp.path().join("project");
-        std::fs::create_dir_all(&storage_root).unwrap();
-        std::fs::create_dir_all(&project).unwrap();
-        let database_url =
-            mcp_agent_mail_core::disk::sqlite_url_from_path(&temp.path().join("mail.sqlite3"));
-        let root = storage_root.to_string_lossy().into_owned();
-        let key = project.to_string_lossy().into_owned();
-        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "build slot lifecycle",
             &[
-                ("DATABASE_URL", database_url.as_str()),
-                ("STORAGE_ROOT", root.as_str()),
                 ("WORKTREES_ENABLED", "true"),
                 ("MESSAGING_SESSION_IDENTITY", "true"),
             ],
-            || {
-                Config::reset_cached();
+            |mailbox| {
+                let key = mailbox.project_key("lifecycle");
                 let config = Config::get();
-                let pool = get_db_pool().unwrap();
+                let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
+                    .worker_threads(2)
+                    .build()
+                    .unwrap();
+                let pool = runtime.block_on(async { get_db_pool().unwrap() });
                 let ctx = McpContext::with_state(
-                    asupersync::Cx::for_testing(),
+                    runtime.request_cx_with_budget(asupersync::Budget::INFINITE),
                     1,
                     fastmcp_core::SessionState::new(),
                 );
@@ -2323,10 +2323,27 @@ mod tests {
                     "INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'slot-lifecycle', '{escaped_key}', 1)"
                 )).unwrap();
                 conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES(81, 71, 'BlueLake', 'test', 'test', 'active', 1, 1), (82, 71, 'RedStone', 'test', 'test', '[DEREGISTERED at 2026-10-01 00:00:00] imported identity', 1, 1)").unwrap();
+                conn.execute_raw("UPDATE agents SET registration_token = 'private-slot-fixture-token' WHERE id = 81").unwrap();
                 drop(conn);
+                runtime
+                    .block_on(crate::identity::register_agent(
+                        &ctx,
+                        key.clone(),
+                        "test".into(),
+                        "test".into(),
+                        Some("BlueLake".into()),
+                        Some("active".into()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("private-slot-fixture-token".into()),
+                    ))
+                    .expect("fixture client proves and retains BlueLake ownership");
                 test(&ctx, &pool, &config, &key);
                 drop(pool);
-                Config::reset_cached();
             },
         );
     }
@@ -2440,6 +2457,29 @@ mod tests {
             let path = lease_path_for_holder(&existing, "RedStone", None);
             let before = std::fs::read(&path).unwrap();
             fastmcp_core::block_on(async {
+                // Establish ownership while active, then import the tombstone.
+                // The lifecycle assertion must not be preempted by missing proof.
+                let external = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).unwrap();
+                external.execute_raw("UPDATE agents SET task_description = 'active', registration_token = 'private-redstone-fixture-token' WHERE id = 82").unwrap();
+                crate::identity::register_agent(
+                    ctx,
+                    key.into(),
+                    "test".into(),
+                    "test".into(),
+                    Some("RedStone".into()),
+                    Some("active".into()),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("private-redstone-fixture-token".into()),
+                )
+                .await
+                .unwrap();
+                external.execute_raw("UPDATE agents SET task_description = '[DEREGISTERED at 2026-10-01 00:00:00] imported identity' WHERE id = 82").unwrap();
+                drop(external);
                 let acquire_error = acquire_build_slot(
                     ctx,
                     key.into(),
@@ -2474,7 +2514,7 @@ mod tests {
                         .released
                 );
                 let row = db_outcome_to_mcp_result(
-                    mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "RedStone").await,
+                    mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, 82).await,
                 )
                 .unwrap();
                 assert!(row.retired_at.is_none());
@@ -2674,6 +2714,59 @@ mod tests {
     }
 
     #[test]
+    fn public_slot_release_rejects_a_cached_prior_incarnation_before_writing() {
+        lifecycle_mailbox(|ctx, pool, config, key| {
+            fastmcp_core::block_on(async {
+                acquire_build_slot(
+                    ctx,
+                    key.into(),
+                    "BlueLake".into(),
+                    "replacement".into(),
+                    Some(3600),
+                    None,
+                )
+                .await
+                .unwrap();
+                let root = project_archive_root(config, "slot-lifecycle");
+                let path = lease_path_for_holder(&slot_dir(&root, "replacement"), "BlueLake", None);
+                let before = std::fs::read(&path).unwrap();
+                let cached = mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "BlueLake")
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert!(crate::session_identity::holds(ctx, &cached));
+                let external = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).unwrap();
+                external
+                    .execute_raw("UPDATE agents SET inception_ts = inception_ts + 1 WHERE id = 81")
+                    .unwrap();
+                drop(external);
+                let still_cached =
+                    mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "BlueLake")
+                        .await
+                        .into_result()
+                        .unwrap();
+                assert_eq!(
+                    still_cached.inception_ts, cached.inception_ts,
+                    "the regression must exercise stale cached ownership"
+                );
+                let error =
+                    release_build_slot(ctx, key.into(), "BlueLake".into(), "replacement".into())
+                        .await
+                        .unwrap_err();
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+                assert_eq!(
+                    std::fs::read(&path).unwrap(),
+                    before,
+                    "a prior incarnation cannot release the replacement's name-keyed lease"
+                );
+            });
+        });
+    }
+
+    #[test]
     fn public_slot_release_does_not_bypass_session_authority_for_inactive_peers() {
         lifecycle_mailbox(|ctx, pool, config, key| {
             let root = project_archive_root(config, "slot-lifecycle");
@@ -2716,8 +2809,8 @@ mod tests {
     }
 
     #[test]
-    fn public_slots_preserve_trusted_local_unregistered_callers() {
-        lifecycle_mailbox(|ctx, pool, _, key| {
+    fn public_slots_refuse_unregistered_callers_without_identity_proof() {
+        lifecycle_mailbox(|ctx, pool, config, key| {
             fastmcp_core::block_on(async {
                 let acquired = acquire_build_slot(
                     ctx,
@@ -2727,15 +2820,7 @@ mod tests {
                     None,
                     None,
                 )
-                .await
-                .unwrap();
-                assert_eq!(
-                    serde_json::from_str::<AcquireBuildSlotResponse>(&acquired)
-                        .unwrap()
-                        .granted
-                        .agent,
-                    "GreenCastle"
-                );
+                .await;
                 let renewed = renew_build_slot(
                     ctx,
                     key.into(),
@@ -2743,25 +2828,26 @@ mod tests {
                     "unregistered".into(),
                     None,
                 )
-                .await
-                .unwrap();
-                assert!(
-                    serde_json::from_str::<RenewBuildSlotResponse>(&renewed)
-                        .unwrap()
-                        .renewed
-                );
+                .await;
                 let released = release_build_slot(
                     ctx,
                     key.into(),
                     "GreenCastle".into(),
                     "unregistered".into(),
                 )
-                .await
-                .unwrap();
+                .await;
+                for result in [acquired, renewed, released] {
+                    assert_eq!(
+                        result.as_ref().err().and_then(crate::tool_error_code),
+                        Some("SESSION_IDENTITY_MISMATCH")
+                    );
+                }
                 assert!(
-                    serde_json::from_str::<ReleaseBuildSlotResponse>(&released)
-                        .unwrap()
-                        .released
+                    !slot_dir(
+                        &project_archive_root(config, "slot-lifecycle"),
+                        "unregistered"
+                    )
+                    .exists()
                 );
                 assert!(matches!(
                     mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, 71, "GreenCastle").await,

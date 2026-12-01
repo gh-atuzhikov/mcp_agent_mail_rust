@@ -28,7 +28,8 @@ pub const DEFAULT_RUNS: u32 = 10;
 pub const QUICK_WARMUP: u32 = 1;
 /// Measured iterations for `--quick`.
 pub const QUICK_RUNS: u32 = 3;
-/// Human key used by operational benchmark fixtures.
+/// Logical command/signature template, replaced with the private fixture path
+/// before execution. Never grants authority to the host's `/tmp/bench`.
 pub const BENCH_PROJECT_HUMAN_KEY: &str = "/tmp/bench";
 /// Deterministic slug used for operational benchmark fixtures.
 pub const BENCH_PROJECT_SLUG: &str = "tmp-bench";
@@ -412,11 +413,11 @@ fn db_error(context: &'static str, err: impl std::fmt::Display) -> BenchSeedErro
     }
 }
 
-fn select_project_id(conn: &DbConn) -> Result<Option<i64>, BenchSeedError> {
+fn select_project_id(conn: &DbConn, project_key: &str) -> Result<Option<i64>, BenchSeedError> {
     let rows = conn
         .query_sync(
             "SELECT id FROM projects WHERE human_key = ? ORDER BY id ASC LIMIT 1",
-            &[Value::Text(BENCH_PROJECT_HUMAN_KEY.to_string())],
+            &[Value::Text(project_key.to_string())],
         )
         .map_err(|e| db_error("selecting benchmark project", e))?;
     Ok(rows.first().and_then(|row| row.get_named("id").ok()))
@@ -452,8 +453,8 @@ fn count_project_messages(conn: &DbConn, project_id: i64) -> Result<i64, BenchSe
         .unwrap_or(0))
 }
 
-fn ensure_project(conn: &DbConn, now_us: i64) -> Result<i64, BenchSeedError> {
-    if let Some(project_id) = select_project_id(conn)? {
+fn ensure_project(conn: &DbConn, project_key: &str, now_us: i64) -> Result<i64, BenchSeedError> {
+    if let Some(project_id) = select_project_id(conn, project_key)? {
         return Ok(project_id);
     }
 
@@ -461,12 +462,12 @@ fn ensure_project(conn: &DbConn, now_us: i64) -> Result<i64, BenchSeedError> {
         "INSERT INTO projects (slug, human_key, created_at) VALUES (?, ?, ?)",
         &[
             Value::Text(BENCH_PROJECT_SLUG.to_string()),
-            Value::Text(BENCH_PROJECT_HUMAN_KEY.to_string()),
+            Value::Text(project_key.to_string()),
             Value::BigInt(now_us),
         ],
     )
     .map_err(|e| db_error("creating benchmark project", e))?;
-    select_project_id(conn)?.ok_or(BenchSeedError::MissingRow("project"))
+    select_project_id(conn, project_key)?.ok_or(BenchSeedError::MissingRow("project"))
 }
 
 fn purge_project_rows(conn: &DbConn, project_id: i64) -> Result<(), BenchSeedError> {
@@ -523,11 +524,13 @@ fn insert_agent(
     agent_name: &str,
     now_us: i64,
 ) -> Result<i64, BenchSeedError> {
+    let token = mcp_agent_mail_core::setup::generate_registration_token()
+        .map_err(|error| db_error("creating benchmark identity credential", error))?;
     conn.execute_sync(
         "INSERT OR IGNORE INTO agents (\
             project_id, name, program, model, task_description, inception_ts, \
-            last_active_ts, attachments_policy, contact_policy\
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            last_active_ts, attachments_policy, contact_policy, registration_token\
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         &[
             Value::BigInt(project_id),
             Value::Text(agent_name.to_string()),
@@ -538,6 +541,7 @@ fn insert_agent(
             Value::BigInt(now_us),
             Value::Text("auto".to_string()),
             Value::Text("auto".to_string()),
+            Value::Text(token),
         ],
     )
     .map_err(|e| db_error("inserting benchmark agent", e))?;
@@ -600,7 +604,20 @@ fn insert_message(
 ///
 /// This removes the benchmark setup bottleneck caused by repeatedly spawning
 /// CLI subprocesses for project/agent/message creation.
-pub fn seed_bench_database(conn: &DbConn, reseed: bool) -> Result<BenchSeedReport, BenchSeedError> {
+pub fn seed_bench_database(
+    conn: &DbConn,
+    project_path: &Path,
+    reseed: bool,
+) -> Result<BenchSeedReport, BenchSeedError> {
+    let project_path = project_path
+        .canonicalize()
+        .map_err(|error| db_error("resolving benchmark project directory", error))?;
+    if !project_path.is_dir() || project_path.parent().is_none() {
+        return Err(BenchSeedError::MissingRow(
+            "private benchmark project directory",
+        ));
+    }
+    let project_key = project_path.to_string_lossy();
     let started = Instant::now();
     // Use the base schema (no FTS5) to keep benchmark seeding deterministic
     // and avoid paying the virtual-table setup cost in the benchmark harness.
@@ -611,7 +628,34 @@ pub fn seed_bench_database(conn: &DbConn, reseed: bool) -> Result<BenchSeedRepor
 
     let seed_result = (|| {
         let now_us = mcp_agent_mail_db::timestamps::now_micros();
-        let project_id = ensure_project(conn, now_us)?;
+        let project_id = ensure_project(conn, &project_key, now_us)?;
+        // A reused workspace must never rotate, revive, or replace an
+        // unrelated actor. Existing fixture credentials remain unchanged;
+        // only new seed incarnations receive credentials from the core helper.
+        let incompatible = conn
+            .query_sync(
+                "SELECT COUNT(*) AS count FROM agents a \
+             LEFT JOIN agent_deregistrations d ON d.agent_id = a.id WHERE project_id = ? AND (\
+             name NOT IN (?, ?) OR program <> 'bench' OR model <> 'bench' OR \
+             task_description <> 'benchmark fixture' OR inception_ts <= 0 OR \
+             registration_token IS NULL OR registration_token = '' OR retired_at IS NOT NULL OR \
+             d.agent_id IS NOT NULL)",
+                &[
+                    Value::BigInt(project_id),
+                    Value::Text(BENCH_AGENT_BLUE.into()),
+                    Value::Text(BENCH_AGENT_RED.into()),
+                ],
+            )
+            .map_err(|error| db_error("checking benchmark fixture ownership", error))?;
+        if incompatible
+            .first()
+            .and_then(|row| row.get_named::<i64>("count").ok())
+            != Some(0)
+        {
+            return Err(BenchSeedError::MissingRow(
+                "unchanged benchmark actor ownership",
+            ));
+        }
         let existing_messages = count_project_messages(conn, project_id)?;
         let existing_messages_u32 = u32::try_from(existing_messages).unwrap_or(u32::MAX);
 
@@ -695,6 +739,26 @@ pub fn seed_bench_database(conn: &DbConn, reseed: bool) -> Result<BenchSeedRepor
             Err(err)
         }
     }
+}
+
+/// Retain the seeded sender's existing private proof for child CLI verification.
+/// Never rotate a reused actor or include this value in benchmark reports.
+pub fn bench_sender_token(conn: &DbConn, project_id: i64) -> Result<String, BenchSeedError> {
+    let rows = conn
+        .query_sync(
+            "SELECT registration_token FROM agents WHERE project_id = ? AND name = ? \
+         AND program = 'bench' AND model = 'bench' AND task_description = 'benchmark fixture' \
+         AND inception_ts > 0 AND retired_at IS NULL",
+            &[
+                Value::BigInt(project_id),
+                Value::Text(BENCH_AGENT_BLUE.into()),
+            ],
+        )
+        .map_err(|error| db_error("reading private benchmark sender proof", error))?;
+    rows.first()
+        .and_then(|row| row.get_named::<String>("registration_token").ok())
+        .filter(|token| !token.is_empty())
+        .ok_or(BenchSeedError::MissingRow("private benchmark sender proof"))
 }
 
 fn elapsed_us(elapsed: std::time::Duration) -> i64 {
@@ -2114,7 +2178,7 @@ exit 23"#
         let db_path = dir.path().join("bench-seed.sqlite3");
         let conn = DbConn::open_file(db_path.display().to_string()).expect("open sqlite db");
 
-        let report = seed_bench_database(&conn, false).expect("seed benchmark db");
+        let report = seed_bench_database(&conn, dir.path(), false).expect("seed benchmark db");
         assert!(!report.skipped);
         assert_eq!(report.inserted_agents, 2);
         assert_eq!(report.inserted_messages, BENCH_SEED_TOTAL_MESSAGES);
@@ -2157,10 +2221,12 @@ exit 23"#
         let db_path = dir.path().join("bench-idempotent.sqlite3");
         let conn = DbConn::open_file(db_path.display().to_string()).expect("open sqlite db");
 
-        let first = seed_bench_database(&conn, false).expect("first seed");
+        let first = seed_bench_database(&conn, dir.path(), false).expect("first seed");
         assert!(!first.skipped);
+        let token = bench_sender_token(&conn, first.project_id).expect("private sender proof");
 
-        let second = seed_bench_database(&conn, false).expect("second seed");
+        let second = seed_bench_database(&conn, dir.path(), false).expect("second seed");
+        assert_eq!(bench_sender_token(&conn, second.project_id).unwrap(), token);
         assert!(second.skipped);
         assert_eq!(second.inserted_agents, 0);
         assert_eq!(second.inserted_messages, 0);
@@ -2172,6 +2238,44 @@ exit 23"#
             &[Value::BigInt(first.project_id)],
         );
         assert_eq!(total_messages, i64::from(BENCH_SEED_TOTAL_MESSAGES));
+
+        // A stale/reused workspace is not authority to reclaim another actor.
+        conn.execute_sync(
+            "UPDATE agents SET program = 'unrelated-client' WHERE project_id = ? AND name = ?",
+            &[
+                Value::BigInt(first.project_id),
+                Value::Text(BENCH_AGENT_BLUE.into()),
+            ],
+        )
+        .unwrap();
+        assert!(seed_bench_database(&conn, dir.path(), true).is_err());
+        let preserved = conn
+            .query_sync(
+                "SELECT program, registration_token FROM agents WHERE project_id = ? AND name = ?",
+                &[
+                    Value::BigInt(first.project_id),
+                    Value::Text(BENCH_AGENT_BLUE.into()),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            preserved[0].get_named::<String>("program").unwrap(),
+            "unrelated-client"
+        );
+        assert_eq!(
+            preserved[0]
+                .get_named::<String>("registration_token")
+                .unwrap(),
+            token
+        );
+        assert_eq!(
+            count_with_params(
+                &conn,
+                "SELECT COUNT(*) AS count FROM messages WHERE project_id = ?",
+                &[Value::BigInt(first.project_id)]
+            ),
+            i64::from(BENCH_SEED_TOTAL_MESSAGES)
+        );
     }
 
     #[test]
@@ -2180,7 +2284,8 @@ exit 23"#
         let db_path = dir.path().join("bench-reseed.sqlite3");
         let conn = DbConn::open_file(db_path.display().to_string()).expect("open sqlite db");
 
-        let initial = seed_bench_database(&conn, false).expect("initial seed");
+        let initial = seed_bench_database(&conn, dir.path(), false).expect("initial seed");
+        let initial_token = bench_sender_token(&conn, initial.project_id).unwrap();
         let blue_id = select_agent_id(&conn, initial.project_id, BENCH_AGENT_BLUE)
             .expect("select blue")
             .expect("blue exists");
@@ -2206,7 +2311,11 @@ exit 23"#
         );
         assert_eq!(pre_reseed_total, i64::from(BENCH_SEED_TOTAL_MESSAGES) + 1);
 
-        let reseeded = seed_bench_database(&conn, true).expect("reseed");
+        let reseeded = seed_bench_database(&conn, dir.path(), true).expect("reseed");
+        assert_ne!(
+            bench_sender_token(&conn, reseeded.project_id).unwrap(),
+            initial_token
+        );
         assert!(!reseeded.skipped);
         assert!(reseeded.reseeded);
         assert_eq!(reseeded.inserted_messages, BENCH_SEED_TOTAL_MESSAGES);
@@ -2232,17 +2341,29 @@ exit 23"#
             "INSERT INTO projects (slug, human_key, created_at) VALUES (?, ?, ?)",
             &[
                 Value::Text("legacy-bench-slug".to_string()),
-                Value::Text(BENCH_PROJECT_HUMAN_KEY.to_string()),
+                Value::Text(
+                    dir.path()
+                        .canonicalize()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
                 Value::BigInt(now_us),
             ],
         )
         .expect("insert existing benchmark project");
 
-        let report = seed_bench_database(&conn, false).expect("seed benchmark db");
+        let report = seed_bench_database(&conn, dir.path(), false).expect("seed benchmark db");
         let duplicate_projects = count_with_params(
             &conn,
             "SELECT COUNT(*) AS count FROM projects WHERE human_key = ?",
-            &[Value::Text(BENCH_PROJECT_HUMAN_KEY.to_string())],
+            &[Value::Text(
+                dir.path()
+                    .canonicalize()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            )],
         );
 
         assert_eq!(duplicate_projects, 1);

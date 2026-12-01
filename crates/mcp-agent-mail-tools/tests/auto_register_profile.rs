@@ -59,9 +59,16 @@ where
     let db_path = format!("/tmp/auto-register-profile-{suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/auto-register-profile-storage-{suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
     let mut env = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", projects_root.to_str().unwrap()),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
         ("MESSAGING_AUTO_REGISTER_RECIPIENTS", "true"),
         ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "0"),
     ];
@@ -112,8 +119,8 @@ fn find_agent_profiles(storage_root: &str, agent: &str) -> Vec<PathBuf> {
 #[test]
 fn explicit_task_identities_keep_canonical_registration_and_archive() {
     run_with_storage(|cx, storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project = format!("/tmp/task-identity-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("task-identity-{}", unique_suffix()));
         let original_id = register_open_agent(&ctx, &project, "App-X.Refactor_1").await;
         let updated: Value = serde_json::from_str(
             &register_agent(
@@ -123,6 +130,7 @@ fn explicit_task_identities_keep_canonical_registration_and_archive() {
                 "gpt-5".to_string(),
                 Some("app-x.refactor_1".to_string()),
                 Some("resumed task".to_string()),
+                None,
                 None,
                 None,
                 None,
@@ -193,11 +201,11 @@ fn explicit_task_identities_keep_canonical_registration_and_archive() {
 #[allow(clippy::too_many_lines)]
 fn explicit_task_identities_send_ack_and_reply_across_projects() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx, 1);
+        let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
         for cross_project in [false, true] {
-            let source = format!("/tmp/task-mail-source-{}", unique_suffix());
+            let source = crate::project_fixture(&format!("task-mail-source-{}", unique_suffix()));
             let target = if cross_project {
-                format!("/tmp/task-mail-target-{}", unique_suffix())
+                crate::project_fixture(&format!("task-mail-target-{}", unique_suffix()))
             } else {
                 source.clone()
             };
@@ -303,8 +311,9 @@ fn explicit_task_identities_send_ack_and_reply_across_projects() {
 #[test]
 fn auto_registered_recipient_gets_an_archived_profile() {
     run_with_storage(|cx, storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/auto-register-profile-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key =
+            crate::project_fixture(&format!("auto-register-profile-{}", unique_suffix()));
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -315,6 +324,7 @@ fn auto_registered_recipient_gets_an_archived_profile() {
             "gpt-5".to_string(),
             Some("GreenCastle".to_string()),
             Some("sender".to_string()),
+            None,
             None,
             None,
             None,
@@ -381,9 +391,9 @@ fn auto_registered_recipient_gets_an_archived_profile() {
 #[allow(clippy::too_many_lines)]
 fn send_to_cross_project_contact_is_refused_instead_of_misdelivered() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_a = format!("/tmp/xproj-a-{}", unique_suffix());
-        let project_b = format!("/tmp/xproj-b-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_a = crate::project_fixture(&format!("xproj-a-{}", unique_suffix()));
+        let project_b = crate::project_fixture(&format!("xproj-b-{}", unique_suffix()));
         for (project, name) in [(&project_a, "GreenCastle"), (&project_b, "BronzeHare")] {
             ensure_project(&ctx, project.clone(), None)
                 .await
@@ -394,6 +404,7 @@ fn send_to_cross_project_contact_is_refused_instead_of_misdelivered() {
                 "codex-cli".to_string(),
                 "gpt-5".to_string(),
                 Some(name.to_string()),
+                None,
                 None,
                 None,
                 None,
@@ -514,9 +525,9 @@ fn send_to_product_peer_name_is_refused_instead_of_misdelivered() {
     run_with_storage_and_env(
         &[("WORKTREES_ENABLED", "true")],
         |cx, _storage_root| async move {
-            let ctx = McpContext::new(cx.clone(), 1);
-            let project_a = format!("/tmp/xprod-a-{}", unique_suffix());
-            let project_b = format!("/tmp/xprod-b-{}", unique_suffix());
+            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+            let project_a = crate::project_fixture(&format!("xprod-a-{}", unique_suffix()));
+            let project_b = crate::project_fixture(&format!("xprod-b-{}", unique_suffix()));
             register_open_agent(&ctx, &project_a, "GreenCastle").await;
             register_open_agent(&ctx, &project_b, "RedStone").await;
             let product = format!("xprod-{}", unique_suffix());
@@ -615,6 +626,7 @@ async fn register_open_agent(ctx: &McpContext, project: &str, name: &str) -> i64
         None,
         None,
         None,
+        None,
     )
     .await
     .expect("register agent");
@@ -699,10 +711,12 @@ fn archive_delivery_files(storage_root: &str) -> BTreeMap<PathBuf, Vec<u8>> {
 #[allow(clippy::too_many_lines)]
 fn default_reply_preserves_foreign_sender_identity_before_any_delivery_effects() {
     run_with_storage(|cx, storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         for scenario in ["namesake", "blocked", "alias"] {
-            let project_a = format!("/tmp/reply-source-{scenario}-{}", unique_suffix());
-            let project_b = format!("/tmp/reply-target-{scenario}-{}", unique_suffix());
+            let project_a =
+                crate::project_fixture(&format!("reply-source-{scenario}-{}", unique_suffix()));
+            let project_b =
+                crate::project_fixture(&format!("reply-target-{scenario}-{}", unique_suffix()));
             let foreign_sender = register_open_agent(&ctx, &project_a, "GreenCastle").await;
             register_open_agent(&ctx, &project_b, "BronzeHare").await;
             if scenario != "blocked" {
@@ -919,9 +933,9 @@ fn default_reply_preserves_foreign_sender_identity_before_any_delivery_effects()
 #[allow(clippy::too_many_lines)]
 fn committed_default_reply_replays_before_changed_parent_identity_is_refused() {
     run_with_storage(|cx, storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project = format!("/tmp/reply-replay-local-{}", unique_suffix());
-        let remote = format!("/tmp/reply-replay-remote-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("reply-replay-local-{}", unique_suffix()));
+        let remote = crate::project_fixture(&format!("reply-replay-remote-{}", unique_suffix()));
         let local_sender = register_open_agent(&ctx, &project, "GreenCastle").await;
         let replier = register_open_agent(&ctx, &project, "BronzeHare").await;
         let foreign_sender = register_open_agent(&ctx, &remote, "GreenCastle").await;
@@ -1057,9 +1071,9 @@ async fn agent_names(ctx: &McpContext, project: &str) -> Vec<String> {
 #[allow(clippy::too_many_lines)]
 fn qualified_recipient_is_delivered_into_its_project_over_an_approved_link() {
     run_with_storage(|cx, storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let frontend = format!("/tmp/xq-frontend-{}", unique_suffix());
-        let backend = format!("/tmp/xq-backend-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let frontend = crate::project_fixture(&format!("xq-frontend-{}", unique_suffix()));
+        let backend = crate::project_fixture(&format!("xq-backend-{}", unique_suffix()));
         register_open_agent(&ctx, &frontend, "BlueLake").await;
         register_open_agent(&ctx, &frontend, "RedPeak").await;
         register_open_agent(&ctx, &backend, "GreenCastle").await;
@@ -1443,10 +1457,10 @@ fn qualified_recipient_is_delivered_into_its_project_over_an_approved_link() {
 #[allow(clippy::too_many_lines)]
 fn qualified_send_consent_cannot_be_forged_by_the_sender() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let frontend = format!("/tmp/xc-frontend-{}", unique_suffix());
-        let backend = format!("/tmp/xc-backend-{}", unique_suffix());
-        let other = format!("/tmp/xc-other-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let frontend = crate::project_fixture(&format!("xc-frontend-{}", unique_suffix()));
+        let backend = crate::project_fixture(&format!("xc-backend-{}", unique_suffix()));
+        let other = crate::project_fixture(&format!("xc-other-{}", unique_suffix()));
         register_open_agent(&ctx, &frontend, "BlueLake").await;
         register_open_agent(&ctx, &backend, "GreenCastle").await;
         register_open_agent(&ctx, &backend, "RedPeak").await;
@@ -1621,8 +1635,8 @@ fn qualified_send_consent_cannot_be_forged_by_the_sender() {
 #[test]
 fn handshake_reports_a_half_written_welcome() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx, 1);
-        let project = format!("/tmp/auto-register-welcome-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("auto-register-welcome-{}", unique_suffix()));
         ensure_project(&ctx, project.clone(), None)
             .await
             .expect("ensure_project");
@@ -1668,8 +1682,8 @@ fn handshake_reports_a_half_written_welcome() {
 #[test]
 fn single_thread_summary_counts_the_whole_thread() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx, 1);
-        let project = format!("/tmp/auto-register-summary-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("auto-register-summary-{}", unique_suffix()));
         ensure_project(&ctx, project.clone(), None)
             .await
             .expect("ensure_project");
@@ -1750,6 +1764,7 @@ async fn register_for_token(ctx: &McpContext, project: &str, name: &str) -> Stri
         None,
         None,
         None,
+        None,
     )
     .await
     .expect("register_agent");
@@ -1766,8 +1781,8 @@ async fn register_for_token(ctx: &McpContext, project: &str, name: &str) -> Stri
 #[test]
 fn macro_prepare_thread_keeps_the_running_agents_token() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx, 1);
-        let project = format!("/tmp/auto-register-prepare-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
+        let project = crate::project_fixture(&format!("auto-register-prepare-{}", unique_suffix()));
         ensure_project(&ctx, project.clone(), None)
             .await
             .expect("ensure_project");
@@ -1793,6 +1808,7 @@ fn macro_prepare_thread_keeps_the_running_agents_token() {
                 None,
                 None,
                 None,
+                Some(token.clone()),
             )
             .await
             .expect("macro_prepare_thread"),

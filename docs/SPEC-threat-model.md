@@ -1,6 +1,6 @@
 # SPEC: Threat Model
 
-**Status:** living security posture document as of 2026-04-18; authentication-default description reconciled 2026-10-27
+Status: fork security migration documented 2026-11-30; native qualification pending.
 
 This document consolidates the security posture for MCP Agent Mail so security
 reviews do not have to reconstruct it from scattered auth notes, installer
@@ -12,11 +12,15 @@ operator environment. HTTP is expected to be localhost-only or behind a trusted
 HTTPS terminator. SQLite, the Git archive, and env files rely on normal OS
 account boundaries and disk controls for confidentiality at rest.
 
-HTTP authentication is off when neither a bearer token nor JWT auth is
-configured. Configuring either enables the HTTP auth gate; the guarded
-localhost bypass is a separate explicit opt-in. This trusted-local mode does
-not provide hostile same-account isolation. Configure auth and external TLS
-before exposing the server beyond loopback; see [`SECURITY.md`](../SECURITY.md).
+HTTP startup requires a bearer credential of at least 32 bytes or configured
+JWT authentication, enabled RBAC and no localhost bypass. JWTs require matching
+issuer/audience and bounded issue/expiry claims. This remains a private-instance
+model, not multi-tenancy. The operator supplies explicit `PROJECT_ALLOWED_ROOTS`
+through process or global configuration; project-local `.env` cannot grant
+project or HTTP authority. MCP session identity and fail-closed sending are
+enabled by default. See [`SECURITY.md`](../SECURITY.md) for migration instructions
+and the [evidence ledger](VERIFICATION_COVERAGE_LEDGER.md#fork-security-migration)
+for the implementation and validation split.
 
 ## Assets
 
@@ -44,6 +48,13 @@ before exposing the server beyond loopback; see [`SECURITY.md`](../SECURITY.md).
 | Supply-chain attacker | Controls or influences an upstream dependency, installer delivery path, or release artifact | execute arbitrary code, alter security-sensitive behavior |
 | Physical-access attacker | Has access to the disk or unlocked machine | read archives, databases, env files, or exported bundles |
 
+Ordinary HTTP agent credentials do not authorize operator web mutations.
+Those require the separate `HTTP_OPERATOR_BEARER_TOKEN` or a browser session
+issued from that credential. Operator web actions deliberately act without the
+target agent's MCP proof; their credential is an operator trust boundary, as is
+the OS account running the CLI/TUI. JWT writer roles alone do not grant this
+operator authority. Mailbox reads remain instance-wide rather than tenant-scoped.
+
 ## Attack Surfaces
 
 | Surface | Trust boundary | Main risks |
@@ -62,22 +73,47 @@ before exposing the server beyond loopback; see [`SECURITY.md`](../SECURITY.md).
 
 | Surface | Existing mitigation | Current coverage / gap |
 |---|---|---|
-| HTTP transport | Configured bearer token via `HTTP_BEARER_TOKEN` or JWT; localhost bypass is explicit opt-in when auth is configured | `✓` Configured auth is enforced unless the guarded local bypass applies; with neither credential mechanism configured, auth is off for trusted-local operation. Network confidentiality still depends on localhost-only deployment or external TLS |
-| JWT auth | Shared-secret or JWKS verification with `kid` handling, startup validation, and regression tests | `✓` Present; JWT configuration mistakes remain operator-sensitive and require review when auth semantics change |
-| `/mail/*` routes | Same auth boundary as HTTP transport plus tested route-specific denial behavior | `✓` Present; browser token handling and rendered-output review remain ongoing responsibilities |
+| HTTP transport | Mandatory bearer/JWT auth, no localhost bypass, explicit CORS and reader/writer resource checks | Implemented; native transport regressions pending. Network confidentiality requires trusted loopback or external TLS |
+| JWT auth | Required `iss`, `aud`, `iat`, `exp`, configured issuer/audience, expiry after issue and no more than one-hour lifetime; remote JWKS HTTPS | Implemented; native crypto, rotation, algorithm and proxy qualification pending |
+| `/mail/*` routes | Reader/writer gate, JSON/Origin mutation protection, private HttpOnly session cookie, no query-token authentication | Implemented; real browser/proxy verification pending. Cookie lifetime and local-listener limitations below |
 | `/web-dashboard/*` routes | Deferred status documented; not a supported reviewed surface in current docs | Gap by design; any reactivation must update this threat model and complete `br-il53l.8` or successor review work |
 | Broadcast messaging | `broadcast=true` is intentionally hard-rejected | `✓` Critical invariant; do not remove or weaken |
-| Sender identity | Registered identities and optional sender-token verification | Partial; not cryptographic non-repudiation for agents sharing the same OS account |
+| Sender identity | Session-bound identities, fail-closed sending and ownership checks | Implemented migration; native acceptance evidence pending. No isolation from an attacker controlling the OS account |
+| Project and attachment authority | Explicit operator-approved canonical project roots, attachment confinement and symlink checks | Implemented migration; hostile directory replacement can race validation. Private filesystem ancestry is required |
 | Pre-commit guard | Reservation enforcement at commit time plus reservation TTLs | `✓` Defense in depth; reservations remain advisory and direct writes or `--no-verify` can still bypass guardrails |
 | Git archive integrity | Repo-relative path validation, scoped archive writes, audit-friendly history | Partial; Git commit signing is not the current baseline and tamper evidence depends on repo hygiene |
 | SQLite at-rest protection | OS-level file permissions and disk controls are the documented baseline | Partial; no built-in database encryption |
+| Archive permissions | New Unix hierarchy `0700`, sensitive content/tempfiles `0600`, restricted Git initialization; existing files diagnosed through doctor | Native umask/symlink tests pending; existing directories remain detect-only and Windows ACL confidentiality is unqualified |
 | Secrets in logs and diagnostics | Many auth errors are normalized and startup checks catch some footguns | Partial; verbose logging changes can still leak secrets if reviewers are careless |
 | ATC data minimization | ATC learning is a validated opt-in hot path (`shadow`/`live` via `AM_ATC_WRITE_MODE`); privacy follow-up tracked in `br-bn0vb.22` | Partial; durable learning exists, but redaction/minimization work should land before any default-on promotion |
-| Installer integrity | `install.sh` verifies releases fail-closed by default: minisign-signed `SHA256SUMS` (pinned maintainer key) for releases >= v0.3.31, checksum + Sigstore cosign validation for older releases | `✓` Mandatory by default; operators can bypass only with an explicit `--no-verify` |
-| Supply chain | Explicit `Cargo.lock`, release process, and documented verification paths | Partial; recommend recurring `cargo audit` / dependency review cadence |
+| Installer integrity | Fork source-only policy requires a reviewed tag and full source commit; downloaded releases and self-update refused | Implemented controls; install/update acceptance pending. No internal signing authority established |
+| Supply chain | Locked dependency remediation and PR audit policy changes | Native production/test feature graphs and target-platform qualification pending; workflow source is not evidence of a successful run |
 | Doctor support bundle | `am doctor support-bundle` deliberately omits raw SQLite files, canonical message files, bodies, and attachments; `--redact-subjects` masks subjects; `manifest.json` lists every included file, redaction mode, and omitted-evidence class | `✓` Review `manifest.json` before sharing; redaction is opt-in for subjects and must be chosen when subjects are sensitive |
 | Doctor `--fix` / `undo` | Single `mutate()` chokepoint, verbatim hash-witnessed backups, atomic write-then-rename, no deletion (quarantine via `Op::Rename`), scope-bounded writes, symlink-safe; `undo` restores byte-identically and refuses to clobber files modified after the fix | `✓` Reversible and auditable; protection assumes the `.doctor/runs` artifacts are not tampered with out-of-band |
 | Degraded-mode intent artifacts | Durable queued-intent JSONL (release/send/ack) written `0600`, symlink-rejected, content-`sha256` hash-witnessed with replay-dedup, replayed idempotently and re-validated before applying | `✓` Fails closed when the mailbox is unavailable; replay re-checks current state so it never force-applies a stale intent |
+
+## Browser session assumptions
+
+Sign-in exchanges an Authorization credential for a random cookie stored only as
+a digest in a bounded in-memory registry. The cookie applies to `/mail` only,
+never MCP. Sessions expire at 30 minutes idle, eight hours absolute or JWT expiry,
+whichever comes first. Logout and restart revoke sessions; configured authority
+changes invalidate them. Issuer-side JWKS key removal does not immediately revoke
+existing cookies: the original JWT expiry bounds their remaining life.
+The JWKS cache refreshes after one minute and permits stale keys for no more
+than five minutes total since the last successful fetch, including concurrent
+refreshes and outages. A newly signed JWT cannot extend cached-key trust. Cookies
+issued before that deadline can remain valid until their original JWT expiry,
+up to one hour later; restart revokes them immediately.
+
+Remote browser sign-in requires a loopback TLS proxy, an exact configured HTTPS
+origin and overwritten `X-Forwarded-Proto: https`. The proxy and its backend
+access policy are operator responsibilities. Plain HTTP loopback sign-in trusts
+other local listeners: a cookie has no port boundary and can be delivered to
+another service at the same hostname and `/mail` path. Use a dedicated HTTPS
+origin when that threat is in scope. HttpOnly and SameSite do not prevent this
+cross-port disclosure. Browser query credentials are rejected; previously exposed
+credentials and URL copies need operator rotation and cleanup.
 
 ## Out of Scope
 
@@ -129,7 +165,7 @@ surfaces, storage, share/export, installer logic, or ATC data collection:
 - [ ] Does the change introduce a new externally reachable route or transport?
 - [ ] If yes, does this document describe that route and its trust boundary?
 - [ ] Does the change alter bearer-token, JWT, or JWKS behavior?
-- [ ] Are localhost convenience modes still clearly non-production?
+- [ ] Are HTTP authentication, trusted proxy and local-listener assumptions explicit?
 - [ ] Could the change leak secrets, tokens, or message content into logs, metrics, panic text, or HTML error pages?
 - [ ] Could the change expand archive or SQLite read or write scope beyond the intended project root?
 - [ ] Are symlink, path-traversal, and file-permission assumptions still valid?

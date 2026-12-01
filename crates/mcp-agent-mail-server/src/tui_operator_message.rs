@@ -7,14 +7,14 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::sqlmodel_core::{Error as SqlError, Row, Value};
 use mcp_agent_mail_db::timestamps::micros_to_iso;
 
 use crate::tui_compose::{ComposeEnvelope, ComposeProject, OVERSEER_AGENT_NAME};
-use crate::tui_screens::{OperatorTaskResult, operator_tool_context};
+use crate::tui_screens::{OperatorTaskResult, operator_tool_context_for};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeAgentStatus {
@@ -178,6 +178,26 @@ pub fn ensure_compose_sender_on_connection(
     project_id: i64,
     project_slug: &str,
 ) -> Result<(), String> {
+    let project = conn
+        .query_sync(
+            "SELECT human_key FROM projects WHERE id = ? AND slug = ? LIMIT 1",
+            &[
+                Value::BigInt(project_id),
+                Value::Text(project_slug.to_string()),
+            ],
+        )
+        .map_err(|error| format!("Failed to verify compose project: {error}"))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Compose project is no longer available".to_string())?;
+    let human_key = project
+        .get_named::<String>("human_key")
+        .map_err(|error| error.to_string())?;
+    config
+        .authorize_project_path(std::path::Path::new(&human_key))
+        .map_err(|error| {
+            format!("Compose project is not authorized by PROJECT_ALLOWED_ROOTS: {error}")
+        })?;
     let existing_sender = query_compose_agent_rows(
         |sql, params| conn.query_sync(sql, params),
         "project_id = ? AND name = ? COLLATE NOCASE",
@@ -191,6 +211,44 @@ pub fn ensure_compose_sender_on_connection(
     let now = mcp_agent_mail_core::timestamps::now_micros();
     if let Some(sender) = existing_sender {
         sender.require_active()?;
+        let profiles = conn
+            .query_sync(
+                "SELECT name, program, model, task_description, registration_token \
+                 FROM agents WHERE project_id = ? AND name = ? COLLATE NOCASE",
+                &[
+                    Value::BigInt(project_id),
+                    Value::Text(OVERSEER_AGENT_NAME.to_string()),
+                ],
+            )
+            .map_err(|error| format!("Failed to verify compose sender: {error}"))?;
+        let profile = profiles
+            .first()
+            .filter(|_| profiles.len() == 1)
+            .ok_or_else(|| "HumanOverseer identity is ambiguous".to_string())?;
+        let name = profile
+            .get_named::<String>("name")
+            .map_err(|error| error.to_string())?;
+        let program = profile
+            .get_named::<String>("program")
+            .map_err(|error| error.to_string())?;
+        let model = profile
+            .get_named::<String>("model")
+            .map_err(|error| error.to_string())?;
+        let task = profile
+            .get_named::<String>("task_description")
+            .map_err(|error| error.to_string())?;
+        let token = profile
+            .get_named::<Option<String>>("registration_token")
+            .map_err(|error| error.to_string())?;
+        if !crate::tui_screens::console_overseer_profile_matches(
+            &name,
+            &program,
+            &model,
+            &task,
+            token.as_deref(),
+        ) {
+            return Err("HumanOverseer identity collides with a non-console profile".to_string());
+        }
         let changed = conn
             .execute_sync(
                 "UPDATE agents SET last_active_ts = ? WHERE id = ? \
@@ -393,26 +451,30 @@ pub fn send_compose(
     }
 
     let summary = format!("Message sent in project {}", envelope.project.slug);
-    let response = block_on(mcp_agent_mail_tools::messaging::send_message(
-        &operator_tool_context(),
-        envelope.project.slug,
-        envelope.sender_name,
-        envelope.to,
-        envelope.subject,
-        envelope.body_md,
-        (!envelope.cc.is_empty()).then_some(envelope.cc),
-        (!envelope.bcc.is_empty()).then_some(envelope.bcc),
-        None,
-        None,
-        Some(envelope.importance),
-        Some(envelope.ack_required),
-        envelope.thread_id,
-        None,
-        None,
-        None,
-        None,
-        Some(idempotency_key),
-    ))
+    let ctx = operator_tool_context_for(&envelope.project.slug, &envelope.sender_name)?;
+    let response = poll_on_cx(
+        ctx.cx(),
+        mcp_agent_mail_tools::messaging::send_message(
+            &ctx,
+            envelope.project.slug,
+            envelope.sender_name,
+            envelope.to,
+            envelope.subject,
+            envelope.body_md,
+            (!envelope.cc.is_empty()).then_some(envelope.cc),
+            (!envelope.bcc.is_empty()).then_some(envelope.bcc),
+            None,
+            None,
+            Some(envelope.importance),
+            Some(envelope.ack_required),
+            envelope.thread_id,
+            None,
+            None,
+            None,
+            None,
+            Some(idempotency_key),
+        ),
+    )
     .map_err(|error| error.to_string())?;
     let data = serde_json::from_str(&response).map_err(|error| {
         format!("Cannot read delivery receipt; retry this draft safely: {error}")
@@ -481,7 +543,7 @@ mod tests {
         with_operator_test_mailbox(|project_key| {
             let first_slug =
                 seed_operator_test_project(project_key, &["BlueLake", "RedFox", "GreenCastle"]);
-            let second_root = Path::new(project_key).with_file_name("second-project");
+            let second_root = Path::new(project_key).join("second-project");
             std::fs::create_dir_all(&second_root).unwrap();
             let second_slug = seed_operator_test_project(
                 second_root.to_str().unwrap(),
@@ -515,9 +577,7 @@ mod tests {
                 "global-compose-project-send".to_string(),
             )
             .unwrap();
-            let message_id = sent.data["deliveries"][0]["payload"]["id"]
-                .as_i64()
-                .unwrap();
+            let message_id = sent.data["message_id"].as_i64().unwrap();
             let replay = send_compose(
                 &config,
                 Some(&displayed_source),
@@ -526,10 +586,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(replay.data["idempotent_replay"], true);
-            assert_eq!(
-                replay.data["deliveries"][0]["payload"]["id"].as_i64(),
-                Some(message_id)
-            );
+            assert_eq!(replay.data["message_id"].as_i64(), Some(message_id));
 
             with_operator_test_conn(|conn| {
                 let messages = conn
@@ -802,9 +859,7 @@ mod tests {
                     format!("global-compose-{kind}-only"),
                 )
                 .unwrap();
-                let message_id = result.data["deliveries"][0]["payload"]["id"]
-                    .as_i64()
-                    .unwrap();
+                let message_id = result.data["message_id"].as_i64().unwrap();
                 with_operator_test_conn(|conn| {
                     let rows = conn
                         .query_sync(

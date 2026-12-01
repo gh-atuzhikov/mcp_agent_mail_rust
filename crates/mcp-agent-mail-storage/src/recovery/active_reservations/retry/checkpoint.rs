@@ -13,7 +13,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use fs2::FileExt;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
@@ -107,7 +109,7 @@ impl Binding {
     // and query-only validation. Both file replacement and in-place logical
     // generation changes invalidate the hints; ordinary writes do not.
     fn capture(cx: &Cx, pool: &DbPool, config: &Config) -> Result<Self, String> {
-        let conn = outcome(block_on(pool.acquire(cx)))?;
+        let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
         let rows = conn
             .query_sync(
                 "SELECT generation_id FROM db_identity WHERE singleton = 0",
@@ -1035,7 +1037,13 @@ mod tests {
             .unwrap();
             let cx = Cx::for_testing();
             let conn = outcome(block_on(pool.acquire(&cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'project', '/project', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'project', ?, 1)",
+                &[mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                    crate::recovery::active_reservations::tests::project_key(&config, "project"),
+                )],
+            )
+            .unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(81, 71, 'BlueLake', 'test', 'test', 1, 1)").unwrap();
             conn.execute_raw(
                 "INSERT OR REPLACE INTO db_identity(singleton, generation_id) VALUES(0, 'aabb')",

@@ -92,7 +92,9 @@ HEALTHY_DB="sqlite:///${DB_PATH}"
 # Unavailable mailbox: parent path component is a regular file → DB unopenable.
 printf 'x' >"${WORK}/notadir"
 UNAVAIL_DB="sqlite:///${WORK}/notadir/db.sqlite3"
-PROJECT_KEY="${WORK}/repo"
+PROJECT_KEY="$(cd "${WORK}/repo" && pwd -P)"
+export PROJECT_ALLOWED_ROOTS="${PROJECT_KEY}"
+export AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1
 export DATABASE_URL="${HEALTHY_DB}"
 
 AM_CMD_TIMEOUT="${AM_CMD_TIMEOUT:-60}"
@@ -170,6 +172,18 @@ stdio_session() {
     wait "${srv_pid}" 2>/dev/null || true
     wait "${write_pid}" 2>/dev/null || true
     cp "${srv_work}/stderr.txt" "${out}.stderr" 2>/dev/null || true
+    # Successful proof-based re-registration rotates the token. Retain only
+    # the actual returned replacement for the next explicitly opened session.
+    local registration name token
+    registration="$(extract_result "${out}" 2)"
+    name="$(jq -r '.name // empty' <<<"${registration}" 2>/dev/null)"
+    token="$(jq -r '.registration_token // empty' <<<"${registration}" 2>/dev/null)"
+    if [ -n "${token}" ]; then
+        case "${name}" in
+            GoldFox) GOLD_TOKEN="${token}" ;;
+            SilverWolf) SILVER_TOKEN="${token}" ;;
+        esac
+    fi
     return 0
 }
 
@@ -222,6 +236,18 @@ else
 fi
 
 RESERVE_TEXT="$(extract_result "${ART}/setup.jsonl" 13)"
+GOLD_TOKEN="$(extract_result "${ART}/setup.jsonl" 11 | jq -er '.registration_token // empty')"
+SILVER_TOKEN="$(extract_result "${ART}/setup.jsonl" 12 | jq -er '.registration_token // empty')"
+if [ -z "${GOLD_TOKEN}" ] || [ -z "${SILVER_TOKEN}" ]; then
+    e2e_fail "setup: registration proofs were not returned"
+    e2e_summary
+    exit 1
+fi
+# A new stdio process proves ownership before acting as an existing identity.
+actor_auth_request() {
+    jq -cn --arg project "${PROJECT_KEY}" --arg name "$1" --arg token "$2" \
+        '{jsonrpc:"2.0",id:2,method:"tools/call",params:{name:"register_agent",arguments:{project_key:$project,program:"e2e-test",model:"test-model",name:$name,task_description:"reservation parity E2E",registration_token:$token,return_registration_token:true}}}'
+}
 printf '%s\n' "${RESERVE_TEXT}" >"${ART}/setup_reserve.json"
 RES_ID="$(jq -r '.granted[0].id // empty' "${ART}/setup_reserve.json" 2>/dev/null)"
 if [ -n "${RES_ID}" ]; then
@@ -285,6 +311,7 @@ if [ -n "${RES_ID}" ] && [ -f "${ALPHA_ARTIFACT}" ]; then
 
     stdio_session "${HEALTHY_DB}" "${ART}/f1_heal.jsonl" \
         "${INIT_REQ}" \
+        "$(actor_auth_request SilverWolf "${SILVER_TOKEN}")" \
         "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"file_reservation_paths\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"SilverWolf\",\"paths\":[\"docs/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"br-bvq1x.14.8 F1 heal trigger\"}}}"
 
     if [ "$(is_error_result "${ART}/f1_heal.jsonl" 20)" = "false" ]; then
@@ -326,6 +353,7 @@ if [ -n "${RES_ID}" ] && [ -f "${ALPHA_ARTIFACT}" ]; then
         '.revision == 0 and .reason == "stale compatible archive reason"'
     stdio_session "${HEALTHY_DB}" "${ART}/f1b_heal.jsonl" \
         "${INIT_REQ}" \
+        "$(actor_auth_request GoldFox "${GOLD_TOKEN}")" \
         "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"file_reservation_paths\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"GoldFox\",\"paths\":[\"src/gamma/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"br-bvq1x.14.8 F1b heal trigger\"}}}"
 
     if [ "$(is_error_result "${ART}/f1b_heal.jsonl" 30)" = "false" ]; then
@@ -359,6 +387,7 @@ fi
 e2e_case_banner "F3: double-release is a clean released=0 no-op (tool + CLI)"
 stdio_session "${HEALTHY_DB}" "${ART}/f3_release.jsonl" \
     "${INIT_REQ}" \
+    "$(actor_auth_request GoldFox "${GOLD_TOKEN}")" \
     "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"release_file_reservations\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"GoldFox\",\"paths\":[\"src/alpha/**\",\"src/gamma/**\"]}}}" \
     "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"release_file_reservations\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"GoldFox\",\"paths\":[\"src/alpha/**\",\"src/gamma/**\"]}}}"
 
@@ -375,7 +404,7 @@ if [ -n "${RES_ID}" ] && [ -f "${ALPHA_ARTIFACT}" ]; then
         "${ALPHA_ARTIFACT}" '.released_ts != null'
 fi
 
-amrun "${ART}/f3_cli_release.txt" file_reservations release "${PROJECT_KEY}" GoldFox \
+AGENT_MAIL_SENDER_TOKEN="${GOLD_TOKEN}" amrun "${ART}/f3_cli_release.txt" file_reservations release "${PROJECT_KEY}" GoldFox \
     --paths "src/alpha/**"
 if grep -q "Released 0 reservation(s)" "${ART}/f3_cli_release.txt" 2>/dev/null; then
     e2e_pass "F3: CLI double-release is a clean 'Released 0' no-op (exit $(cat "${ART}/f3_cli_release.txt.exit" 2>/dev/null))"
@@ -391,6 +420,7 @@ fi
 e2e_case_banner "F3: DB-unavailable release queues a durable intent + robot surfaces it"
 stdio_session "${UNAVAIL_DB}" "${ART}/f3_queue.jsonl" \
     "${INIT_REQ}" \
+    "$(actor_auth_request SilverWolf "${SILVER_TOKEN}")" \
     "{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"release_file_reservations\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"SilverWolf\",\"paths\":[\"docs/**\"]}}}"
 
 INTENT_LOG="${STORAGE_ROOT}/degraded_intents/release_file_reservations.jsonl"
@@ -422,6 +452,7 @@ fi
 
 stdio_session "${HEALTHY_DB}" "${ART}/f3_replay.jsonl" \
     "${INIT_REQ}" \
+    "$(actor_auth_request SilverWolf "${SILVER_TOKEN}")" \
     "{\"jsonrpc\":\"2.0\",\"id\":60,\"method\":\"tools/call\",\"params\":{\"name\":\"release_file_reservations\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"SilverWolf\",\"paths\":[\"docs/**\"]}}}"
 
 REPLAY_RELEASE="$(extract_result "${ART}/f3_replay.jsonl" 60)"
@@ -488,6 +519,7 @@ if [ -n "${RES_ID}" ] && [ -f "${ALPHA_ARTIFACT}" ]; then
 
     stdio_session "${HEALTHY_DB}" "${ART}/f2_preserve.jsonl" \
         "${INIT_REQ}" \
+        "$(actor_auth_request SilverWolf "${SILVER_TOKEN}")" \
         "{\"jsonrpc\":\"2.0\",\"id\":65,\"method\":\"tools/call\",\"params\":{\"name\":\"file_reservation_paths\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"SilverWolf\",\"paths\":[\"docs/f2-preservation/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"br-bvq1x.14.8 F2 preserve conflict\"}}}"
     if [ "$(is_error_result "${ART}/f2_preserve.jsonl" 65)" = "false" ]; then
         e2e_pass "F2: conflicting-identity read probe succeeded through MCP"
@@ -559,6 +591,7 @@ if command -v sqlite3 >/dev/null 2>&1 && command -v dd >/dev/null 2>&1; then
 
         stdio_session "${HEALTHY_DB}" "${ART}/f5_acquire.jsonl" \
             "${INIT_REQ}" \
+            "$(actor_auth_request GoldFox "${GOLD_TOKEN}")" \
             "{\"jsonrpc\":\"2.0\",\"id\":70,\"method\":\"tools/call\",\"params\":{\"name\":\"file_reservation_paths\",\"arguments\":{\"project_key\":\"${PROJECT_KEY}\",\"agent_name\":\"GoldFox\",\"paths\":[\"src/beta/**\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"br-bvq1x.14.8 F5 probe\"}}}"
 
         if grep -q "reservation_acquire" "${ART}/f5_acquire.jsonl" 2>/dev/null; then

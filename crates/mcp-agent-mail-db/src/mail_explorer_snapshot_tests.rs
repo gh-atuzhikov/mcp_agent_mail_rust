@@ -47,10 +47,14 @@ fn fixture(test: impl FnOnce(&Runtime, &DbPool, &Path)) {
             "INSERT INTO messages(id,project_id,sender_id,subject,body_md,thread_id,importance,ack_required,created_ts,recipients_json,attachments) VALUES(100,1,10,'shared 100%_done','body-100','alpha-thread','high',1,100,'{}','[]'),(101,1,10,'direct','body-101',NULL,'normal',0,200,'{}','[]'),(102,1,10,'both','body-102','alpha-thread','low',1,300,'{}','[]'),(200,2,20,'beta shared','body-200','beta-thread','urgent',1,150,'{}','[]'),(103,1,11,'self','body-103','self-thread','normal',0,250,'{}','[]')",
             "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(100,12,'bcc'),(101,11,'to'),(102,11,'bcc'),(103,11,'to')",
             "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES(100,1,'to',100),(102,1,'cc',300),(200,2,'to',150)",
-            "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(100,11,7,8),(102,11,99,99),(200,11,88,88)",
         ] {
             execute(&runtime, &pool, sql);
         }
+        runtime.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let conn = ok(pool.acquire(&cx).await);
+            shared::seed_legacy_shared_receipts(&conn);
+        });
         test(&runtime, &pool, &path);
     });
 }

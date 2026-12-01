@@ -12,9 +12,11 @@ use std::path::Path;
 
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
+#[cfg(test)]
 use std::time::Duration;
 
 use asupersync::Cx;
+#[cfg(test)]
 use asupersync::time::wall_now;
 // Tests run outside the HTTP server's async runtime, so `fastmcp_core::block_on`
 // is safe there. Production code uses `spin_block_on` instead (see below).
@@ -45,8 +47,10 @@ fn message_fixture_runtime() -> asupersync::runtime::Runtime {
 /// `asupersync::Budget` deadlines are absolute timestamps in asupersync's
 /// process-relative clock. Request handlers need a fresh relative deadline for
 /// every request, so keep the conversion at this boundary.
+#[cfg(test)]
 struct Budget;
 
+#[cfg(test)]
 impl Budget {
     fn with_deadline_secs(secs: u64) -> asupersync::Budget {
         let deadline = wall_now() + Duration::from_secs(secs);
@@ -61,6 +65,7 @@ impl Budget {
 ///
 /// `method` should be `"GET"` or `"POST"`.
 /// `body` is the raw request body (only relevant for POST requests).
+#[cfg(test)]
 pub fn dispatch(
     path: &str,
     query: &str,
@@ -70,7 +75,8 @@ pub fn dispatch(
     // Standalone callers (including static export) retain a real 30-second
     // budget. The live HTTP server calls `dispatch_live_with_cx` with its own
     // timeout-linked context so cancellation crosses the blocking boundary.
-    let cx = crate::runtime_request_cx(Budget::with_deadline_secs(30));
+    let cx = crate::runtime_request_cx(Budget::with_deadline_secs(30))
+        .map_err(|error| (503, error.to_string()))?;
     dispatch_with_cx(path, query, method, body, &cx)
 }
 
@@ -471,6 +477,23 @@ mod route_regressions {
         initialized_test_pool(label)
     }
 
+    fn dispatch_fixture_runtime() -> asupersync::runtime::Runtime {
+        asupersync::runtime::RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("owned mail UI dispatch runtime")
+    }
+
+    fn dispatch_on_owned_runtime(
+        runtime: &asupersync::runtime::Runtime,
+        path: &str,
+        query: &str,
+        method: &str,
+        body: &str,
+    ) -> Result<Option<String>, (u16, String)> {
+        runtime.block_on(async { dispatch(path, query, method, body) })
+    }
+
     fn write_archive_ahead_fixture(base: &Path) -> (PathBuf, PathBuf) {
         let storage_root = base.join("storage");
         let db_path = base.join("mail-ui-stale.sqlite3");
@@ -516,6 +539,7 @@ first body
     }
 
     fn with_mail_ui_env<T>(storage_root: &Path, database_path: &Path, f: impl FnOnce() -> T) -> T {
+        let runtime = dispatch_fixture_runtime();
         let database_url = format!("sqlite:///{}", database_path.display());
         let storage_root_str = storage_root
             .to_str()
@@ -526,12 +550,13 @@ first body
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root_str.as_str()),
             ],
-            f,
+            || runtime.block_on(async { f() }),
         )
     }
 
     #[test]
     fn archive_dispatch_reads_committed_content_without_database() {
+        let runtime = dispatch_fixture_runtime();
         let dir = tempdir().expect("private archive directory");
         let storage_root = dir.path().join("archive");
         let storage_root_text = storage_root.to_string_lossy().into_owned();
@@ -561,11 +586,15 @@ first body
                 std::fs::write(archive.root.join("notes.txt"), "uncommitted working copy")
                     .expect("change working copy after commit");
 
-                let (status, _) = dispatch("/mail/projects", "", "GET", "")
-                    .expect_err("database-backed route must still reject the unavailable index");
+                let (status, _) =
+                    dispatch_on_owned_runtime(&runtime, "/mail/projects", "", "GET", "")
+                        .expect_err(
+                            "database-backed route must still reject the unavailable index",
+                        );
                 assert_eq!(status, 500);
 
-                let payload = dispatch(
+                let payload = dispatch_on_owned_runtime(
+                    &runtime,
                     "/mail/archive/browser/demo/file",
                     "path=notes.txt",
                     "GET",
@@ -593,17 +622,18 @@ first body
                     ("/mail/archive/network", "project=demo"),
                     ("/mail/archive/time-travel", ""),
                 ] {
-                    let html = dispatch(path, query, "GET", "")
+                    let html = dispatch_on_owned_runtime(&runtime, path, query, "GET", "")
                         .unwrap_or_else(|error| panic!("{path} failed without SQLite: {error:?}"))
                         .expect("archive route must be handled");
                     assert!(!html.is_empty(), "{path} must render an archive page");
                 }
                 assert_eq!(
-                    dispatch("/mail/archive/unknown", "", "GET", "").unwrap(),
+                    dispatch_on_owned_runtime(&runtime, "/mail/archive/unknown", "", "GET", "")
+                        .unwrap(),
                     None
                 );
                 assert_eq!(
-                    dispatch("/mail/archive/guide", "", "POST", "")
+                    dispatch_on_owned_runtime(&runtime, "/mail/archive/guide", "", "POST", "")
                         .expect_err("archive writes remain forbidden")
                         .0,
                     405
@@ -953,6 +983,7 @@ first body
 
     #[test]
     fn dispatch_project_get_fails_closed_when_archive_snapshot_setup_fails() {
+        let runtime = dispatch_fixture_runtime();
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
         let tmpdir_file = dir.path().join("tmpdir-file");
@@ -974,7 +1005,7 @@ first body
                 ("TMPDIR", tmpdir.as_str()),
             ],
             || {
-                let err = dispatch("/mail/ahead-project", "", "GET", "")
+                let err = dispatch_on_owned_runtime(&runtime, "/mail/ahead-project", "", "GET", "")
                     .expect_err("dispatch should fail closed when archive snapshot setup fails");
                 assert_eq!(err.0, 500);
                 assert!(err.1.contains("Mail UI read pool unavailable"), "{}", err.1);
@@ -1585,23 +1616,18 @@ first body
             html_contains_url(&html, &mail_thread_href(&project.slug, &root_thread_ref)),
             "{html}"
         );
-        assert!(
-            html.contains("window.agentMailAppendAuth(`/mail/"),
-            "{html}"
-        );
-        assert!(
-            html.contains("window.agentMailAppendAuth(item.thread_url)"),
-            "{html}"
-        );
+        assert!(html.contains(":href=\"`/mail/"), "{html}");
+        assert!(html.contains(":href=\"item.thread_url\""), "{html}");
+        assert!(!html.contains("agentMailAppendAuth"), "{html}");
         assert!(
             html.contains(
-                "window.agentMailAppendAuth(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-read`)"
+                "fetch(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-read`,"
             ),
             "{html}"
         );
         assert!(
             html.contains(
-                "window.agentMailAppendAuth(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-all-read`)"
+                "fetch(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-all-read`,"
             ),
             "{html}"
         );
@@ -1773,46 +1799,38 @@ first body
     }
 
     #[test]
-    fn render_unified_inbox_uses_auth_helper_for_client_actions() {
+    fn render_unified_inbox_uses_cookie_authenticated_urls_without_token_carriers() {
         let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
-        let pool = make_test_pool("unified-auth-helper");
+        let pool = make_test_pool("unified-cookie-auth");
         let html = render_unified_inbox(&cx, &pool, 10, None, false)
             .expect("unified inbox render should succeed")
             .expect("unified inbox should return html");
         assert!(
-            html.contains(
-                "window.agentMailAppendAuth(`/mail/api/unified-inbox?${params.toString()}`)"
-            ),
+            html.contains("fetch(`/mail/api/unified-inbox?${params.toString()}`,"),
             "{html}"
         );
         assert!(
-            html.contains("window.agentMailAppendAuth(`/mail/${selectedMessage.project_slug}`)"),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "window.agentMailAppendAuth(`/mail/${selectedMessage.project_slug}/message/${selectedMessage.id}`)"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains("window.agentMailAppendAuth(selectedMessage.thread_url)"),
+            html.contains(":href=\"`/mail/${selectedMessage.project_slug}`\""),
             "{html}"
         );
         assert!(
             html.contains(
-                "window.agentMailAppendAuth(`/mail/${request.projectSlug}/inbox/${encodeURIComponent(request.agentName)}/mark-read`)"
+                ":href=\"`/mail/${selectedMessage.project_slug}/message/${selectedMessage.id}`\""
             ),
             "{html}"
         );
-        // Regression for #129: the helpers must be DEFINED (in base.html), not merely
-        // referenced. The previous tests only asserted call sites, which passed even
-        // though `window.agentMailAppendAuth`/`agentMailNavigate` were undefined,
-        // leaving every `:href` binding inert.
         assert!(
-            html.contains("window.agentMailAppendAuth = function"),
-            "base.html must DEFINE window.agentMailAppendAuth, not just reference it: {html}"
+            html.contains(":href=\"selectedMessage.thread_url\""),
+            "{html}"
         );
+        assert!(
+            html.contains(
+                "`/mail/${request.projectSlug}/inbox/${encodeURIComponent(request.agentName)}/mark-read`,"
+            ),
+            "{html}"
+        );
+        // Navigation and copy-link helpers must remain defined while cookies
+        // authenticate ordinary links and fetches without URL credential hooks.
         assert!(
             html.contains("window.agentMailNavigate = function"),
             "base.html must DEFINE window.agentMailNavigate, not just reference it: {html}"
@@ -1823,15 +1841,24 @@ first body
             html.contains("window.agentMailAbsoluteUrl = function"),
             "base.html must DEFINE window.agentMailAbsoluteUrl: {html}"
         );
-        // Server-rendered links, GET forms and fetch() calls carry the token
-        // through these hooks; without them every plain href 401s.
+        // The existing progress observer forwards every argument unchanged.
+        // Admit exactly that observer, never a credential-injecting wrapper.
+        assert_eq!(html.matches("window.fetch = function").count(), 1);
+        assert!(html.contains(
+            "window.fetch = function(...args) {\n            NProgress.start();\n            return originalFetch.apply(this, args)\n              .finally(() => NProgress.done());\n          };"
+        ));
+        // No browser path may reintroduce the old bearer-token carriers.
         for hook in [
-            "window.agentMailWithToken = function",
-            "document.addEventListener('click', carryOnLink, true)",
-            "document.addEventListener('submit', function (event)",
-            "window.fetch = function (input, init)",
+            "agentMailAppendAuth",
+            "agentMailWithToken",
+            "carryOnLink",
+            "searchParams.set('token'",
+            "URLSearchParams(window.location.search).get('token')",
         ] {
-            assert!(html.contains(hook), "base.html must install {hook}: {html}");
+            assert!(
+                !html.contains(hook),
+                "base.html must not install {hook}: {html}"
+            );
         }
     }
 }

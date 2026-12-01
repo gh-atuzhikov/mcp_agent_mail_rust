@@ -144,7 +144,10 @@ use asupersync::runtime::{JoinHandle as AsyncJoinHandle, Runtime, RuntimeBuilder
 use asupersync::time::{sleep, timeout, wall_now};
 use asupersync::{Budget, Cx};
 use fastmcp::prelude::*;
-use fastmcp_core::{McpError, McpErrorCode, SessionState, block_on};
+#[cfg(test)]
+use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
+use fastmcp_core::{McpError, McpErrorCode, SessionState};
 use fastmcp_protocol::{Icon, JsonRpcError, JsonRpcRequest, JsonRpcResponse, ToolAnnotations};
 use fastmcp_server::{BoxFuture, Session};
 use fastmcp_transport::http::{
@@ -352,36 +355,38 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
         let result_preview = result_preview_from_mcpresult(&out);
         let (queries, query_time_ms, per_table) = query_delta(&qt_before, &qt_after);
         if let Ok(contents) = &out {
-            for event in derive_domain_events_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            ) {
-                emit_tui_event(event);
-            }
-            record_atc_message_observations_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            );
-            record_atc_build_slot_observations_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            );
-            record_atc_message_outcomes_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            );
+            fastmcp_core::runtime::with_caller_context(ctx.cx(), || {
+                for event in derive_domain_events_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                ) {
+                    emit_tui_event(event);
+                }
+                record_atc_message_observations_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                );
+                record_atc_build_slot_observations_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                );
+                record_atc_message_outcomes_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                );
+            });
         }
         emit_tui_event(tui_events::MailEvent::tool_call_end(
             self.tool_name,
@@ -487,36 +492,38 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
             let result_preview = result_preview_from_outcome(&out);
             let (queries, query_time_ms, per_table) = query_delta(&qt_before, &qt_after);
             if let fastmcp_core::Outcome::Ok(contents) = &out {
-                for event in derive_domain_events_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                ) {
-                    emit_tui_event(event);
-                }
-                record_atc_message_observations_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                );
-                record_atc_build_slot_observations_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                );
-                record_atc_message_outcomes_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                );
+                fastmcp_core::runtime::with_caller_context(ctx.cx(), || {
+                    for event in derive_domain_events_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    ) {
+                        emit_tui_event(event);
+                    }
+                    record_atc_message_observations_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    );
+                    record_atc_build_slot_observations_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    );
+                    record_atc_message_outcomes_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    );
+                });
             }
             emit_tui_event(tui_events::MailEvent::tool_call_end(
                 self.tool_name,
@@ -1133,6 +1140,17 @@ struct StartupWorkerScope {
     workers: Arc<StartupWorkers>,
 }
 
+impl StartupWorkerScope {
+    fn with_runtime(runtime: &Runtime) -> Self {
+        Self {
+            workers: Arc::new(StartupWorkers {
+                runtime: Some(runtime.clone()),
+                ..StartupWorkers::default()
+            }),
+        }
+    }
+}
+
 impl Drop for StartupWorkerScope {
     fn drop(&mut self) {
         self.workers.shutdown();
@@ -1141,6 +1159,7 @@ impl Drop for StartupWorkerScope {
 
 #[derive(Default)]
 struct StartupWorkers {
+    runtime: Option<Runtime>,
     state: Mutex<StartupWorkersState>,
     joined: Condvar,
 }
@@ -1237,10 +1256,14 @@ impl StartupWorkers {
         }
         let control = Arc::new(StartupWorkerControl::default());
         let worker_control = Arc::clone(&control);
+        let runtime = self.runtime.clone();
         let handle = std::thread::Builder::new()
             .name(name.into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
-            .spawn(move || work(worker_control))?;
+            .spawn(move || match runtime {
+                Some(runtime) => runtime.block_on(async { work(worker_control) }),
+                None => work(worker_control),
+            })?;
         state.workers.push((control, handle));
         Ok(())
     }
@@ -1344,11 +1367,14 @@ fn run_startup_search_backfill(
 
     // Certify coverage using the same serving pool after publication. Bind the
     // native waiter to the existing startup cancellation owner.
-    let cx = runtime_request_cx(Budget::new().with_timeout(wall_now(), Duration::from_secs(2)));
+    let Ok(cx) = runtime_request_cx(Budget::new().with_timeout(wall_now(), Duration::from_secs(2)))
+    else {
+        return false;
+    };
     let Ok(_context_guard) = control.bind_native_context(&cx) else {
         return false;
     };
-    let observed = block_on(async {
+    let observed = poll_on_cx(&cx, async {
         timeout(
             wall_now(),
             Duration::from_secs(2),
@@ -2233,7 +2259,11 @@ async fn initialize_stdio_database(
     Ok(pool)
 }
 
-pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io::Result<()> {
+pub async fn run_stdio(
+    cx: &Cx,
+    config: &mcp_agent_mail_core::Config,
+    runtime: &Runtime,
+) -> std::io::Result<()> {
     config.validate_user_env_authority()?;
     let mut cancelled = || cx.is_cancel_requested();
     ensure_startup_not_cancelled(&mut cancelled)?;
@@ -2262,7 +2292,7 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     // otherwise race its schema migrations. Retain the pool for the session so
     // tool calls can reuse its initialized connections through the weak cache.
     let _runtime_database_pool = initialize_stdio_database(cx, config).await?;
-    let startup_scope = StartupWorkerScope::default();
+    let startup_scope = StartupWorkerScope::with_runtime(runtime);
 
     // Enable global query tracker if instrumentation is on.
     if config.instrumentation_enabled {
@@ -2276,11 +2306,11 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     maintenance::start(config);
     start_archive_write_queues(config);
     retention::anchor_settled_writes();
-    retention::start(config);
+    retention::start(config, runtime);
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
     atc::init_global_atc(config);
-    start_atc_operator_runtime(config);
+    start_atc_operator_runtime(config, runtime);
 
     // Start background backfill for Search V3 if enabled.
     spawn_startup_search_backfill(config, &startup_scope.workers);
@@ -2785,26 +2815,21 @@ enum HttpHealthProbeFailure {
 
 /// Request-scoped [`Cx`] for production code (br-kp1in.31).
 ///
-/// Asupersync 0.5 made `Cx::for_request*` test-only (br-asupersync-ovztin):
-/// those constructors minted an ambient all-capability context with no
-/// runtime drivers. Production contexts must come from a runtime so they carry
-/// its drivers and capability mask. Inside a runtime (HTTP tasks,
-/// `Runtime::block_on` bodies) this uses the runtime driving the current
-/// thread. Elsewhere it mints from `fastmcp_core`'s per-thread runtime, which
-/// is exactly the runtime a subsequent `fastmcp_core::block_on` on this thread
-/// drives, so timers and I/O registered through the context stay live.
-/// The CLI uses it too; every production crate enables `test-internals` only
-/// as a dev-dependency, so this is the one sanctioned way to mint a context.
-pub fn runtime_request_cx(budget: Budget) -> Cx {
-    if let Some(cx) =
-        Runtime::current_handle().and_then(|handle| handle.try_request_cx_with_budget(budget).ok())
-    {
-        return cx;
-    }
-    block_on(async move {
-        Runtime::current_handle()
-            .expect("fastmcp_core::block_on installs its per-thread runtime as current")
-            .request_cx_with_budget(budget)
+/// Contexts retain their actual runtime's drivers and capability mask. A caller
+/// outside an owned runtime must arrange that ownership explicitly; this helper
+/// never creates a private runtime or returns an undriven context.
+///
+/// # Errors
+///
+/// Returns an error when no runtime owns the current execution or the runtime
+/// refuses to admit a new request context.
+pub fn runtime_request_cx(budget: Budget) -> std::io::Result<Cx> {
+    let cx = Runtime::current_handle()
+        .ok_or_else(|| std::io::Error::other("request context requires an owned runtime"))?
+        .try_request_cx_with_budget(budget)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    fastmcp_core::runtime::with_caller_context(&cx, || {
+        Cx::current().ok_or_else(|| std::io::Error::other("request context is unavailable"))
     })
 }
 
@@ -3089,6 +3114,7 @@ fn run_http_headless_supervisor(
     config: mcp_agent_mail_core::Config,
     control_rx: Option<HttpServerControl>,
     on_ready: Option<HttpReadyCallback>,
+    runtime: Runtime,
 ) -> std::io::Result<()> {
     // The standalone headless process owns its signal policy. Embedders using
     // run_http_with_control retain their caller-supplied shutdown authority.
@@ -3112,7 +3138,6 @@ fn run_http_headless_supervisor(
         workers = resolve_http_runtime_worker_threads(),
         "HTTP server supervisor started"
     );
-    let runtime = build_http_runtime()?;
     let result_rx =
         spawn_http_supervisor_task(runtime.handle(), config, None, control_rx, None, on_ready)?;
     // Serving has no deadline. Once signalled, request the normal supervisor
@@ -3154,6 +3179,7 @@ type HttpReadyCallback = Box<dyn FnOnce(&mcp_agent_mail_core::Config) + Send>;
 pub struct PreparedHttpStartup {
     config: mcp_agent_mail_core::Config,
     on_ready: Option<HttpReadyCallback>,
+    runtime: Runtime,
 }
 
 impl PreparedHttpStartup {
@@ -3193,21 +3219,103 @@ pub fn prepare_http_startup(
     prepare_http_startup_with_cancellation(config, &mut || false)
 }
 
+/// Validate HTTP authority before startup can admit or repair mailbox state.
+///
+/// # Errors
+/// Returns permission denied when authentication or browser trust policy is invalid.
+pub fn validate_http_security(config: &mcp_agent_mail_core::Config) -> std::io::Result<()> {
+    let reject = |message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message);
+    if !config.http_jwt_enabled && config.http_bearer_token.is_none() {
+        return Err(reject(
+            "HTTP requires HTTP_BEARER_TOKEN or JWT authentication",
+        ));
+    }
+    if config
+        .http_bearer_token
+        .as_ref()
+        .is_some_and(|token| token.len() < 32)
+    {
+        return Err(reject("HTTP_BEARER_TOKEN must contain at least 32 bytes"));
+    }
+    if let Some(operator) = &config.http_operator_bearer_token {
+        if operator.len() < 32 {
+            return Err(reject(
+                "HTTP_OPERATOR_BEARER_TOKEN must contain at least 32 bytes",
+            ));
+        }
+        if config
+            .http_bearer_token
+            .as_deref()
+            .is_some_and(|token| constant_time_eq(operator, token))
+        {
+            return Err(reject(
+                "HTTP_OPERATOR_BEARER_TOKEN must differ from HTTP_BEARER_TOKEN",
+            ));
+        }
+    }
+    if config.http_allow_localhost_unauthenticated || !config.http_rbac_enabled {
+        return Err(reject(
+            "HTTP authentication bypass and disabled RBAC are not supported",
+        ));
+    }
+    if cors_wildcard(&config.http_cors_origins) {
+        return Err(reject(
+            "HTTP_CORS_ORIGINS requires explicit origins, not a wildcard",
+        ));
+    }
+    if config.http_jwt_enabled {
+        if config.http_jwt_issuer.as_deref().is_none_or(str::is_empty)
+            || config
+                .http_jwt_audience
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(reject("JWT requires HTTP_JWT_ISSUER and HTTP_JWT_AUDIENCE"));
+        }
+        if config
+            .http_jwt_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() < 32)
+        {
+            return Err(reject("HTTP_JWT_SECRET must contain at least 32 bytes"));
+        }
+        if let Some(url) = &config.http_jwt_jwks_url {
+            let local_http = config.app_environment
+                == mcp_agent_mail_core::AppEnvironment::Development
+                && url.strip_prefix("http://").is_some_and(|rest| {
+                    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    parse_plain_http_authority(authority)
+                        .is_ok_and(|(host, _, _)| is_loopback_bind_host(&host))
+                });
+            if !url.starts_with("https://") && !local_http {
+                return Err(reject(
+                    "JWKS requires HTTPS; development HTTP is loopback-only",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepare_http_startup_with_cancellation(
     config: &mcp_agent_mail_core::Config,
     cancelled: &mut impl FnMut() -> bool,
 ) -> std::io::Result<PreparedHttpStartup> {
     config.validate_user_env_authority()?;
     ensure_startup_not_cancelled(cancelled)?;
+    validate_http_security(config)?;
+    let runtime = build_http_runtime()?;
     install_crash_marker_panic_hook(config.storage_root.clone());
-    let probe_report = startup_checks::run_startup_probes_with_cancellation(config, cancelled);
+    let probe_report = runtime.block_on(async {
+        startup_checks::run_startup_probes_with_cancellation(config, cancelled)
+    });
     // The report preserves probe diagnostics; retain cancellation's IO kind so
     // controlled startup can return normally without launching any workers.
     ensure_startup_not_cancelled(cancelled)?;
     if !probe_report.is_ok() {
         return Err(std::io::Error::other(probe_report.format_errors()));
     }
-    ensure_boot_archive_preflight_pass(config)?;
+    runtime.block_on(async { ensure_boot_archive_preflight_pass(config) })?;
 
     if config.instrumentation_enabled {
         mcp_agent_mail_db::QUERY_TRACKER.enable(Some(config.instrumentation_slow_query_ms));
@@ -3216,6 +3324,7 @@ fn prepare_http_startup_with_cancellation(
     Ok(PreparedHttpStartup {
         config: config.clone(),
         on_ready: None,
+        runtime,
     })
 }
 
@@ -4286,9 +4395,14 @@ impl TuiDeferredWorkerProgress {
         }
     }
 
-    fn start_db_if_needed(&self, config: &mcp_agent_mail_core::Config, workers: &StartupWorkers) {
+    fn start_db_if_needed(
+        &self,
+        config: &mcp_agent_mail_core::Config,
+        workers: &StartupWorkers,
+        runtime: &Runtime,
+    ) {
         if self.claim_db_start() {
-            start_tui_db_background_workers(config, workers);
+            start_tui_db_background_workers(config, workers, runtime);
         }
     }
 
@@ -4333,12 +4447,16 @@ fn start_tui_non_db_background_workers(config: &mcp_agent_mail_core::Config) {
     disk_monitor::start(config);
 }
 
-fn start_tui_db_background_workers(config: &mcp_agent_mail_core::Config, workers: &StartupWorkers) {
+fn start_tui_db_background_workers(
+    config: &mcp_agent_mail_core::Config,
+    workers: &StartupWorkers,
+    runtime: &Runtime,
+) {
     init_search_bridge(config, workers);
-    cleanup::start(config);
-    ack_ttl::start(config);
+    cleanup::start(config, runtime);
+    ack_ttl::start(config, runtime);
     tool_metrics::start(config);
-    retention::start(config);
+    retention::start(config, runtime);
     maintenance::start(config);
     if config.integrity_check_on_startup {
         integrity_guard::defer_next_proactive_backup();
@@ -4439,10 +4557,16 @@ fn spawn_tui_deferred_background_workers(
     let progress = Arc::new(TuiDeferredWorkerProgress::default());
     let worker_progress = Arc::clone(&progress);
     let workers = Arc::clone(workers);
+    let runtime = tui_state.runtime();
     match std::thread::Builder::new()
         .name("tui-deferred-workers".into())
         .stack_size(mcp_agent_mail_core::worker_stack_size())
         .spawn(move || {
+            let Some(runtime) = runtime else {
+                worker_tui_state
+                    .push_console_log("Background workers require the console runtime".to_string());
+                return;
+            };
             if !wait_for_tui_first_paint(&worker_tui_state) {
                 return;
             }
@@ -4450,7 +4574,7 @@ fn spawn_tui_deferred_background_workers(
             if !wait_for_tui_db_readiness(&worker_tui_state) {
                 return;
             }
-            worker_progress.start_db_if_needed(&worker_config, &workers);
+            worker_progress.start_db_if_needed(&worker_config, &workers, &runtime);
             if sleep_with_tui_shutdown(&worker_tui_state, TUI_ADVISORY_CONSISTENCY_IDLE_GRACE) {
                 return;
             }
@@ -4764,10 +4888,23 @@ pub fn run_http_with_control(
 
 fn run_http_supervised(
     startup: PreparedHttpStartup,
-    mut control_rx: Option<HttpServerControl>,
+    control_rx: Option<HttpServerControl>,
 ) -> std::io::Result<()> {
-    let PreparedHttpStartup { config, on_ready } = startup;
-    let config = &config;
+    let PreparedHttpStartup {
+        config,
+        on_ready,
+        runtime,
+    } = startup;
+    runtime
+        .block_on(async { run_http_supervised_on_runtime(&config, on_ready, control_rx, &runtime) })
+}
+
+fn run_http_supervised_on_runtime(
+    config: &mcp_agent_mail_core::Config,
+    on_ready: Option<HttpReadyCallback>,
+    mut control_rx: Option<HttpServerControl>,
+    runtime: &Runtime,
+) -> std::io::Result<()> {
     config.validate_user_env_authority()?;
     install_crash_marker_panic_hook(config.storage_root.clone());
     // Initialize console theme from parsed config (includes persisted envfile values).
@@ -4793,7 +4930,7 @@ fn run_http_supervised(
         }
         Err(error) => return Err(error),
     };
-    let startup_scope = StartupWorkerScope::default();
+    let startup_scope = StartupWorkerScope::with_runtime(runtime);
 
     // br-5mnkl: run the DB readiness warmup on a bounded background thread so a
     // pathologically slow recovery can never wedge the listener bind. The
@@ -4810,12 +4947,12 @@ fn run_http_supervised(
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
     atc::init_global_atc(config);
-    start_atc_operator_runtime(config);
+    start_atc_operator_runtime(config, runtime);
 
-    cleanup::start(config);
-    ack_ttl::start(config);
+    cleanup::start(config, runtime);
+    ack_ttl::start(config, runtime);
     tool_metrics::start(config);
-    retention::start(config);
+    retention::start(config, runtime);
     maintenance::start(config);
     integrity_guard::start(config);
     disk_monitor::start(config);
@@ -4827,7 +4964,8 @@ fn run_http_supervised(
     // Keep headless HTTP (`serve --no-tui`) under the same supervised restart
     // policy as the TUI path so long-lived operator sessions self-heal from
     // transport starvation or listener crashes.
-    let result = run_http_headless_supervisor(config.clone(), control_rx, on_ready);
+    let result =
+        run_http_headless_supervisor(config.clone(), control_rx, on_ready, runtime.clone());
     clear_startup_readiness_fast_path();
 
     startup_scope.workers.shutdown();
@@ -4875,16 +5013,26 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         return run_http_supervised(startup, None);
     }
 
-    let PreparedHttpStartup { config, on_ready } = startup;
-    let config = &config;
+    let PreparedHttpStartup {
+        config,
+        on_ready,
+        runtime,
+    } = startup;
+    runtime.block_on(async { run_http_with_tui_on_runtime(&config, on_ready, &runtime) })
+}
 
+fn run_http_with_tui_on_runtime(
+    config: &mcp_agent_mail_core::Config,
+    on_ready: Option<HttpReadyCallback>,
+    http_runtime: &Runtime,
+) -> std::io::Result<()> {
     // ── 1. Pre-flight: theme, probes, instrumentation ──────────────
     let _ = theme::init_console_theme_from_config(config.console_theme);
     mcp_agent_mail_core::pre_intern_policies();
 
     // Preparation already ran the probes before runtime activity locks.
     let _runtime_mailbox_locks = acquire_runtime_mailbox_activity_locks(config, || false)?;
-    let startup_scope = StartupWorkerScope::default();
+    let startup_scope = StartupWorkerScope::with_runtime(http_runtime);
 
     let _ = startup_checks::write_listener_pid_hint(&config.http_host, config.http_port);
     log_active_database(config);
@@ -4894,19 +5042,12 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
     start_archive_write_queues(config);
     retention::anchor_settled_writes();
     atc::init_global_atc(config);
-    start_atc_operator_runtime(config);
+    start_atc_operator_runtime(config, http_runtime);
 
     // ── 3. Shared TUI state (replaces StartupDashboard) ─────────────
     let tui_state = tui_bridge::TuiSharedState::new(config);
     apply_latest_boot_archive_preflight_snapshot(&tui_state);
-    let http_runtime = match build_http_runtime() {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            stop_atc_operator_runtime();
-            shutdown_archive_write_queues();
-            return Err(err);
-        }
-    };
+    tui_state.set_runtime(http_runtime.clone());
     set_tui_state_handle(Some(Arc::clone(&tui_state)));
 
     // ── 4. HTTP runtime + supervisor task (supports mode switching) ─
@@ -4925,7 +5066,6 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         Ok(result_rx) => result_rx,
         Err(err) => {
             set_tui_state_handle(None);
-            drop(http_runtime);
             stop_atc_operator_runtime();
             shutdown_archive_write_queues();
             return Err(err);
@@ -4988,7 +5128,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         deferred_workers.progress.start_non_db_if_needed(config);
         deferred_workers
             .progress
-            .start_db_if_needed(config, &startup_scope.workers);
+            .start_db_if_needed(config, &startup_scope.workers, http_runtime);
         deferred_workers
             .progress
             .start_advisory_if_needed(config, &startup_scope.workers);
@@ -5014,7 +5154,6 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
             HTTP_SUPERVISOR_SHUTDOWN_RECV_BUDGET,
         );
         startup_scope.workers.shutdown();
-        drop(http_runtime);
 
         retention::shutdown();
         tool_metrics::shutdown();
@@ -5049,7 +5188,6 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         HTTP_SUPERVISOR_SHUTDOWN_RECV_BUDGET,
     );
     startup_scope.workers.shutdown();
-    drop(http_runtime);
 
     // Shutdown background workers
     set_tui_state_handle(None);
@@ -5669,9 +5807,11 @@ fn spawn_http_supervisor_task(
 }
 
 async fn spawn_http_server_instance(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: mcp_agent_mail_core::Config,
 ) -> std::io::Result<(mcp_agent_mail_core::Config, HttpServerInstance)> {
+    validate_http_security(&config)?;
     let server = build_server(&config);
     let server_info = server.info().clone();
     let server_capabilities = server.capabilities().clone();
@@ -5699,7 +5839,7 @@ async fn spawn_http_server_instance(
         server_capabilities,
         config.clone(),
         Arc::clone(&request_diagnostics),
-        Some(runtime_handle.clone()),
+        Some((runtime_handle.clone(), cx.clone())),
     ));
     let _ = state.self_ref.set(Arc::downgrade(&state));
 
@@ -5842,6 +5982,7 @@ async fn stop_http_server_instance_with_timeouts(
 }
 
 async fn respawn_http_server_instance_with_retry<AbortFn, RetryFn>(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
     last_restart_sleep_ms: &mut u64,
@@ -5857,7 +5998,7 @@ where
         last_restart_sleep_ms,
         should_abort,
         on_retry_error,
-        |cfg| spawn_http_server_instance(runtime_handle, cfg),
+        |cfg| spawn_http_server_instance(cx, runtime_handle, cfg),
         |duration| sleep(wall_now(), duration),
     )
     .await
@@ -5941,7 +6082,7 @@ async fn run_http_server_supervisor(
 ) -> std::io::Result<()> {
     let readiness_started = Instant::now();
     let (updated_config, mut instance) =
-        spawn_http_server_instance(&runtime_handle, config.clone()).await?;
+        spawn_http_server_instance(cx, &runtime_handle, config.clone()).await?;
     config = updated_config;
 
     record_http_server_started(
@@ -6019,6 +6160,7 @@ async fn run_http_server_supervisor(
             let restart_host = config.http_host.clone();
             let restart_port = config.http_port;
             instance = respawn_http_server_instance_with_retry(
+                cx,
                 &runtime_handle,
                 &mut config,
                 &mut last_restart_sleep_ms,
@@ -6098,6 +6240,7 @@ async fn run_http_server_supervisor(
                         .unwrap_or(tui_bridge::TransportBase::Mcp);
                     let desired = current.toggle();
                     instance = handle_transport_switch(
+                        cx,
                         &runtime_handle,
                         &mut config,
                         tui_state.as_deref(),
@@ -6113,6 +6256,7 @@ async fn run_http_server_supervisor(
                 }
                 Ok(Ok(tui_bridge::ServerControlMsg::SetTransportBase(desired))) => {
                     instance = handle_transport_switch(
+                        cx,
                         &runtime_handle,
                         &mut config,
                         tui_state.as_deref(),
@@ -6209,6 +6353,7 @@ async fn run_http_server_supervisor(
         let restart_host = config.http_host.clone();
         let restart_port = config.http_port;
         instance = respawn_http_server_instance_with_retry(
+            cx,
             &runtime_handle,
             &mut config,
             &mut last_restart_sleep_ms,
@@ -6246,6 +6391,7 @@ async fn run_http_server_supervisor(
 }
 
 async fn handle_transport_switch(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
     tui_state: Option<&tui_bridge::TuiSharedState>,
@@ -6263,7 +6409,7 @@ async fn handle_transport_switch(
     }
 
     config.http_path = desired.http_path().to_string();
-    match spawn_http_server_instance(runtime_handle, config.clone()).await {
+    match spawn_http_server_instance(cx, runtime_handle, config.clone()).await {
         Ok((new_cfg, new_instance)) => {
             *config = new_cfg;
             record_http_server_started(
@@ -6274,12 +6420,14 @@ async fn handle_transport_switch(
             Ok(new_instance)
         }
         Err(err) => {
-            rollback_http_transport_switch(runtime_handle, config, tui_state, prev_path, err).await
+            rollback_http_transport_switch(cx, runtime_handle, config, tui_state, prev_path, err)
+                .await
         }
     }
 }
 
 async fn rollback_http_transport_switch(
+    cx: &Cx,
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
     tui_state: Option<&tui_bridge::TuiSharedState>,
@@ -6291,6 +6439,7 @@ async fn rollback_http_transport_switch(
     let rollback_port = config.http_port;
     let mut last_restart_sleep_ms = 0_u64;
     let rollback_instance = respawn_http_server_instance_with_retry(
+        cx,
         runtime_handle,
         config,
         &mut last_restart_sleep_ms,
@@ -6562,15 +6711,23 @@ impl Drop for HealthEnrichmentRefreshGuard {
     }
 }
 
-type HealthEnrichmentWork = Box<dyn FnOnce() + Send>;
+type HealthEnrichmentWork = Box<dyn FnOnce(&Cx) + Send>;
 type HealthEnrichmentScheduler = Box<dyn Fn(HealthEnrichmentWork) + Send + Sync>;
 
-fn health_enrichment_scheduler(runtime: RuntimeHandle) -> HealthEnrichmentScheduler {
+fn health_enrichment_scheduler(runtime: RuntimeHandle, cx: Cx) -> HealthEnrichmentScheduler {
     // Keep the actual runtime owner, but erase its type before placing it in
     // HttpState. Otherwise every nested HTTP future's Send proof traverses
     // RuntimeInner and exceeds the compiler's trait recursion depth.
     Box::new(move |work| {
-        let _task = runtime.spawn_blocking(work);
+        // Blocking-pool threads install neither an ambient runtime nor a Cx.
+        // Retain the actual serving supervisor's cancellation and authority.
+        // Capture any narrower scheduling-thread ceiling before crossing threads.
+        let cx = fastmcp_core::runtime::with_caller_context(&cx, || {
+            Cx::current().expect("serving context installed during health-work admission")
+        });
+        let _task = runtime.spawn_blocking(move || {
+            fastmcp_core::runtime::with_caller_context(&cx, || work(&cx));
+        });
     })
 }
 
@@ -8510,6 +8667,7 @@ fn build_atc_experience_row(effect: &atc::AtcEffectPlan) -> Result<ExperienceRow
 }
 
 fn append_atc_experience_for_effect(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     effect: &atc::AtcEffectPlan,
     decision_row: Result<ExperienceRow, String>,
@@ -8537,10 +8695,10 @@ fn append_atc_experience_for_effect(
     };
     let stratum_key = atc_experience_stratum_key(&row);
     let feature_vector_size = atc_feature_vector_size(&row);
-    let cx = runtime_request_cx(Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::queries::append_atc_experience(
-        &cx, pool, &row,
-    )) {
+    match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::append_atc_experience(cx, pool, &row),
+    ) {
         asupersync::Outcome::Ok(value) => {
             let latency_micros = atc_elapsed_micros(started_at);
             mcp_agent_mail_core::global_metrics()
@@ -8763,6 +8921,7 @@ fn atc_execution_context_patch(
 /// Capture the execution result for an ATC experience row by transitioning
 /// its lifecycle state in the database.
 fn capture_atc_execution_result(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     experience_id: Option<u64>,
     execution_mode: &str,
@@ -8789,16 +8948,18 @@ fn capture_atc_execution_result(
     // Validate and persist Planned → Dispatched → execution result atomically.
     // A rejected context or reason must not leave an intermediate state behind.
     let context_patch = atc_execution_context_patch(&capture, execution_mode, status, ts_micros);
-    let cx = runtime_request_cx(Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::queries::record_atc_execution_outcome(
-        &cx,
-        pool,
-        exp_id,
-        capture.state,
-        ts_micros,
-        capture.non_execution_reason.as_ref(),
-        Some(&context_patch),
-    )) {
+    match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::record_atc_execution_outcome(
+            cx,
+            pool,
+            exp_id,
+            capture.state,
+            ts_micros,
+            capture.non_execution_reason.as_ref(),
+            Some(&context_patch),
+        ),
+    ) {
         asupersync::Outcome::Ok(()) => {
             tracing::debug!(
                 event = "atc.resolve_experience",
@@ -8922,6 +9083,7 @@ fn atc_resolution_content_is_valid(
 }
 
 fn promote_executed_experience_to_open_for_resolution(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     experience_id: u64,
     state: ExperienceState,
@@ -8938,7 +9100,7 @@ fn promote_executed_experience_to_open_for_resolution(
 
     // Reached from tool-handler post-processing (message outcomes) as well as
     // the operator sweep, so it must not nest a bridge (br-3es3d).
-    match atc_ledger_block_on(|cx| async move {
+    match atc_ledger_block_on(cx, |cx| async move {
         mcp_agent_mail_db::queries::transition_atc_experience(
             &cx,
             pool,
@@ -8995,11 +9157,13 @@ fn promote_executed_experience_to_open_for_resolution(
 /// This function is designed to run periodically (every N ticks) to amortize
 /// the query cost across tick budgets.
 fn sweep_open_experiences_for_resolution(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     now_micros: i64,
     resolution_window_micros: i64,
 ) {
     sweep_open_experiences_with_before_message_mutation(
+        cx,
         pool,
         now_micros,
         resolution_window_micros,
@@ -9008,6 +9172,7 @@ fn sweep_open_experiences_for_resolution(
 }
 
 fn sweep_open_experiences_with_before_message_mutation(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     now_micros: i64,
     resolution_window_micros: i64,
@@ -9023,7 +9188,6 @@ fn sweep_open_experiences_with_before_message_mutation(
         return;
     }
 
-    let cx = runtime_request_cx(Budget::INFINITE);
     let started_at = Instant::now();
     let mut rows_resolved = 0_u64;
     let mut ack_overdue_rows_resolved = 0_u64;
@@ -9031,9 +9195,10 @@ fn sweep_open_experiences_with_before_message_mutation(
     let shadow_mode = config.atc_write_mode.is_shadow();
 
     // Fetch up to 50 open experiences per sweep to bound query cost.
-    let open_experiences = match block_on(mcp_agent_mail_db::queries::fetch_open_atc_experiences(
-        &cx, pool, None, 50,
-    )) {
+    let open_experiences = match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::fetch_open_atc_experiences(cx, pool, None, 50),
+    ) {
         asupersync::Outcome::Ok(rows) => rows,
         asupersync::Outcome::Err(error) => {
             mcp_agent_mail_core::global_metrics()
@@ -9097,12 +9262,15 @@ fn sweep_open_experiences_with_before_message_mutation(
                 continue;
             }
             before_message_mutation(experience);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_message_outcome(
-                &cx,
-                pool,
-                experience.experience_id,
-                &outcome,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::resolve_atc_message_outcome(
+                    &cx,
+                    pool,
+                    experience.experience_id,
+                    &outcome,
+                ),
+            ) {
                 asupersync::Outcome::Ok(AtcMessageOutcomeUpdate::Resolved) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     ack_overdue_rows_resolved = ack_overdue_rows_resolved.saturating_add(1);
@@ -9170,13 +9338,16 @@ fn sweep_open_experiences_with_before_message_mutation(
         // this intervention. A failed read leaves the experience unchanged.
         let agent_active_since =
             if !reservation_related && let Some(project_key) = experience.project_key.as_deref() {
-                match block_on(mcp_agent_mail_db::queries::get_atc_agent_activity(
-                    &cx,
-                    pool,
-                    project_key,
-                    &experience.subject,
-                    experience.created_ts_micros,
-                )) {
+                match fastmcp_core::runtime::poll_on_cx(
+                    cx,
+                    mcp_agent_mail_db::queries::get_atc_agent_activity(
+                        &cx,
+                        pool,
+                        project_key,
+                        &experience.subject,
+                        experience.created_ts_micros,
+                    ),
+                ) {
                     asupersync::Outcome::Ok(activity) => activity.unwrap_or(0),
                     asupersync::Outcome::Err(error) => {
                         mcp_agent_mail_core::global_metrics()
@@ -9210,6 +9381,7 @@ fn sweep_open_experiences_with_before_message_mutation(
         if reservation_outcome.is_none()
             && activity_outcome.is_none()
             && !promote_executed_experience_to_open_for_resolution(
+                cx,
                 pool,
                 experience.experience_id,
                 experience.state,
@@ -9224,13 +9396,15 @@ fn sweep_open_experiences_with_before_message_mutation(
         // log for release/conflict/force-release events that followed this
         // experience's creation (br-bn0vb.10).
         if let Some(outcome) = reservation_outcome {
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
-                &cx,
-                pool,
-                experience.experience_id,
-                &outcome,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                    cx,
+                    pool,
+                    experience.experience_id,
+                    &outcome,
+                ),
+            ) {
                 asupersync::Outcome::Ok(()) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     let stratum_key = atc_experience_stratum_key(experience);
@@ -9266,13 +9440,15 @@ fn sweep_open_experiences_with_before_message_mutation(
         if let Some(outcome) = activity_outcome {
             // Positive resolution: the agent showed activity after the
             // advisory/probe, indicating the decision was correct.
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
-                &cx,
-                pool,
-                experience.experience_id,
-                &outcome,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                    cx,
+                    pool,
+                    experience.experience_id,
+                    &outcome,
+                ),
+            ) {
                 asupersync::Outcome::Ok(()) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     let stratum_key = atc_experience_stratum_key(experience);
@@ -9306,16 +9482,18 @@ fn sweep_open_experiences_with_before_message_mutation(
             }
         } else if age_micros > resolution_window_micros {
             // Resolution window elapsed without activity signal → expire.
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::queries::transition_atc_experience(
-                &cx,
-                pool,
-                experience.experience_id,
-                ExperienceState::Expired,
-                now_micros,
-                None,
-                None,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::transition_atc_experience(
+                    cx,
+                    pool,
+                    experience.experience_id,
+                    ExperienceState::Expired,
+                    now_micros,
+                    None,
+                    None,
+                ),
+            ) {
                 asupersync::Outcome::Ok(()) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     let stratum_key = atc_experience_stratum_key(experience);
@@ -9380,11 +9558,12 @@ fn sweep_open_experiences_with_before_message_mutation(
 
 #[doc(hidden)]
 pub fn run_atc_resolution_sweep_for_integration_test(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     now_micros: i64,
     resolution_window_micros: i64,
 ) {
-    sweep_open_experiences_for_resolution(pool, now_micros, resolution_window_micros);
+    sweep_open_experiences_for_resolution(cx, pool, now_micros, resolution_window_micros);
 }
 
 #[allow(dead_code)]
@@ -9440,6 +9619,7 @@ fn atc_project_keys_match(left: &str, right: &str) -> bool {
 /// open experiences per call.
 #[allow(dead_code)]
 pub(crate) fn resolve_conflict_experiences_on_reservation_event(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     agent: &str,
     project: &str,
@@ -9452,15 +9632,12 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
     }
 
     let now_micros = mcp_agent_mail_db::now_micros();
-    let cx = runtime_request_cx(Budget::INFINITE);
 
     // Fetch up to 20 open conflict experiences for this agent.
-    let open_experiences = match block_on(mcp_agent_mail_db::queries::fetch_open_atc_experiences(
-        &cx,
-        pool,
-        Some(agent),
-        20,
-    )) {
+    let open_experiences = match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::fetch_open_atc_experiences(cx, pool, Some(agent), 20),
+    ) {
         asupersync::Outcome::Ok(rows) => rows,
         asupersync::Outcome::Err(error) => {
             tracing::debug!(
@@ -9501,15 +9678,15 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
         if !atc_resolution_content_is_valid(experience, &outcome, "reservation_event") {
             continue;
         }
-        let cx2 = runtime_request_cx(Budget::INFINITE);
-        if let asupersync::Outcome::Err(error) =
-            block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
-                &cx2,
+        if let asupersync::Outcome::Err(error) = fastmcp_core::runtime::poll_on_cx(
+            cx,
+            mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                cx,
                 pool,
                 experience.experience_id,
                 &outcome,
-            ))
-        {
+            ),
+        ) {
             tracing::warn!(
                 experience_id = experience.experience_id,
                 %error,
@@ -9523,7 +9700,7 @@ fn ensure_atc_executor_identity(
     runtime: &Runtime,
     ensured_projects: &mut AtcExecutorProjectCache,
     project_key: &str,
-) -> Result<(), String> {
+) -> Result<McpContext, String> {
     ensured_projects.ensure(project_key, || {
         let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         let ctx = McpContext::new(cx, 1);
@@ -9536,7 +9713,63 @@ fn ensure_atc_executor_identity(
                     .map_err(|error| error.to_string())?;
             register_atc_executor_identity(ctx.cx(), &pool, project.id.unwrap_or(0)).await
         })
-    })
+    })?;
+    // This is a private control-plane session, never an MCP client's session.
+    // A cache hit is not ownership proof: re-read and verify the canonical row
+    // before binding its current incarnation for this one effect.
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = McpContext::with_state(cx, 1, SessionState::new());
+    runtime.block_on(async {
+        let pool =
+            mcp_agent_mail_tools::tool_util::get_db_pool().map_err(|error| error.to_string())?;
+        let project = mcp_agent_mail_tools::tool_util::resolve_project(&ctx, &pool, project_key)
+            .await
+            .map_err(|error| error.to_string())?;
+        let agent = match mcp_agent_mail_db::queries::get_agent(
+            ctx.cx(),
+            &pool,
+            project.id.unwrap_or(0),
+            atc::ATC_AGENT_NAME,
+        )
+        .await
+        {
+            asupersync::Outcome::Ok(agent) => agent,
+            other => return Err(format!("ATC sender lookup failed: {other:?}")),
+        };
+        let agent = match mcp_agent_mail_db::queries::get_agent_by_id_fresh(
+            ctx.cx(),
+            &pool,
+            agent.id.ok_or("ATC sender has no canonical id")?,
+        )
+        .await
+        {
+            asupersync::Outcome::Ok(agent) => agent,
+            other => return Err(format!("ATC sender ownership lookup failed: {other:?}")),
+        };
+        if Some(agent.project_id) != project.id {
+            return Err("ATC sender no longer belongs to the resolved project".to_string());
+        }
+        verify_atc_executor_identity(&agent)?;
+        mcp_agent_mail_tools::session_identity::bind(&ctx, &agent);
+        Ok(())
+    })?;
+    Ok(ctx)
+}
+
+fn verify_atc_executor_identity(agent: &mcp_agent_mail_db::AgentRow) -> Result<(), String> {
+    if agent.name != atc::ATC_AGENT_NAME
+        || agent.program != "mcp-agent-mail"
+        || agent.model != "atc-executor"
+        || agent.task_description != "ATC automated control plane"
+        || agent.registration_token.is_some()
+        || agent.retired_at.is_some()
+    {
+        return Err(
+            "ATC reserved sender collides with a credentialed, retired, or non-system identity"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Register the ATC control plane's own `AirTrafficControl` sender identity.
@@ -9562,7 +9795,7 @@ async fn register_atc_executor_identity(
     )
     .await
     {
-        asupersync::Outcome::Ok(_) => Ok(()),
+        asupersync::Outcome::Ok(agent) => verify_atc_executor_identity(&agent),
         asupersync::Outcome::Err(error) => Err(error.to_string()),
         asupersync::Outcome::Cancelled(_) => {
             Err("cancelled while registering ATC executor identity".to_string())
@@ -9579,9 +9812,7 @@ fn execute_atc_advisory_effect(
     effect: &atc::AtcEffectPlan,
     project_key: &str,
 ) -> Result<(), String> {
-    ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
-    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
-    let ctx = McpContext::new(cx, 1);
+    let ctx = ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
     runtime
         .block_on(async {
             mcp_agent_mail_tools::messaging::send_message(
@@ -9616,9 +9847,7 @@ fn execute_atc_probe_effect(
     effect: &atc::AtcEffectPlan,
     project_key: &str,
 ) -> Result<(), String> {
-    ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
-    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
-    let ctx = McpContext::new(cx, 1);
+    let ctx = ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
     runtime
         .block_on(async {
             mcp_agent_mail_tools::messaging::send_message(
@@ -9914,7 +10143,12 @@ fn maybe_emit_atc_summary_log(state: &tui_bridge::TuiSharedState, snapshot: &Atc
     ));
 }
 
-fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBool>) {
+fn run_atc_operator_loop(
+    cx: &Cx,
+    runtime: &Runtime,
+    config: mcp_agent_mail_core::Config,
+    stop: Arc<AtomicBool>,
+) {
     let atc_config = atc::AtcEngine::config_from_env(&config);
     let tick_interval = Duration::from_micros(
         u64::try_from(atc_config.probe_interval_micros.max(250_000)).unwrap_or(250_000),
@@ -9922,27 +10156,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     .max(ATC_OPERATOR_MIN_TICK_INTERVAL);
     let summary_interval_micros = atc_config.summary_interval_micros.max(1);
     let executor_mode = AtcExecutorMode::from_env();
-    let executor_runtime = executor_mode
-        .requires_runtime()
-        .then(|| {
-            // Explicitly use epoll to avoid io_uring hangs (handle_reserve_ticket D-state).
-            // The HTTP runtime already defaults to epoll; this runtime must match.
-            #[cfg(target_os = "linux")]
-            {
-                let reactor =
-                    Arc::new(EpollReactor::new().expect("epoll reactor for ATC operator"));
-                RuntimeBuilder::current_thread()
-                    .with_reactor(reactor as Arc<dyn Reactor>)
-                    .build()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                RuntimeBuilder::current_thread().build()
-            }
-        })
-        .transpose()
-        .ok()
-        .flatten();
+    let executor_runtime = executor_mode.requires_runtime().then_some(runtime);
     let atc_db_pool =
         mcp_agent_mail_db::pool::get_or_reuse_compatible_memory_pool(&DbPoolConfig::from_env())
             .ok();
@@ -9978,7 +10192,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
 
     set_atc_operator_snapshot(AtcOperatorSnapshot::warming_up(true));
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !cx.is_cancel_requested() {
         atc::refresh_kill_switch();
         let durable_writes_enabled = atc_durable_writes_enabled(
             config.atc_write_mode,
@@ -10058,6 +10272,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                             && let Some(pool) = atc_db_pool.as_ref()
                         {
                             capture_atc_execution_result(
+                                cx,
                                 pool,
                                 dropped.experience_id,
                                 executor_mode.as_str(),
@@ -10114,7 +10329,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                         && let Some(row) = decision_row
                     {
                         append_attempted = true;
-                        match append_atc_experience_for_effect(pool, &effect, row) {
+                        match append_atc_experience_for_effect(cx, pool, &effect, row) {
                             Ok(experience) => effect.experience_id = Some(experience.experience_id),
                             Err(error) => tracing::warn!(
                                 decision_id = effect.decision_id,
@@ -10124,7 +10339,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                         }
                     }
                     execute_atc_effect(
-                        executor_runtime.as_ref(),
+                        executor_runtime,
                         executor_mode,
                         &mut executor_registered_projects,
                         &effect,
@@ -10137,6 +10352,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                 && let Some(pool) = atc_db_pool.as_ref()
             {
                 capture_atc_execution_result(
+                    cx,
                     pool,
                     effect.experience_id,
                     executor_mode.as_str(),
@@ -10163,20 +10379,22 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
         atc_resolution_tick_counter = atc_resolution_tick_counter.wrapping_add(1);
         if atc_resolution_tick_counter % 10 == 0 {
             if let Some(pool) = atc_db_pool.as_ref() {
-                sweep_open_experiences_for_resolution(pool, now_micros, 600_000_000);
+                sweep_open_experiences_for_resolution(cx, pool, now_micros, 600_000_000);
             }
         }
         if durable_writes_enabled
             && let Some(pool) = atc_db_pool.as_ref()
             && now_micros >= next_rollup_refresh_micros
         {
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::atc_queries::refresh_rollups(
-                &cx,
-                pool,
-                now_micros,
-                ATC_ROLLUP_REFRESH_LOOKBACK_MICROS,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::atc_queries::refresh_rollups(
+                    cx,
+                    pool,
+                    now_micros,
+                    ATC_ROLLUP_REFRESH_LOOKBACK_MICROS,
+                ),
+            ) {
                 asupersync::Outcome::Ok(summary) => {
                     tracing::debug!(
                         event = "atc.rollup.tick_refresh_complete",
@@ -10277,7 +10495,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     }
 }
 
-fn start_atc_operator_runtime(config: &mcp_agent_mail_core::Config) {
+fn start_atc_operator_runtime(config: &mcp_agent_mail_core::Config, runtime: &Runtime) {
     stop_atc_operator_runtime();
     if !config.atc_enabled {
         set_atc_operator_snapshot(AtcOperatorSnapshot::disabled());
@@ -10289,11 +10507,16 @@ fn start_atc_operator_runtime(config: &mcp_agent_mail_core::Config) {
     let stop = Arc::new(AtomicBool::new(false));
     let config = config.clone();
     let stop_for_thread = Arc::clone(&stop);
+    let runtime = runtime.clone();
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
     let join = match std::thread::Builder::new()
         .name("atc-operator".to_string())
         .stack_size(mcp_agent_mail_core::worker_stack_size())
-        .spawn(move || run_atc_operator_loop(config, stop_for_thread))
-    {
+        .spawn(move || {
+            fastmcp_core::runtime::with_caller_context(&cx, || {
+                run_atc_operator_loop(&cx, &runtime, config, stop_for_thread);
+            });
+        }) {
         Ok(join) => join,
         Err(error) => {
             tracing::error!(%error, "failed to spawn ATC operator thread");
@@ -10437,6 +10660,8 @@ fn runtime_output_mode(config: &mcp_agent_mail_core::Config) -> RuntimeOutputMod
 }
 
 const JWKS_CACHE_TTL: Duration = Duration::from_mins(1);
+// Absolute trust window since the last successful fetch, including outages.
+const JWKS_MAX_CACHE_AGE: Duration = Duration::from_mins(5);
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const JWKS_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -10882,13 +11107,8 @@ impl StartupDashboard {
             "http://{}:{}{}",
             config.http_host, config.http_port, config.http_path
         );
-        let web_ui = build_web_ui_url(
-            &config.http_host,
-            config.http_port,
-            config.http_bearer_token.as_deref(),
-        );
-        let remote_url = detect_tailscale_ip()
-            .map(|ip| build_web_ui_url(&ip, config.http_port, config.http_bearer_token.as_deref()));
+        let web_ui = build_web_ui_url(&config.http_host, config.http_port);
+        let remote_url = detect_tailscale_ip().map(|ip| build_web_ui_url(&ip, config.http_port));
         let transport_mode = detect_transport_mode(&config.http_path).to_string();
 
         let dashboard = Arc::new(Self {
@@ -12677,6 +12897,7 @@ fn dashboard_emit_event(
 struct JwtContext {
     roles: Vec<String>,
     sub: Option<String>,
+    expires_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -12738,6 +12959,7 @@ struct HttpState {
     probe_rejection_log: HttpProbeRejectionLog,
     /// Opt-in stateful MCP sessions (GH#279, `MESSAGING_SESSION_IDENTITY`).
     http_sessions: http_sessions::HttpSessionRegistry,
+    browser_sessions: http_sessions::BrowserSessionRegistry,
     health_enrichment: Arc<Mutex<HealthEnrichmentCache>>,
     mail_readiness: Arc<Mutex<MailReadinessCache>>,
     /// Schedules only on the listener's real runtime, retained by the closure.
@@ -12886,7 +13108,7 @@ impl HttpState {
         server_capabilities: fastmcp_protocol::ServerCapabilities,
         config: mcp_agent_mail_core::Config,
         request_diagnostics: Arc<HttpRequestRuntimeDiagnostics>,
-        health_refresh_runtime: Option<RuntimeHandle>,
+        health_refresh_runtime: Option<(RuntimeHandle, Cx)>,
     ) -> Self {
         let handler = Arc::new(HttpRequestHandler::with_config(HttpHandlerConfig {
             base_path: config.http_path.clone(),
@@ -12926,7 +13148,9 @@ impl HttpState {
             rate_limit_redis: Mutex::new(rate_limit_redis),
             request_timeout_secs: mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS / 1_000,
             handler,
-            jwks_http_client: HttpClient::new(),
+            // An HTTPS key authority must not redirect key retrieval to HTTP
+            // or a different authority. Operators configure its final URL.
+            jwks_http_client: HttpClient::builder().no_redirects().build(),
             jwks_cache: Mutex::new(None),
             jwks_refreshing: AtomicBool::new(false),
             web_root,
@@ -12934,9 +13158,11 @@ impl HttpState {
             request_diagnostics,
             probe_rejection_log: HttpProbeRejectionLog::default(),
             http_sessions: http_sessions::HttpSessionRegistry::default(),
+            browser_sessions: http_sessions::BrowserSessionRegistry::default(),
             health_enrichment,
             mail_readiness: Arc::new(Mutex::new(MailReadinessCache::default())),
-            health_refresh_scheduler: health_refresh_runtime.map(health_enrichment_scheduler),
+            health_refresh_scheduler: health_refresh_runtime
+                .map(|(runtime, cx)| health_enrichment_scheduler(runtime, cx)),
             self_ref: std::sync::OnceLock::new(),
         }
     }
@@ -13076,7 +13302,8 @@ impl HttpState {
                 .health_refresh_scheduler
                 .as_ref()
                 .expect("scheduler checked");
-            schedule(Box::new(move || {
+            let scheduled_at = Instant::now();
+            schedule(Box::new(move |cx| {
                 let retired_pool = {
                     let mut cache = lock_mutex(&guard.cache);
                     if cache.generation.as_ref() != Some(&guard.generation) {
@@ -13090,7 +13317,7 @@ impl HttpState {
                 // Age the sample from before the work, so a slow probe
                 // cannot make an earlier successful checkout look fresh.
                 let observed_at = Instant::now();
-                let value = probe_serving_mail_pool(&pool, lexical_required);
+                let value = probe_serving_mail_pool(cx, &pool, lexical_required, scheduled_at);
                 if let Err(error) = &value.database {
                     tracing::warn!(%error, "serving-pool readiness probe failed");
                 }
@@ -13129,7 +13356,7 @@ impl HttpState {
         // inline under a request Cx with no pool and would stall /health again.
         // A missing/stopped pool drops the closure and its refresh guard;
         // there is no inline fallback or separately created runtime/thread.
-        schedule(Box::new(move || {
+        schedule(Box::new(move |_cx| {
             if let Some(counts) = fetch_health_live_counts(&database_url) {
                 lock_mutex(&guard.0).counts = Some(HealthSample {
                     observed_at: Instant::now(),
@@ -13275,7 +13502,12 @@ impl HttpState {
         resp
     }
 
-    async fn handle_inner(&self, mut req: Http1Request) -> Http1Response {
+    async fn handle_inner(&self, req: Http1Request) -> Http1Response {
+        if let Some(origin) = header_value(&req, "origin")
+            && !origin_is_trusted(&req, origin, &self.config.http_cors_origins)
+        {
+            return self.csrf_forbidden(&req, "cross-origin request rejected");
+        }
         if let Some(resp) = self.handle_options(&req) {
             return resp;
         }
@@ -13298,11 +13530,30 @@ impl HttpState {
             return self.error_response(&req, 404, "Not Found");
         }
 
-        let auth_cx = self.request_cx();
+        let Ok(auth_cx) = self.request_cx() else {
+            return self.error_response(&req, 503, "Request runtime unavailable");
+        };
+
+        if path == "/mail/login" && matches!(req.method, Http1Method::Get) {
+            return self.browser_login_response(&req, 200);
+        }
+        if path == "/mail/auth/session" || path == "/mail/auth/logout" {
+            return self.browser_session_response(&auth_cx, &req, &path).await;
+        }
 
         // Bearer auth applies to all remaining non-health routes (even unknown paths/methods),
         // so missing/invalid auth yields 401 instead of downstream 404/405/400.
         if let Some(resp) = self.check_bearer_auth_with_cx(&auth_cx, &req).await {
+            return resp;
+        }
+
+        // Browser read and write surfaces share the role boundary, including
+        // special mail routes that otherwise return before general dispatch.
+        if (path == "/mail" || path.starts_with("/mail/"))
+            && let Some(resp) = self
+                .check_mail_write_access_with_cx(&auth_cx, &req, &path)
+                .await
+        {
             return resp;
         }
 
@@ -13319,12 +13570,6 @@ impl HttpState {
         // MCP JSON-RPC path uses, so a wedged mail request can only consume a
         // dispatch permit and a worker thread, never the async runtime.
         if path == "/mail" || path.starts_with("/mail/") {
-            if let Some(resp) = self
-                .check_mail_write_access_with_cx(&auth_cx, &req, &path)
-                .await
-            {
-                return resp;
-            }
             return self.dispatch_mail_route_blocking(req, path).await;
         }
 
@@ -13357,12 +13602,6 @@ impl HttpState {
 
         let base_no_slash = normalize_base_path(&self.config.http_path);
         let canonical_path = canonicalize_mcp_path_for_handler(&path, &base_no_slash);
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &self.config,
-            &mut req,
-            &canonical_path,
-            &base_no_slash,
-        );
 
         // Legacy parity: direct POST handler for `/base` forwards to the mounted `/base/` app.
         let effective_path = if base_no_slash == "/" || canonical_path != base_no_slash {
@@ -13798,7 +14037,7 @@ impl HttpState {
         self.raw_response(req, 403, "application/json", body.into_bytes())
     }
 
-    /// Authorize browser mutations before they can acquire a dispatch permit or
+    /// Authorize browser reads and mutations before they acquire a dispatch permit or
     /// open the mailbox. Authentication has already run in `handle_inner`.
     async fn check_mail_write_access_with_cx(
         &self,
@@ -13806,24 +14045,41 @@ impl HttpState {
         req: &Http1Request,
         path: &str,
     ) -> Option<Http1Response> {
-        if !matches!(req.method, Http1Method::Post) {
-            return None;
-        }
+        let mutating = matches!(req.method, Http1Method::Post);
         // Keep the existing CSRF rejection ahead of role checks, including
         // when RBAC or authentication is disabled for a local deployment.
         if let Some(rejection) = self.mail_csrf_rejection(req) {
             return Some(rejection);
         }
-        if !self.config.http_rbac_enabled || self.allow_local_unauthenticated(req) {
-            return None;
-        }
         let Ok((roles, _)) = self.resolve_rbac_identity_with_cx(cx, req, true).await else {
             return Some(self.error_response(req, 401, "Unauthorized"));
         };
-        if roles
+        let is_writer = roles
             .iter()
-            .any(|role| self.config.http_rbac_writer_roles.contains(role))
-        {
+            .any(|role| self.config.http_rbac_writer_roles.contains(role));
+        let is_reader = roles
+            .iter()
+            .any(|role| self.config.http_rbac_reader_roles.contains(role));
+        if is_writer && mutating {
+            let operator = if self.has_expected_operator_bearer_header(req) {
+                true
+            } else if header_value(req, "authorization").is_none() {
+                match self.browser_identity(cx, req).await {
+                    Ok(identity) => identity.is_some_and(|identity| identity.operator),
+                    Err(_) => return Some(self.error_response(req, 503, "Session unavailable")),
+                }
+            } else {
+                false
+            };
+            if !operator {
+                return Some(self.error_response(
+                    req,
+                    403,
+                    "Browser mutations require operator authority",
+                ));
+            }
+        }
+        if is_writer || (!mutating && is_reader) {
             return None;
         }
 
@@ -13831,22 +14087,24 @@ impl HttpState {
             event = "http_rbac_denied",
             path,
             roles = %roles.join(","),
-            required = "writer",
-            "RBAC denied mail mutation"
+            required = if mutating { "writer" } else { "reader or writer" },
+            "RBAC denied mail access"
         );
         Some(self.json_response(
             req,
             403,
             &serde_json::json!({
                 "error": "forbidden",
-                "detail": "Mail mutations require a configured writer role.",
-                "required_role": "writer",
+                "detail": "Mail access requires a configured role.",
+                "required_role": if mutating { "writer" } else { "reader or writer" },
             }),
         ))
     }
 
     fn handle_mail_dispatch(&self, req: &Http1Request, path: &str) -> Http1Response {
-        let cx = self.request_cx();
+        let Ok(cx) = self.request_cx() else {
+            return self.error_response(req, 503, "Request runtime unavailable");
+        };
         self.handle_mail_dispatch_with_cx(req, path, &cx)
     }
 
@@ -13944,7 +14202,9 @@ impl HttpState {
         // Capture response-shaping context before `req` moves into the worker.
         let cors_origin = self.cors_origin(&req);
         let dispatch_timeout_secs = self.request_timeout_secs;
-        let dispatch_cx = self.request_cx();
+        let Ok(dispatch_cx) = self.request_cx() else {
+            return self.error_response(&req, 503, "Request runtime unavailable");
+        };
         let worker_cx = dispatch_cx.clone();
         let method_label = format!("mail-ui:{path}");
         let result = run_cancellable_blocking_dispatch(
@@ -14030,30 +14290,19 @@ impl HttpState {
         }
     }
 
-    /// Resolve the role for a request that has no configured authentication.
-    ///
-    /// A fresh `am serve-http` (and the service unit it installs) binds to
-    /// loopback and configures neither bearer nor JWT auth. That local control
-    /// plane must be able to use mutating MCP tools (GH#231). The writer grant
-    /// requires the REQUEST to actually be local, not just the bind host: a
-    /// loopback-bound backend behind a reverse proxy receives remote traffic
-    /// on 127.0.0.1, so forwarded headers or a non-loopback peer keep the
-    /// restrictive default role — otherwise this grant would hand writer
-    /// roles to unauthenticated remote callers.
-    fn unauthenticated_default_rbac_roles(&self, req: &Http1Request) -> Vec<String> {
-        let loopback_no_auth = self.config.http_bearer_token.is_none()
-            && !self.config.http_jwt_enabled
-            && is_loopback_bind_host(&self.config.http_host)
-            && !has_forwarded_headers(req)
-            && is_local_peer_addr(req.peer_addr);
-        if loopback_no_auth {
-            self.static_bearer_rbac_roles()
-        } else {
-            vec![self.config.http_rbac_default_role.clone()]
-        }
+    fn has_expected_operator_bearer_header(&self, req: &Http1Request) -> bool {
+        self.config
+            .http_operator_bearer_token
+            .as_ref()
+            .is_some_and(|expected| {
+                constant_time_eq(
+                    header_value(req, "authorization").unwrap_or(""),
+                    &format!("Bearer {expected}"),
+                )
+            })
     }
 
-    fn request_cx(&self) -> Cx {
+    fn request_cx(&self) -> Result<Cx, McpError> {
         let budget = if self.request_timeout_secs == 0 {
             Budget::INFINITE
         } else {
@@ -14061,6 +14310,7 @@ impl HttpState {
             Budget::new().with_deadline(deadline)
         };
         runtime_request_cx(budget)
+            .map_err(|error| McpError::new(McpErrorCode::InternalError, error.to_string()))
     }
 
     async fn check_bearer_auth_with_cx(
@@ -14069,7 +14319,7 @@ impl HttpState {
         req: &Http1Request,
     ) -> Option<Http1Response> {
         if self.config.http_bearer_token.is_none() && !self.config.http_jwt_enabled {
-            return None;
+            return Some(self.error_response(req, 401, "Unauthorized"));
         }
 
         let (path, _query) = split_path_query(&req.uri);
@@ -14081,21 +14331,23 @@ impl HttpState {
             || path == "/web-dashboard/input"; // ubs:ignore — public route classification, not credential equality
         let is_browser_route = is_mail_route || is_web_dashboard_route;
 
-        if self.allow_local_unauthenticated(req) {
-            return None;
+        if self.has_expected_operator_bearer_header(req) {
+            return (!is_mail_route).then(|| self.error_response(req, 401, "Unauthorized"));
         }
-
         // Legacy parity: static bearer checks compare the full header value
         // (no trimming/coercion).
         if self.has_expected_bearer_header(req) {
             return None;
         }
 
-        // D3: Accept bearer token from `?token=` query parameter on browser
-        // routes. Browser-opened surfaces cannot set Authorization headers, so
-        // shareable URLs embed the token as a query parameter instead.
-        if is_browser_route && self.has_expected_query_token(req) {
-            return None;
+        // Browser cookies never authorize MCP endpoints or substitute for an
+        // explicitly supplied invalid Authorization header.
+        if is_mail_route && header_value(req, "authorization").is_none() {
+            match self.browser_identity(cx, req).await {
+                Ok(Some(_)) => return None,
+                Ok(None) => {}
+                Err(_) => return Some(self.error_response(req, 503, "Session unavailable")),
+            }
         }
 
         // When JWT auth is enabled, validate bearer tokens here as an auth gate
@@ -14139,7 +14391,7 @@ impl HttpState {
             if is_browser_json_route {
                 return Some(self.error_response(req, 401, "Unauthorized"));
             }
-            return Some(self.browser_unauthorized_html_response(req));
+            return Some(self.browser_login_response(req, 401));
         }
 
         Some(self.error_response(req, 401, "Unauthorized"))
@@ -14151,68 +14403,215 @@ impl HttpState {
         self.check_bearer_auth_with_cx(&cx, req).await
     }
 
-    /// Check whether the request URI contains a `?token=<expected>` query parameter
-    /// matching the configured bearer token. Uses constant-time comparison.
-    fn has_expected_query_token(&self, req: &Http1Request) -> bool {
-        let Some(expected) = &self.config.http_bearer_token else {
-            return false;
-        };
-        let (_path, query_part) = split_path_query(&req.uri);
-        let query_str = query_part.as_deref().unwrap_or("");
-        for pair in query_str.split('&') {
-            if let Some(value) = pair.strip_prefix("token=") {
-                if constant_time_eq(value, expected) {
-                    return true;
-                }
-                if let Some(decoded) = percent_decode_query_component(value)
-                    && constant_time_eq(decoded.as_str(), expected)
-                {
-                    return true;
-                }
-            }
+    fn browser_authority(&self) -> [u8; 32] {
+        http_sessions::principal_digest(Some(&format!(
+            "{:?}",
+            (
+                &self.config.http_bearer_token,
+                &self.config.http_operator_bearer_token,
+                &self.config.http_jwt_secret,
+                &self.config.http_jwt_jwks_url,
+                &self.config.http_jwt_issuer,
+                &self.config.http_jwt_audience,
+                &self.config.http_rbac_reader_roles,
+                &self.config.http_rbac_writer_roles,
+            )
+        )))
+    }
+
+    fn browser_cookie<'a>(&self, req: &'a Http1Request) -> Option<&'a str> {
+        let mut matches = header_value(req, "cookie")?
+            .split(';')
+            .filter_map(|cookie| cookie.trim().split_once('='))
+            .filter(|(name, _)| *name == "am_browser_session");
+        let (_, value) = matches.next()?;
+        matches.next().is_none().then_some(value)
+    }
+
+    async fn browser_identity(
+        &self,
+        cx: &Cx,
+        req: &Http1Request,
+    ) -> Result<Option<http_sessions::BrowserIdentity>, asupersync::sync::LockError> {
+        let (path, _) = split_path_query(&req.uri);
+        if path != "/mail" && !path.starts_with("/mail/") {
+            return Ok(None);
         }
-        false
+        let (Some(cookie), Ok(now_unix)) = (
+            self.browser_cookie(req),
+            u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000),
+        ) else {
+            return Ok(None);
+        };
+        self.browser_sessions
+            .lookup(
+                cx,
+                cookie,
+                self.browser_authority(),
+                Instant::now(),
+                now_unix,
+            )
+            .await
+    }
+
+    fn browser_cookie_secure(&self, req: &Http1Request) -> Option<bool> {
+        let host = header_value(req, "host")?;
+        if !is_local_peer_addr(req.peer_addr) {
+            return None;
+        }
+        let (hostname, _, _) = parse_plain_http_authority(host).ok()?;
+        if is_loopback_bind_host(&hostname) && !has_forwarded_headers(req) {
+            return Some(false);
+        }
+        // A TLS terminator must be on loopback, overwrite forwarded metadata,
+        // and have its exact public HTTPS origin explicitly authorized.
+        (header_value(req, "x-forwarded-proto") == Some("https")
+            && cors_explicitly_allows(&self.config.http_cors_origins, &format!("https://{host}")))
+        .then_some(true)
+    }
+
+    async fn browser_session_response(
+        &self,
+        cx: &Cx,
+        req: &Http1Request,
+        path: &str,
+    ) -> Http1Response {
+        if !matches!(req.method, Http1Method::Post) {
+            return self.error_response(req, 405, "Method Not Allowed");
+        }
+        if header_value(req, "origin").is_none() || self.mail_csrf_rejection(req).is_some() {
+            return self.csrf_forbidden(req, "browser sessions require a trusted Origin and JSON");
+        }
+        let Some(secure) = self.browser_cookie_secure(req) else {
+            return self.csrf_forbidden(
+                req,
+                "browser sign in requires loopback or a trusted HTTPS proxy",
+            );
+        };
+        let (cookie, max_age) = if path == "/mail/auth/logout" {
+            if let Some(token) = self.browser_cookie(req)
+                && self.browser_sessions.terminate(cx, token).await.is_err()
+            {
+                return self.error_response(req, 503, "Session unavailable");
+            }
+            (String::new(), 0)
+        } else {
+            let operator = self.has_expected_operator_bearer_header(req);
+            let identity = if operator || self.has_expected_bearer_header(req) {
+                JwtContext {
+                    roles: self.static_bearer_rbac_roles(),
+                    sub: None,
+                    expires_unix: None,
+                }
+            } else if self.config.http_jwt_enabled {
+                let Ok(identity) = self.decode_jwt_with_cx(cx, req).await else {
+                    return self.error_response(req, 401, "Unauthorized");
+                };
+                identity
+            } else {
+                return self.error_response(req, 401, "Unauthorized");
+            };
+            if !identity.roles.iter().any(|role| {
+                self.config.http_rbac_reader_roles.contains(role)
+                    || self.config.http_rbac_writer_roles.contains(role)
+            }) {
+                return self.error_response(req, 403, "Forbidden");
+            }
+            let Ok(now_unix) = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000) else {
+                return self.error_response(req, 503, "Session unavailable");
+            };
+            let Ok(Some(token)) = self
+                .browser_sessions
+                .create(
+                    cx,
+                    http_sessions::BrowserIdentity {
+                        roles: identity.roles,
+                        operator,
+                    },
+                    self.browser_authority(),
+                    identity.expires_unix,
+                    Instant::now(),
+                    now_unix,
+                )
+                .await
+            else {
+                return self.error_response(req, 503, "Session unavailable");
+            };
+            let max_age = identity
+                .expires_unix
+                .unwrap_or(u64::MAX)
+                .saturating_sub(now_unix)
+                .min(8 * 60 * 60);
+            (token, max_age)
+        };
+        let mut response =
+            self.json_response(req, 200, &serde_json::json!({"authenticated": max_age > 0}));
+        response.headers.push((
+            "set-cookie".into(),
+            format!(
+                "am_browser_session={cookie}; Path=/mail; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+                if secure { "; Secure" } else { "" }
+            ),
+        ));
+        response
+            .headers
+            .push(("cache-control".into(), "no-store".into()));
+        response
     }
 
     /// Return a user-friendly HTML 401 page for browser routes explaining how to
     /// authenticate. Operators opening browser surfaces need actionable guidance
     /// rather than an opaque `{"detail":"Unauthorized"}` JSON blob.
-    fn browser_unauthorized_html_response(&self, req: &Http1Request) -> Http1Response {
+    fn browser_login_response(&self, req: &Http1Request, status: u16) -> Http1Response {
+        if self.browser_cookie_secure(req).is_none() {
+            return self.csrf_forbidden(
+                req,
+                "browser sign in requires loopback or a trusted HTTPS proxy",
+            );
+        }
         let html = r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>401 — Unauthorized</title>
-<style>
-body{font-family:system-ui,sans-serif;max-width:600px;margin:60px auto;padding:0 20px;color:#333}
-h1{color:#c0392b}code{background:#f4f4f4;padding:2px 6px;border-radius:3px}
-.steps{background:#f9f9f9;border-left:4px solid #3498db;padding:12px 16px;margin:16px 0}
-</style></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Mail sign in</title></head>
 <body>
-<h1>401 — Unauthorized</h1>
-<p>This Agent Mail browser surface requires a valid bearer token.</p>
-<div class="steps">
-<h3>How to fix this</h3>
-<ol>
-<li>Set <code>HTTP_BEARER_TOKEN</code> in your <code>.env</code> file
-(or environment) to match the server's configured token.</li>
-<li>Use the generated health link from the TUI — it embeds the token
-as <code>?token=…</code> in the URL automatically.</li>
-<li>If you are opening <code>/web-dashboard</code> in a browser, keep the
-<code>?token=…</code> query parameter on the page URL so the dashboard can
-reuse it for background polling and input requests.</li>
-<li>If using <code>curl</code> or an API client, pass the token via header:<br>
-<code>Authorization: Bearer &lt;your-token&gt;</code></li>
-</ol>
-</div>
-<p><strong>Tip:</strong> If you're accessing from <code>localhost</code>,
-enable <code>HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true</code>
-to skip auth for local requests.</p>
+<main><h1>Sign in to Agent Mail</h1>
+<p>Agent credentials allow mailbox reads. Use the separate operator credential for browser commands.</p>
+<form id="login"><label for="credential">Bearer credential</label>
+<input id="credential" type="password" autocomplete="off" required>
+<button type="submit">Sign in</button></form>
+<p id="result" role="status"></p></main>
+<script>
+const cleanUrl = new URL(window.location.href);
+cleanUrl.searchParams.delete('token');
+window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+document.getElementById('login').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = document.getElementById('credential');
+  const credential = input.value;
+  input.value = '';
+  try {
+    const response = await fetch('/mail/auth/session', {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Authorization': 'Bearer ' + credential, 'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    if (response.ok) window.location.replace('/mail');
+    else document.getElementById('result').textContent = 'Sign in failed. Check the credential and server configuration.';
+  } catch (_) {
+    document.getElementById('result').textContent = 'Unable to reach Agent Mail.';
+  }
+});
+</script>
 </body></html>"#;
-        self.raw_response(
+        let mut response = self.raw_response(
             req,
-            401,
+            status,
             "text/html; charset=utf-8",
             html.as_bytes().to_vec(),
-        )
+        );
+        response
+            .headers
+            .push(("cache-control".into(), "no-store".into()));
+        response
     }
 
     async fn fetch_jwks_with_cx(&self, cx: &Cx, url: &str, force: bool) -> Result<Arc<JwkSet>, ()> {
@@ -14254,7 +14653,9 @@ to skip auth for local requests.</p>
                 // serve the stale cached value instead of stampeding.
                 let guard = JwksRefreshGuard::try_acquire(&self.jwks_refreshing);
                 if guard.is_none() {
-                    return Ok(entry.jwks);
+                    return (entry.fetched_at.elapsed() < JWKS_MAX_CACHE_AGE)
+                        .then_some(entry.jwks)
+                        .ok_or(());
                 }
                 guard
             } else {
@@ -14286,20 +14687,19 @@ to skip auth for local requests.</p>
         // also releases it if this future is dropped at the network await.
         drop(refresh_guard);
 
-        // GH#221 stale-on-error: a failed refresh must serve the stale cached
-        // key set (when one exists) rather than surfacing `Err`. Returning
-        // `Err` here both failed the caller AND — because the refresh lock was
-        // just released — let the next stale reader win the CAS and mount its
-        // own fetch, cascading refresh attempts against a slow/limited JWKS
-        // endpoint (the stampede the stale-while-revalidate path exists to
-        // prevent). A `force` refresh still reports failure honestly.
+        // Preserve brief-outage availability only within the absolute trust
+        // window. Failed refreshes and successful JWT verifications never reset
+        // fetched_at: an old signing key cannot mint fresh tokens indefinitely.
+        // A forced refresh always reports failure honestly.
         if result.is_err() && !force {
             let cached = self
                 .jwks_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(entry) = cached {
+            if let Some(entry) =
+                cached.filter(|entry| entry.fetched_at.elapsed() < JWKS_MAX_CACHE_AGE)
+            {
                 return Ok(entry.jwks);
             }
         }
@@ -14386,15 +14786,43 @@ to skip auth for local requests.</p>
 
         let mut validation = Validation::new(algorithms[0]);
         validation.algorithms = algorithms;
-        validation.required_spec_claims = HashSet::new();
+        validation.required_spec_claims = ["exp", "iat", "iss", "aud"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         validation.leeway = 0;
         validation.validate_nbf = true;
-        // Legacy behavior: only validate audience when configured.
+        // The required configured audience is checked below to support array claims.
         validation.validate_aud = false;
         validation
     }
 
     fn validate_jwt_claims(&self, claims: &serde_json::Value) -> Result<(), ()> {
+        let issued = claims
+            .get("iat")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(())?;
+        let expires = claims
+            .get("exp")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(())?;
+        let now = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000).map_err(|_| ())?;
+        if issued > now || expires <= now || expires <= issued || expires - issued > 3600 {
+            return Err(());
+        }
+        if self
+            .config
+            .http_jwt_issuer
+            .as_deref()
+            .is_none_or(str::is_empty)
+            || self
+                .config
+                .http_jwt_audience
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(());
+        }
         if let Some(expected) = self
             .config
             .http_jwt_issuer
@@ -14473,7 +14901,12 @@ to skip auth for local requests.</p>
         let roles = self.jwt_roles_from_claims(&claims);
         let sub = Self::jwt_sub_from_claims(&claims);
 
-        Ok(JwtContext { roles, sub })
+        let expires_unix = claims.get("exp").and_then(serde_json::Value::as_u64);
+        Ok(JwtContext {
+            roles,
+            sub,
+            expires_unix,
+        })
     }
 
     async fn rate_limit_redis_client(&self, cx: &Cx) -> Option<Arc<RedisClient>> {
@@ -14589,34 +15022,24 @@ to skip auth for local requests.</p>
         &self,
         cx: &Cx,
         req: &Http1Request,
-        allow_browser_query_token: bool,
+        allow_browser_session: bool,
     ) -> Result<(Vec<String>, Option<String>), ()> {
-        let is_local_ok = self.allow_local_unauthenticated(req);
-        let has_static_bearer = self.has_expected_bearer_header(req)
-            || (allow_browser_query_token && self.has_expected_query_token(req));
-        let local_bypass_jwt_sub = if self.config.http_rate_limit_enabled
-            && is_local_ok
-            && self.config.http_jwt_enabled
-            && !has_static_bearer
+        if allow_browser_session
+            && header_value(req, "authorization").is_none()
+            && let Some(identity) = self.browser_identity(cx, req).await.map_err(|_| ())?
         {
-            self.decode_jwt_with_cx(cx, req)
-                .await
-                .ok()
-                .and_then(|ctx| ctx.sub)
-        } else {
-            None
-        };
-
-        let (roles, jwt_sub) = if is_local_ok {
-            // Localhost bypass is a full auth bypass for local development, so
-            // do not enforce JWT/static-token auth later in the path. When a
-            // valid JWT is present, still preserve its subject so localhost
-            // callers keep distinct rate-limit buckets.
-            (
-                vec![self.config.http_rbac_default_role.clone()],
-                local_bypass_jwt_sub,
-            )
-        } else if self.config.http_jwt_enabled {
+            return Ok((identity.roles, None));
+        }
+        if self.has_expected_operator_bearer_header(req) {
+            let (path, _) = split_path_query(&req.uri);
+            return if allow_browser_session && (path == "/mail" || path.starts_with("/mail/")) {
+                Ok((self.static_bearer_rbac_roles(), None))
+            } else {
+                Err(())
+            };
+        }
+        let has_static_bearer = self.has_expected_bearer_header(req);
+        let (roles, jwt_sub) = if self.config.http_jwt_enabled {
             if has_static_bearer {
                 (self.static_bearer_rbac_roles(), None)
             } else {
@@ -14626,7 +15049,7 @@ to skip auth for local requests.</p>
         } else if has_static_bearer {
             (self.static_bearer_rbac_roles(), None)
         } else {
-            (self.unauthenticated_default_rbac_roles(req), None)
+            return Err(());
         };
         Ok((roles, jwt_sub))
     }
@@ -14638,18 +15061,13 @@ to skip auth for local requests.</p>
         json_rpc: &JsonRpcRequest,
     ) -> Option<Http1Response> {
         let (kind, tool_name) = classify_request(json_rpc);
-        let is_local_ok = self.allow_local_unauthenticated(req);
-        // Query-token authentication is deliberately limited to browser
-        // routes; it must not grant MCP calls a static token's writer role.
+        // Browser session cookies never grant MCP roles.
         let Ok((roles, jwt_sub)) = self.resolve_rbac_identity_with_cx(cx, req, false).await else {
             return Some(self.error_response(req, 401, "Unauthorized"));
         };
 
         // RBAC (mirrors legacy python behavior)
-        if self.config.http_rbac_enabled
-            && !is_local_ok
-            && matches!(kind, RequestKind::Tools | RequestKind::Resources)
-        {
+        if matches!(kind, RequestKind::Tools | RequestKind::Resources) {
             let is_reader = roles
                 .iter()
                 .any(|r| self.config.http_rbac_reader_roles.contains(r));
@@ -14682,7 +15100,15 @@ to skip auth for local requests.</p>
                 )
             };
             if kind == RequestKind::Resources {
-                // Legacy python allows resources regardless of role membership.
+                if !is_reader && !is_writer {
+                    return Some(self.jsonrpc_error_response(
+                        req,
+                        json_rpc,
+                        403,
+                        McpErrorCode::ResourceForbidden,
+                        &rbac_denied("reader or writer"),
+                    ));
+                }
             } else if kind == RequestKind::Tools && json_rpc.method == "tools/call" {
                 if let Some(ref name) = tool_name {
                     if self.config.http_rbac_readonly_tools.contains(name) {
@@ -14774,10 +15200,16 @@ to skip auth for local requests.</p>
             // `fastmcp_core::block_on`, which refuses to nest inside a bridge
             // that may already be polling this future.
             let id = request.id.clone();
+            let cx = match self.request_cx() {
+                Ok(cx) => cx,
+                Err(error) => {
+                    return id
+                        .map(|id| JsonRpcResponse::error(Some(id), JsonRpcError::from(error)));
+                }
+            };
             let outcome = std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
-                        let cx = self.request_cx();
                         let cancel = DispatchCancel::new();
                         self.dispatch_inner_with_cx(request, session, &cx, &cancel)
                     })
@@ -14819,7 +15251,12 @@ to skip auth for local requests.</p>
         };
 
         let dispatch_timeout_secs = self.request_timeout_secs;
-        let dispatch_cx = self.request_cx();
+        let dispatch_cx = match self.request_cx() {
+            Ok(cx) => cx,
+            Err(error) => {
+                return id.map(|id| JsonRpcResponse::error(Some(id), JsonRpcError::from(error)));
+            }
+        };
         let worker_cx = dispatch_cx.clone();
         let result = run_cancellable_blocking_dispatch(
             method.clone(),
@@ -14842,7 +15279,7 @@ to skip auth for local requests.</p>
     /// Synchronous stateless dispatch (tests drive the dispatcher directly).
     #[cfg(test)]
     fn dispatch_inner(&self, request: JsonRpcRequest) -> Result<serde_json::Value, McpError> {
-        let cx = self.request_cx();
+        let cx = self.request_cx()?;
         let cancel = DispatchCancel::new();
         self.dispatch_inner_with_cx(request, None, &cx, &cancel)
     }
@@ -14996,13 +15433,11 @@ to skip auth for local requests.</p>
                 // dispatch layer drives. FastMCP 03b52745 made the router
                 // handlers async (it no longer blocks inside the library);
                 // drive them here exactly as its former sync wrappers did.
-                let result = block_on(self.router.handle_tools_call(
-                    &request_ctx,
-                    params,
-                    session_state,
-                    None,
-                    None,
-                ));
+                let result = poll_on_cx(
+                    cx,
+                    self.router
+                        .handle_tools_call(&request_ctx, params, session_state, None, None),
+                );
                 dispatch_checkpoint(cx, cancel)?;
 
                 let (queries, query_time_ms, per_table_sorted) =
@@ -15057,36 +15492,38 @@ to skip auth for local requests.</p>
                 };
                 let mut value = serde_json::to_value(out).map_err(McpError::from)?;
 
-                for event in derive_domain_events_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                ) {
-                    emit_tui_event(event);
-                }
-                record_atc_message_observations_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                );
-                record_atc_build_slot_observations_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                );
-                record_atc_message_outcomes_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                );
+                fastmcp_core::runtime::with_caller_context(cx, || {
+                    for event in derive_domain_events_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    ) {
+                        emit_tui_event(event);
+                    }
+                    record_atc_message_observations_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    );
+                    record_atc_build_slot_observations_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    );
+                    record_atc_message_outcomes_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    );
+                });
 
                 record_atc_liveness_from_tool_result(
                     &self.config,
@@ -15151,13 +15588,16 @@ to skip auth for local requests.</p>
                 // Extract format from resource URI query params (TOON support)
                 let format_value = extract_format_from_uri(&params.uri);
                 dispatch_checkpoint(cx, cancel)?;
-                let out = block_on(self.router.handle_resources_read(
-                    &request_ctx,
-                    &params,
-                    session_state,
-                    None,
-                    None,
-                ))?;
+                let out = poll_on_cx(
+                    cx,
+                    self.router.handle_resources_read(
+                        &request_ctx,
+                        &params,
+                        session_state,
+                        None,
+                        None,
+                    ),
+                )?;
                 dispatch_checkpoint(cx, cancel)?;
                 let mut value = serde_json::to_value(out).map_err(McpError::from)?;
                 apply_toon_to_content(
@@ -15179,13 +15619,11 @@ to skip auth for local requests.</p>
             }
             "prompts/get" => {
                 let params: fastmcp_protocol::GetPromptParams = parse_params(request.params)?;
-                let out = block_on(self.router.handle_prompts_get(
-                    &request_ctx,
-                    params,
-                    session_state,
-                    None,
-                    None,
-                ))?;
+                let out = poll_on_cx(
+                    cx,
+                    self.router
+                        .handle_prompts_get(&request_ctx, params, session_state, None, None),
+                )?;
                 serde_json::to_value(out).map_err(McpError::from)
             }
             "tasks/list" | "tasks/get" | "tasks/cancel" | "tasks/submit" => {
@@ -15203,35 +15641,13 @@ to skip auth for local requests.</p>
         }
     }
 
-    fn allow_local_unauthenticated(&self, req: &Http1Request) -> bool {
-        if !self.config.http_allow_localhost_unauthenticated {
-            return false;
-        }
-        if has_forwarded_headers(req) {
-            return false;
-        }
-        is_local_peer_addr(req.peer_addr)
-    }
-
     fn cors_origin(&self, req: &Http1Request) -> Option<String> {
         if !self.config.http_cors_enabled {
             return None;
         }
         let origin = header_value(req, "origin")?.to_string();
-        if self.config.http_cors_allow_credentials
-            && cors_wildcard(&self.config.http_cors_origins)
-            && !cors_explicitly_allows(&self.config.http_cors_origins, &origin)
-        {
-            return None;
-        }
         if cors_allows(&self.config.http_cors_origins, &origin) {
-            if cors_wildcard(&self.config.http_cors_origins)
-                && !self.config.http_cors_allow_credentials
-            {
-                Some("*".to_string())
-            } else {
-                Some(origin)
-            }
+            Some(origin)
         } else {
             None
         }
@@ -15790,25 +16206,28 @@ fn reset_atc_build_slot_observation_cache_for_test() {
 
 /// Drive an ATC ledger operation from the synchronous observation recorders.
 ///
-/// The recorders run in tool-handler post-processing, which a
-/// `fastmcp_core::block_on` bridge is already polling on this thread, and a
-/// nested `block_on` panics ("nested fastmcp_core::runtime::block_on is not
-/// supported"): with ATC live writes enabled every `send_message` failed with an
-/// internal error (br-3es3d). Build and drive the future on a scoped worker
-/// thread instead, as `dispatch` does for the same constraint. The context is
-/// minted on that worker so its timers and I/O belong to the runtime the
-/// worker drives, not to the caller's runtime, which is parked in `join`.
-fn atc_ledger_block_on<T, F>(make_future: impl FnOnce(Cx) -> F + Send) -> T
+/// Tool-handler post-processing may already run inside a synchronous polling
+/// bridge. Nesting another bridge on that thread panics (br-3es3d). Build and
+/// poll the future on a scoped worker thread instead. Retain the
+/// actual caller context, including its runtime, cancellation, budget and
+/// capability restrictions, when polling on that scoped worker.
+fn atc_ledger_block_on<T, F>(cx: &Cx, make_future: impl FnOnce(Cx) -> F + Send) -> T
 where
     F: std::future::Future<Output = T>,
     T: Send,
 {
+    let caller_cx = fastmcp_core::runtime::with_caller_context(cx, || {
+        Cx::current().expect("explicit ATC caller context is installed")
+    });
+    let cx = &caller_cx;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("atc-ledger".into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
             .spawn_scoped(scope, || {
-                block_on(make_future(runtime_request_cx(Budget::INFINITE)))
+                fastmcp_core::runtime::with_caller_context(cx, || {
+                    fastmcp_core::runtime::poll_on_cx(cx, make_future(cx.clone()))
+                })
             })
             .expect("spawn ATC ledger thread")
             .join()
@@ -15824,10 +16243,14 @@ fn append_atc_hot_path_observation_row(
     if !atc_durable_experience_store_writable(pool) {
         return;
     }
+    let Some(cx) = Cx::current() else {
+        tracing::warn!("ATC observation requires the actual caller context");
+        return;
+    };
     let started_at = Instant::now();
     let stratum_key = atc_experience_stratum_key(row);
     let feature_vector_size = atc_feature_vector_size(row);
-    match atc_ledger_block_on(|cx| async move {
+    match atc_ledger_block_on(&cx, |cx| async move {
         mcp_agent_mail_db::queries::append_atc_experience(&cx, pool, row).await
     }) {
         asupersync::Outcome::Ok(stored) => {
@@ -16834,8 +17257,12 @@ fn record_atc_message_outcome_with_before_mutation(
 
     let started_at = Instant::now();
     let mut experience = None;
+    let Some(cx) = Cx::current() else {
+        tracing::warn!("ATC outcome capture requires the actual caller context");
+        return;
+    };
     for attempt in 1..=2_u8 {
-        match atc_ledger_block_on(|cx| async move {
+        match atc_ledger_block_on(&cx, |cx| async move {
             mcp_agent_mail_db::queries::fetch_message_sent_atc_experience(&cx, pool, message_id)
                 .await
         }) {
@@ -16896,7 +17323,7 @@ fn record_atc_message_outcome_with_before_mutation(
     }
 
     let Some(experience) = experience else {
-        match atc_ledger_block_on(|cx| async move {
+        match atc_ledger_block_on(&cx, |cx| async move {
             mcp_agent_mail_db::queries::get_message(&cx, pool, message_id).await
         }) {
             asupersync::Outcome::Ok(_) => {
@@ -16961,7 +17388,7 @@ fn record_atc_message_outcome_with_before_mutation(
     // transaction, so the DB chooses resolution, ACK upgrade, or no-op from
     // the current stored outcome while holding the write transaction.
     before_mutation(&experience);
-    match atc_ledger_block_on(|cx| {
+    match atc_ledger_block_on(&cx, |cx| {
         let outcome = &outcome;
         async move {
             mcp_agent_mail_db::queries::resolve_atc_message_outcome(
@@ -17262,7 +17689,8 @@ fn resolve_atc_reservation_project(project_key: &str) -> Option<String> {
     // creating a project from observation post-processing. A slug and its full
     // path must enter the same exact-keyed conflict graph.
     let pool = mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env())?;
-    atc_ledger_block_on(|cx| async move {
+    let cx = Cx::current()?;
+    atc_ledger_block_on(&cx, |cx| async move {
         let ctx = McpContext::new(cx, 0);
         mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, project_key).await
     })
@@ -18285,12 +18713,18 @@ fn readiness_check_quick(config: &mcp_agent_mail_core::Config) -> Result<(), Str
 }
 
 fn probe_serving_mail_pool(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     lexical_required: bool,
+    started: Instant,
 ) -> MailReadinessProbe {
-    let started = Instant::now();
-    let cx =
-        runtime_request_cx(Budget::new().with_timeout(wall_now(), MAIL_READINESS_PROBE_BUDGET));
+    let remaining = MAIL_READINESS_PROBE_BUDGET.saturating_sub(started.elapsed());
+    if remaining.is_zero() || cx.checkpoint().is_err() {
+        return MailReadinessProbe {
+            database: Err("serving-pool readiness expired before admission".to_string()),
+            lexical: LexicalReadiness::Initializing,
+        };
+    }
     // This is the same nonblocking activity admission used by normal mail
     // operations. A healthy connection cannot bypass an exclusive recovery
     // owner. Retain the guard through the lexical source observation as well.
@@ -18305,8 +18739,8 @@ fn probe_serving_mail_pool(
     };
     let database = (|| {
         let _admitted = activity.as_ref().map_err(Clone::clone)?;
-        let acquired = block_on(async {
-            timeout(wall_now(), MAIL_READINESS_PROBE_BUDGET, pool.acquire(&cx)).await
+        let acquired = poll_on_cx(cx, async {
+            timeout(wall_now(), remaining, pool.acquire(cx)).await
         });
         let conn = match acquired {
             Ok(asupersync::Outcome::Ok(conn)) => conn,
@@ -18345,11 +18779,11 @@ fn probe_serving_mail_pool(
         // Validate source revision/coverage through the actual pool; this
         // never starts a file-backed index rebuild or an archive scan.
         let remaining = MAIL_READINESS_PROBE_BUDGET.saturating_sub(started.elapsed());
-        let observed = block_on(async {
+        let observed = poll_on_cx(cx, async {
             timeout(
                 wall_now(),
                 remaining,
-                mcp_agent_mail_db::search_service::probe_lexical_readiness(&cx, pool),
+                mcp_agent_mail_db::search_service::probe_lexical_readiness(cx, pool),
             )
             .await
         });
@@ -18840,13 +19274,14 @@ fn readiness_check_with_integrity_and_startup_control(
         Budget::INFINITE
     } else {
         Budget::new().with_timeout(wall_now(), Duration::from_secs(2))
-    });
+    })
+    .map_err(|error| error.to_string())?;
     let _context_guard = control
         .map(|control| control.bind_native_context(&cx))
         .transpose()?;
     checkpoint()?;
     let pool = create_pool(&db_config).map_err(|e| e.to_string())?;
-    let conn = match block_on(pool.acquire(&cx)) {
+    let conn = match poll_on_cx(&cx, pool.acquire(&cx)) {
         asupersync::Outcome::Ok(c) => c,
         asupersync::Outcome::Err(e) => {
             let error = e.to_string();
@@ -19402,70 +19837,10 @@ fn parse_tailscale_ip_stdout(stdout: &[u8]) -> Option<String> {
         .find_map(|line| line.parse::<Ipv4Addr>().ok().map(|ip| ip.to_string()))
 }
 
-/// Build a web UI URL with the given host, port, and optional auth token.
-///
-/// When `token` is `Some`, the token is percent-encoded and appended as
-/// `?token=…` so the URL works in a browser without extra auth headers.
-pub(crate) fn build_web_ui_url(host: &str, port: u16, token: Option<&str>) -> String {
-    let base = format!("http://{}:{port}/mail", connect_authority_host(host));
-    match token {
-        Some(t) => format!("{base}?token={}", percent_encode_query_component(t)),
-        None => base,
-    }
-}
-
-fn percent_encode_query_component(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(value.len());
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[(b >> 4) as usize]));
-            out.push(char::from(HEX[(b & 0x0F) as usize]));
-        }
-    }
-    out
-}
-
-fn percent_decode_query_component(value: &str) -> Option<String> {
-    const fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(10 + (b - b'a')),
-            b'A'..=b'F' => Some(10 + (b - b'A')),
-            _ => None,
-        }
-    }
-
-    let mut decoded = Vec::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return None;
-                }
-                let hi = hex_val(bytes[i + 1])?;
-                let lo = hex_val(bytes[i + 2])?;
-                decoded.push((hi << 4) | lo);
-                i += 3;
-            }
-            b'+' => {
-                decoded.push(b' ');
-                i += 1;
-            }
-            b => {
-                decoded.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(decoded).ok()
+/// Browser links contain no bearer credential. Authentication uses a private
+/// browser session established through the sign-in form.
+pub(crate) fn build_web_ui_url(host: &str, port: u16) -> String {
+    format!("http://{}:{port}/mail", connect_authority_host(host))
 }
 
 fn detect_transport_mode(path: &str) -> &'static str {
@@ -19517,30 +19892,6 @@ fn split_path_query(uri: &str) -> (String, Option<String>) {
     let path = parts.next().unwrap_or("/").to_string();
     let query = parts.next().map(std::string::ToString::to_string);
     (path, query)
-}
-
-fn maybe_inject_localhost_authorization_for_base_passthrough(
-    config: &mcp_agent_mail_core::Config,
-    req: &mut Http1Request,
-    path: &str,
-    base_no_slash: &str,
-) {
-    if path != base_no_slash {
-        return;
-    }
-    if !config.http_allow_localhost_unauthenticated {
-        return;
-    }
-    if !is_local_peer_addr(req.peer_addr) {
-        return;
-    }
-    if header_value(req, "authorization").is_some() {
-        return;
-    }
-    if let Some(token) = config.http_bearer_token.as_deref() {
-        req.headers
-            .push(("authorization".to_string(), format!("Bearer {token}")));
-    }
 }
 
 fn to_mcp_http_request(req: &Http1Request, path: &str) -> HttpRequest {
@@ -19678,10 +20029,11 @@ fn apply_cors_headers(
 /// Headers are only added when absent so a specific route can still override
 /// them (none currently do).
 fn apply_security_headers(resp: &mut Http1Response) {
-    const SECURITY_HEADERS: [(&str, &str); 3] = [
+    const SECURITY_HEADERS: [(&str, &str); 4] = [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
         ("x-frame-options", "DENY"),
+        ("cache-control", "no-store"),
     ];
     for (name, value) in SECURITY_HEADERS {
         let already_present = resp
@@ -19705,9 +20057,6 @@ fn cors_list_value(values: &[String]) -> String {
 }
 
 fn cors_wildcard(allowed: &[String]) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
     allowed.iter().any(|o| o == "*")
 }
 
@@ -19763,6 +20112,7 @@ fn origin_is_trusted(req: &Http1Request, origin: &str, cors_origins: &[String]) 
         return false;
     }
     if let Some(host) = header_value(req, "host")
+        && origin.starts_with("http://")
         && origin_authority.eq_ignore_ascii_case(host)
     {
         return true;
@@ -19866,10 +20216,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 fn cors_allows(allowed: &[String], origin: &str) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
-    allowed.iter().any(|o| o == "*" || o == origin)
+    cors_explicitly_allows(allowed, origin)
 }
 
 fn cors_explicitly_allows(allowed: &[String], origin: &str) -> bool {
@@ -20181,6 +20528,34 @@ mod tests {
     static TOOL_DISPATCH_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
     static HEALTH_ROUTE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+    #[test]
+    fn atc_ledger_worker_keeps_caller_identity_budget_cancellation_and_host_ceiling() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("caller runtime");
+        let budget = Budget::INFINITE.with_deadline(asupersync::Time::from_secs(30));
+        let cx = runtime.request_cx_with_budget(budget);
+        cx.set_cancel_requested(true);
+        let _current = Cx::set_current(Some(cx.clone()));
+        let _restriction = Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
+        let task_id = cx.task_id();
+        let observed = atc_ledger_block_on(&cx, |worker| async move {
+            let ambient = Cx::current().expect("worker installs actual caller");
+            assert_eq!(ambient.task_id(), worker.task_id());
+            assert!(!worker.capabilities().io);
+            assert!(!ambient.capabilities().io);
+            assert!(worker.timer_driver().is_some());
+            (
+                worker.task_id(),
+                worker.budget().deadline,
+                worker.is_cancel_requested(),
+            )
+        });
+        assert_eq!(observed, (task_id, budget.deadline, true));
+    }
+
     /// Await one timer registered on `cx`'s own timer driver (not the ambient
     /// one), completing only when that driver fires it.
     fn await_timer_on_cx_driver(
@@ -20204,8 +20579,7 @@ mod tests {
     }
 
     /// br-kp1in.31: production request contexts come from a runtime and carry
-    /// its drivers, outside a runtime (fastmcp's per-thread runtime) and inside
-    /// one (the runtime driving the thread), with the caller's budget intact,
+    /// its drivers inside the runtime driving the thread, with the budget intact,
     /// and timers registered through them actually fire.
     #[test]
     fn runtime_request_cx_is_runtime_backed_and_keeps_its_budget() {
@@ -20217,24 +20591,19 @@ mod tests {
             "precondition: test thread is not inside a runtime"
         );
         let outside = runtime_request_cx(deadline_budget);
-        assert_eq!(outside.budget().deadline, deadline_budget.deadline);
-        assert!(!outside.is_cancel_requested());
         assert!(
-            outside.timer_driver().is_some(),
-            "a context minted outside a runtime must still carry live drivers"
-        );
-        let started = std::time::Instant::now();
-        block_on(await_timer_on_cx_driver(&outside, TIMER_NANOS));
-        assert!(
-            started.elapsed() >= std::time::Duration::from_nanos(TIMER_NANOS),
-            "the timer completed only once its driver fired it"
+            outside.is_err(),
+            "missing runtime ownership must be reported"
         );
 
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         let started = std::time::Instant::now();
         let inside = runtime.block_on(async {
             assert!(Runtime::current_handle().is_some());
-            let inside = runtime_request_cx(Budget::INFINITE);
+            let bounded = runtime_request_cx(deadline_budget).expect("owned runtime");
+            assert_eq!(bounded.budget().deadline, deadline_budget.deadline);
+            assert!(!bounded.is_cancel_requested());
+            let inside = runtime_request_cx(Budget::INFINITE).expect("owned runtime");
             await_timer_on_cx_driver(&inside, TIMER_NANOS).await;
             inside
         });
@@ -20250,9 +20619,30 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn security_runtime_request_context_retains_the_host_capability_ceiling() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let _restriction = Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
+            let request = runtime_request_cx(Budget::INFINITE).unwrap();
+            assert!(!request.capabilities().io);
+        });
+    }
     static DISPATCH_PERMIT_TEST_LOCK: Mutex<()> = Mutex::new(());
     static COMPOSE_WRITE_BARRIER_TEST_LOCK: Mutex<()> = Mutex::new(());
     static REDIS_RATE_LIMIT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn owned_test_context(budget: Budget) -> (Runtime, Cx) {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .build()
+            .expect("owned test runtime");
+        let cx = runtime.request_cx_with_budget(budget);
+        (runtime, cx)
+    }
 
     #[test]
     fn compose_delivery_tool_holds_write_lease_through_transaction_completion() {
@@ -20312,26 +20702,38 @@ mod tests {
             let baseline_writers = mcp_agent_mail_db::write_barrier::active_writer_count();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let dispatch = std::thread::spawn(move || {
-                let result = block_on(mcp_agent_mail_tools::messaging::send_message(
-                    &crate::tui_screens::operator_tool_context(),
-                    slug,
-                    tui_compose::OVERSEER_AGENT_NAME.to_string(),
-                    vec!["BlueLake".to_string()],
-                    "compose write lease".to_string(),
-                    "compose write lease body".to_string(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("normal".to_string()),
-                    Some(false),
-                    Some("compose-write-lease".to_string()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("compose-write-lease-delivery".to_string()),
-                ));
+                let runtime = RuntimeBuilder::multi_thread()
+                    .worker_threads(2)
+                    .build()
+                    .expect("operator delivery runtime");
+                let result = runtime.block_on(async {
+                    let ctx = crate::tui_screens::operator_tool_context_for(
+                        &slug,
+                        tui_compose::OVERSEER_AGENT_NAME,
+                    )
+                    .expect("owned operator actor");
+                    mcp_agent_mail_tools::messaging::send_message(
+                        &ctx,
+                        slug,
+                        tui_compose::OVERSEER_AGENT_NAME.to_string(),
+                        vec!["BlueLake".to_string()],
+                        "compose write lease".to_string(),
+                        "compose write lease body".to_string(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("normal".to_string()),
+                        Some(false),
+                        Some("compose-write-lease".to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("compose-write-lease-delivery".to_string()),
+                    )
+                    .await
+                });
                 done_tx.send(()).unwrap();
                 result
             });
@@ -21690,9 +22092,9 @@ mod tests {
     fn dropped_dispatch_cancels_its_worker_without_releasing_the_permit() {
         with_serialized_dispatch_permits(|| {
             for timeout_secs in [0, 3600] {
-                let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+                let (_dispatch_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
                 let worker_cx = dispatch_cx.clone();
-                let unrelated_cx = runtime_request_cx(Budget::INFINITE);
+                let (_unrelated_runtime, unrelated_cx) = owned_test_context(Budget::INFINITE);
                 let cancel = DispatchCancel::new();
                 let permit = DispatchPermit::try_acquire().expect("permit available");
                 let shared_permit = Arc::new(Mutex::new(Some(permit)));
@@ -21866,7 +22268,7 @@ mod tests {
     #[test]
     fn pre_cancelled_blocking_dispatch_never_enters_work() {
         with_serialized_dispatch_permits(|| {
-            let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+            let (_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
             let cancel = DispatchCancel::new();
             cancel.request(&dispatch_cx);
             let permit = DispatchPermit::try_acquire().expect("permit available");
@@ -21925,7 +22327,7 @@ mod tests {
                         // FastMCP bridge. Reusing the worker must also leave that
                         // bridge usable after unwinding.
                         block_on(async move {
-                            let cx = runtime_request_cx(Budget::INFINITE);
+                            let cx = runtime_request_cx(Budget::INFINITE).expect("owned runtime");
                             dispatch_checkpoint(&cx, &cancel)?;
                             await_timer_on_cx_driver(&cx, 1_000_000).await;
                             if outcome == "panic" {
@@ -22649,7 +23051,7 @@ mod tests {
         with_serialized_dispatch_permits(|| {
             for timeout_secs in [0, 3600] {
                 for outcome in ["success", "error", "panic"] {
-                    let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+                    let (_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
                     let cancel = DispatchCancel::new();
                     let permit = DispatchPermit::try_acquire().expect("permit available");
                     let shared_permit = Arc::new(Mutex::new(Some(permit)));
@@ -22715,7 +23117,7 @@ mod tests {
             mcp_agent_mail_core::config::with_process_env_overrides_for_test(
                 &[("AM_DISPATCH_HARD_GRACE_SECS", "5")],
                 || {
-                    let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+                    let (_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
                     let cancel = DispatchCancel::new();
                     let permit = DispatchPermit::try_acquire().expect("permit available");
                     let permit_id = permit.id;
@@ -22906,7 +23308,8 @@ mod tests {
             )
             .expect("a running worker needs a hard-grace watchdog");
 
-            cancel.request(&runtime_request_cx(Budget::INFINITE));
+            let (_runtime, request_cx) = owned_test_context(Budget::INFINITE);
+            cancel.request(&request_cx);
             release_tx.send(()).expect("release the cooperative worker");
             block_on(receiver).expect_err("worker observes cancellation");
             let finished = Instant::now();
@@ -23505,7 +23908,8 @@ mod tests {
         integrity_guard::start(&config);
         disk_monitor::start(&config);
         maintenance::start(&config);
-        retention::start(&config);
+        let runtime = build_http_runtime().expect("owned service runtime");
+        retention::start(&config, &runtime);
         let deadline = Instant::now() + Duration::from_secs(5);
         while live_services().len() != 8 {
             assert!(
@@ -23585,7 +23989,8 @@ mod tests {
         let config = prepared_http_test_config();
         assert!(live_retention_workers().is_empty());
         let _cleanup = StopRetention;
-        retention::start(&config);
+        let runtime = build_http_runtime().expect("owned retention runtime");
+        retention::start(&config, &runtime);
         let deadline = Instant::now() + Duration::from_secs(5);
         while live_retention_workers().len() != 5 {
             assert!(
@@ -23738,7 +24143,7 @@ mod tests {
             storage_root: isolated.storage_root,
             http_host: "127.0.0.1".to_string(),
             http_port: 0,
-            http_bearer_token: None,
+            http_bearer_token: Some("prepared-http-private-test-credential".to_string()),
             tui_enabled: false,
             atc_enabled: false,
             ..Default::default()
@@ -23750,7 +24155,92 @@ mod tests {
                 .await
                 .expect("seed real mailbox schema");
         });
+        drop(runtime);
+        prepared_http_seed_lock_diagnostics(&config);
         config
+    }
+
+    fn prepared_http_seed_lock_diagnostics(config: &mcp_agent_mail_core::Config) {
+        let status = startup_checks::check_db_lock_status(config);
+        if status == startup_checks::DbLockStatus::Available {
+            return;
+        }
+        let Some(path) = resolve_server_database_url_sqlite_path(&config.database_url) else {
+            eprintln!("prepared seed lock diagnostic: private database path unavailable");
+            return;
+        };
+        eprintln!(
+            "prepared seed lock diagnostic: path={} status={status:?}",
+            path.display()
+        );
+        match fs::OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                if let Ok(metadata) = file.metadata() {
+                    use std::os::unix::fs::MetadataExt;
+                    eprintln!(
+                        "prepared seed identity: dev={} ino={}",
+                        metadata.dev(),
+                        metadata.ino()
+                    );
+                }
+                #[cfg(windows)]
+                eprintln!(
+                    "prepared seed identity: {:?}",
+                    mcp_agent_mail_core::disk::windows_file_identity(&file)
+                );
+                match fs2::FileExt::try_lock_exclusive(&file) {
+                    Ok(()) => {
+                        eprintln!("prepared seed lock retry: available");
+                        let _ = fs2::FileExt::unlock(&file);
+                    }
+                    Err(error) => eprintln!("prepared seed lock error: {error:?}"),
+                }
+            }
+            Err(error) => eprintln!("prepared seed open error: {error:?}"),
+        }
+        let activity = mailbox_activity_lock_path(&path);
+        if let Ok(mut file) = fs::File::open(activity)
+            && let Some(metadata) = read_mailbox_activity_lock_metadata(&mut file)
+        {
+            eprintln!("prepared seed advisory owner pid={}", metadata.pid);
+        }
+        // Field output is limited to PID, descriptor, device and inode. Never
+        // request command arguments, environment, or full configuration.
+        let Ok(mut child) = std::process::Command::new("lsof")
+            .args(["-nP", "-FpfDi", "--"])
+            .arg(&path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        else {
+            eprintln!("prepared seed descriptor inventory: lsof unavailable");
+            return;
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    if let Ok(output) = child.wait_with_output() {
+                        let bounded = &output.stdout[..output.stdout.len().min(16 * 1024)];
+                        eprintln!(
+                            "prepared seed descriptors: {}",
+                            String::from_utf8_lossy(bounded)
+                        );
+                    }
+                    break;
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    eprintln!("prepared seed descriptor inventory unavailable within 2s");
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
@@ -23779,9 +24269,12 @@ mod tests {
                 let admitted = resolve_serving_config(bound).is_ok_and(|actual| {
                     mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_config(&actual))
                         .is_some_and(|pool| {
+                            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                             let probe = probe_serving_mail_pool(
+                                &cx,
                                 &pool,
                                 serving_search_uses_lexical(&actual),
+                                Instant::now(),
                             );
                             pool.is_initialized()
                                 && probe.database.is_ok()
@@ -24000,7 +24493,8 @@ mod tests {
         let worker_cx = cx.clone();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let _ = result_tx.send(block_on(run_stdio(&worker_cx, &config)));
+            let runtime = build_http_runtime().expect("owned stdio test runtime");
+            let _ = result_tx.send(runtime.block_on(run_stdio(&worker_cx, &config, &runtime)));
         });
         let early = result_rx.recv_timeout(Duration::from_millis(1300));
         let stayed_waiting = matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
@@ -24272,7 +24766,11 @@ mod tests {
             ..mcp_agent_mail_core::Config::default()
         };
 
-        let result = with_health_serving_env(&config, || readiness_check(&config));
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("owned readiness runtime");
+        let result = runtime
+            .block_on(async { with_health_serving_env(&config, || readiness_check(&config)) });
         assert!(
             result.is_ok(),
             "missing DB should be auto-initialized/recovered before startup integrity check: {result:?}"
@@ -24328,7 +24826,7 @@ mod tests {
             integrity_check_on_startup: true,
             ..mcp_agent_mail_core::Config::default()
         };
-        with_health_serving_env(&config, || {
+        let exercise = || {
             let _ = integrity_guard::take_startup_probe_note_for_test();
 
             readiness_check(&config).expect("first readiness");
@@ -24340,7 +24838,11 @@ mod tests {
             // the guard must run its own first cycle.
             readiness_check(&config).expect("second readiness");
             assert!(!integrity_guard::take_startup_probe_note_for_test());
-        });
+        };
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("owned readiness runtime");
+        runtime.block_on(async { with_health_serving_env(&config, exercise) });
     }
 
     #[test]
@@ -25083,8 +25585,13 @@ first body
                 )
                 .expect("acquire exclusive sqlite activity lock");
                 let observed_at = Instant::now();
-                let value =
-                    probe_serving_mail_pool(&pool, serving_search_uses_lexical(&state.config));
+                let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+                let value = probe_serving_mail_pool(
+                    &cx,
+                    &pool,
+                    serving_search_uses_lexical(&state.config),
+                    observed_at,
+                );
                 assert!(
                     value.database.is_err(),
                     "pooled health bypassed recovery admission"
@@ -25174,7 +25681,7 @@ first body
         with_health_serving_env(&config, || {
             let pool = create_pool(&DbPoolConfig::from_env())
                 .expect("one-connection serving/readiness pool");
-            let cx = runtime_request_cx(Budget::INFINITE);
+            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
 
             for tui in [false, true] {
                 let held = block_on(pool.acquire(&cx))
@@ -25293,7 +25800,7 @@ first body
         ).expect("seed retained mail in two projects");
         drop(conn);
         let pool = create_pool(&DbPoolConfig::from_env()).expect("actual serving pool");
-        let cx = runtime_request_cx(Budget::INFINITE);
+        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
         drop(
             block_on(pool.acquire(&cx))
                 .into_result()
@@ -26168,7 +26675,9 @@ first body
     fn prime_health_admission(state: &HttpState, pool: &mcp_agent_mail_db::DbPool) {
         let actual = resolve_serving_config(&state.config).expect("matching serving authority");
         let observed_at = Instant::now();
-        let value = probe_serving_mail_pool(pool, serving_search_uses_lexical(&actual));
+        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+        let value =
+            probe_serving_mail_pool(&cx, pool, serving_search_uses_lexical(&actual), observed_at);
         assert!(
             value.database.is_ok(),
             "real serving-pool probe: {:?}",
@@ -26201,7 +26710,7 @@ first body
             create_pool(&db_config)
         }
         .expect("real serving pool");
-        let cx = runtime_request_cx(Budget::INFINITE);
+        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
         let conn = block_on(pool.acquire(&cx))
             .into_result()
             .expect("initialize actual pool");
@@ -26332,10 +26841,11 @@ first body
         let mut env_overrides = vec![
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root_str.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
         ];
         env_overrides.extend_from_slice(overrides);
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(&env_overrides, || {
-            let result = f(project_key);
+            let result = f(project_key.clone());
             // Drain queued archive writes while their storage root still
             // exists. A write that exhausts its retries against the deleted
             // tempdir sets the process-wide durability flag, and every later
@@ -26377,6 +26887,192 @@ first body
             trailers: Vec::new(),
             peer_addr,
         }
+    }
+
+    #[test]
+    fn security_http_startup_requires_auth_and_explicit_trust() {
+        let mut config = mcp_agent_mail_core::Config::default();
+        assert!(validate_http_security(&config).is_err());
+        config.http_bearer_token = Some("a".repeat(32));
+        assert!(validate_http_security(&config).is_ok());
+        for operator in [String::new(), "short".to_string(), "a".repeat(32)] {
+            config.http_operator_bearer_token = Some(operator);
+            assert!(validate_http_security(&config).is_err());
+        }
+        config.http_operator_bearer_token = Some("o".repeat(32));
+        assert!(validate_http_security(&config).is_ok());
+        config.http_allow_localhost_unauthenticated = true;
+        assert!(validate_http_security(&config).is_err());
+        config.http_allow_localhost_unauthenticated = false;
+        config.http_cors_origins = vec!["*".to_string()];
+        assert!(validate_http_security(&config).is_err());
+        config.http_cors_origins.clear();
+        config.http_jwt_enabled = true;
+        config.http_jwt_secret = Some("b".repeat(32));
+        assert!(validate_http_security(&config).is_err());
+        config.http_jwt_issuer = Some("https://issuer.example".to_string());
+        config.http_jwt_audience = Some("agent-mail".to_string());
+        config.http_jwt_jwks_url = Some("http://keys.example/jwks".to_string());
+        assert!(validate_http_security(&config).is_err());
+        config.http_jwt_jwks_url = Some("http://127.0.0.1:9000/jwks".to_string());
+        assert!(validate_http_security(&config).is_ok());
+        config.app_environment = mcp_agent_mail_core::AppEnvironment::Production;
+        assert!(validate_http_security(&config).is_err());
+        config.http_jwt_jwks_url = Some("https://keys.example/jwks".to_string());
+        assert!(validate_http_security(&config).is_ok());
+    }
+
+    #[test]
+    fn security_sensitive_routes_reject_foreign_origins_before_dispatch() {
+        let state = build_state(mcp_agent_mail_core::Config {
+            http_bearer_token: Some("a".repeat(32)),
+            ..mcp_agent_mail_core::Config::default()
+        });
+        for path in [
+            "/mail",
+            "/mail/api/unified-inbox",
+            "/mail/ws-state",
+            "/mail/archive/browser/project/file",
+            "/mcp/",
+        ] {
+            let request = make_request(
+                Http1Method::Get,
+                path,
+                &[
+                    ("host", "localhost:8765"),
+                    ("origin", "https://evil.example"),
+                ],
+            );
+            let response = block_on(state.handle_inner(request));
+            assert_eq!(response.status, 403, "{path}");
+            assert!(response_header(&response, "access-control-allow-origin").is_none());
+        }
+        let local = make_request(Http1Method::Get, "/mail", &[("host", "localhost:8765")]);
+        assert!(origin_is_trusted(&local, "http://localhost:8765", &[]));
+        assert!(!origin_is_trusted(&local, "https://localhost:8765", &[]));
+        assert!(!origin_is_trusted(&local, "http://localhost:8766", &[]));
+    }
+
+    #[test]
+    fn security_jwt_signed_claims_require_scoped_bounded_lifetime() {
+        let secret = "a".repeat(32);
+        let state = build_state(mcp_agent_mail_core::Config {
+            http_jwt_enabled: true,
+            http_jwt_secret: Some(secret.clone()),
+            http_jwt_issuer: Some("issuer".to_string()),
+            http_jwt_audience: Some("mailbox".to_string()),
+            ..mcp_agent_mail_core::Config::default()
+        });
+        let now = mcp_agent_mail_db::now_micros() / 1_000_000;
+        let valid = serde_json::json!({
+            "iss": "issuer", "aud": "mailbox", "iat": now - 1,
+            "exp": now + 300, "role": "reader"
+        });
+        let check = |claims: &serde_json::Value| {
+            let authorization = format!("Bearer {}", hs256_token(secret.as_bytes(), claims));
+            let request = make_request(
+                Http1Method::Get,
+                "/mail",
+                &[("authorization", &authorization)],
+            );
+            block_on(state.decode_jwt_with_cx(&Cx::for_testing(), &request)).is_ok()
+        };
+        assert!(check(&valid));
+        for field in ["exp", "iat", "iss", "aud"] {
+            let mut claims = valid.clone();
+            claims.as_object_mut().unwrap().remove(field);
+            assert!(!check(&claims), "missing {field}");
+        }
+        for (field, value) in [
+            ("exp", serde_json::json!(now - 1)),
+            ("exp", serde_json::json!(now + 7200)),
+            ("iat", serde_json::json!(now + 60)),
+            ("iss", serde_json::json!("other")),
+            ("aud", serde_json::json!("other")),
+        ] {
+            let mut claims = valid.clone();
+            claims[field] = value;
+            assert!(!check(&claims), "invalid {field}");
+        }
+    }
+
+    #[test]
+    fn security_browser_cookie_is_scoped_revocable_and_not_mcp_auth() {
+        let token = "a".repeat(32);
+        let state = build_state(mcp_agent_mail_core::Config {
+            http_bearer_token: Some(token.clone()),
+            ..mcp_agent_mail_core::Config::default()
+        });
+        let local_peer = Some("127.0.0.1:12345".parse().unwrap());
+        let authorization = format!("Bearer {token}");
+        let login = make_request_with_peer_addr(
+            Http1Method::Post,
+            "/mail/auth/session",
+            &[
+                ("host", "localhost:8765"),
+                ("origin", "http://localhost:8765"),
+                ("content-type", "application/json"),
+                ("authorization", &authorization),
+            ],
+            local_peer,
+        );
+        let response = block_on(state.handle_inner(login));
+        assert_eq!(response.status, 200);
+        let cookie = response_header(&response, "set-cookie").unwrap();
+        assert!(cookie.contains("HttpOnly; SameSite=Strict"));
+        assert!(cookie.contains("Path=/mail"));
+        assert!(!cookie.contains(&token));
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let inbox = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox",
+            &[("cookie", &cookie)],
+        );
+        assert!(block_on(state.check_bearer_auth(&inbox)).is_none());
+        let mcp = make_request(Http1Method::Post, "/mcp/", &[("cookie", &cookie)]);
+        assert_eq!(block_on(state.check_bearer_auth(&mcp)).unwrap().status, 401);
+        let invalid_header = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox",
+            &[("cookie", &cookie), ("authorization", "Bearer wrong")],
+        );
+        assert_eq!(
+            block_on(state.check_bearer_auth(&invalid_header))
+                .unwrap()
+                .status,
+            401
+        );
+        let query = make_request(
+            Http1Method::Get,
+            &format!("/mail/api/unified-inbox?token={token}"),
+            &[],
+        );
+        assert_eq!(
+            block_on(state.check_bearer_auth(&query)).unwrap().status,
+            401
+        );
+        let logout = make_request_with_peer_addr(
+            Http1Method::Post,
+            "/mail/auth/logout",
+            &[
+                ("host", "localhost:8765"),
+                ("origin", "http://localhost:8765"),
+                ("content-type", "application/json"),
+                ("cookie", &cookie),
+            ],
+            local_peer,
+        );
+        let response = block_on(state.handle_inner(logout));
+        assert_eq!(response.status, 200);
+        assert!(
+            response_header(&response, "set-cookie")
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(
+            block_on(state.check_bearer_auth(&inbox)).unwrap().status,
+            401
+        );
     }
 
     fn response_header<'a>(resp: &'a Http1Response, name: &str) -> Option<&'a str> {
@@ -27213,7 +27909,7 @@ first body
     }
 
     #[test]
-    fn cors_origin_wildcard_uses_star_without_credentials() {
+    fn cors_empty_allowlist_denies_unlisted_origin_without_credentials() {
         let config = mcp_agent_mail_core::Config {
             http_cors_enabled: true,
             http_cors_origins: Vec::new(),
@@ -27226,7 +27922,7 @@ first body
             "/health/liveness",
             &[("Origin", "http://example.com")],
         );
-        assert_eq!(state.cors_origin(&req), Some("*".to_string()));
+        assert_eq!(state.cors_origin(&req), None);
     }
 
     #[test]
@@ -27301,16 +27997,13 @@ first body
 
     #[test]
     fn mail_api_locks_returns_json() {
-        let storage_root = std::env::temp_dir().join(format!(
-            "mcp-agent-mail-mail-locks-test-{}",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().expect("private mailbox");
         let config = mcp_agent_mail_core::Config {
-            storage_root,
-            ..Default::default()
+            storage_root: dir.path().join("archive"),
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/api/locks", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/api/locks", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         let payload: serde_json::Value =
@@ -27323,16 +28016,13 @@ first body
 
     #[test]
     fn mail_api_locks_trailing_slash_returns_json() {
-        let storage_root = std::env::temp_dir().join(format!(
-            "mcp-agent-mail-mail-locks-test-trailing-{}",
-            std::process::id()
-        ));
+        let dir = tempfile::tempdir().expect("private mailbox");
         let config = mcp_agent_mail_core::Config {
-            storage_root,
-            ..Default::default()
+            storage_root: dir.path().join("archive"),
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/api/locks/", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/api/locks/", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         let payload: serde_json::Value =
@@ -27367,7 +28057,8 @@ first body
         let config = mcp_agent_mail_core::Config {
             storage_root: dir.path().join("archive"),
             database_url: format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
-            ..Default::default()
+            http_operator_bearer_token: Some("deferred-browser-private-operator-credential".into()),
+            ..authenticated_routing_config()
         };
         let state = Arc::new(build_state(config));
         state
@@ -27378,13 +28069,26 @@ first body
             .map(|_| DispatchPermit::try_acquire().expect("fresh process admission slot"))
             .collect();
 
-        let req = make_request(Http1Method::Get, "/mail/ws-state?system_health=1", &[]);
+        let req =
+            authenticated_routing_request(Http1Method::Get, "/mail/ws-state?system_health=1", &[]);
         assert_eq!(block_on(state.handle(req)).status, 503);
         let req = make_request(Http1Method::Get, "/health/liveness", &[]);
         assert_eq!(block_on(state.handle(req)).status, 200);
-        let req = make_request(Http1Method::Post, "/mail/ws-state", &[]);
-        assert_eq!(block_on(state.handle(req)).status, 405);
         let req = make_request(
+            Http1Method::Post,
+            "/mail/ws-state",
+            &[
+                (
+                    "Authorization",
+                    "Bearer deferred-browser-private-operator-credential",
+                ),
+                ("Content-Type", "application/json"),
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
+        );
+        assert_eq!(block_on(state.handle(req)).status, 405);
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/ws-state",
             &[("upgrade", "websocket")],
@@ -27392,7 +28096,7 @@ first body
         assert_eq!(block_on(state.handle(req)).status, 501);
 
         drop(permits);
-        let req = make_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("snapshot JSON");
@@ -27403,9 +28107,9 @@ first body
 
     #[test]
     fn mail_ws_state_returns_http_poll_snapshot() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/ws-state?limit=5", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         assert_eq!(
@@ -27794,6 +28498,201 @@ first body
     }
 
     #[test]
+    fn atc_effect_sends_with_private_system_ownership_and_rejects_replacement_credentials() {
+        let tmp = tempfile::tempdir().expect("private ATC mailbox");
+        let project_root = tmp.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let project_key = project_root
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let database_path = tmp.path().join("mail.sqlite3");
+        let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database_path);
+        let storage_root = tmp.path().join("archive");
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true"),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+            ],
+            || {
+                let runtime = RuntimeBuilder::multi_thread()
+                    .worker_threads(2)
+                    .build()
+                    .unwrap();
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                let ctx = McpContext::new(cx.clone(), 1);
+                let (pool, project, target) = runtime.block_on(async {
+                    let pool = mcp_agent_mail_tools::tool_util::get_db_pool().unwrap();
+                    let project =
+                        mcp_agent_mail_db::queries::ensure_project(ctx.cx(), &pool, &project_key)
+                            .await
+                            .into_result()
+                            .unwrap();
+                    let target = mcp_agent_mail_db::queries::register_agent(
+                        &cx,
+                        &pool,
+                        project.id.unwrap(),
+                        "BlueLake",
+                        "test",
+                        "test",
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap();
+                    mcp_agent_mail_db::queries::set_agent_contact_policy(
+                        &cx,
+                        &pool,
+                        target.id.unwrap(),
+                        "open",
+                    )
+                    .await
+                    .into_result()
+                    .unwrap();
+                    (pool, project, target)
+                });
+                let mut effect = sample_probe_effect();
+                effect.agent = "BlueLake".to_string();
+                effect.project_key = Some(project_key.clone());
+                let mut cache = AtcExecutorProjectCache::default();
+                let config = mcp_agent_mail_core::Config::get();
+                assert!(config.messaging_session_identity);
+                assert!(config.messaging_fail_closed_send_profile);
+                start_archive_write_queues(&config);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_atc_advisory_effect(&runtime, &mut cache, &effect, &project_key)
+                        .expect("secure default advisory uses owned system sender");
+                    execute_atc_probe_effect(&runtime, &mut cache, &effect, &project_key)
+                        .expect("cached project still establishes private sender ownership");
+                    let inbox = runtime
+                        .block_on(mcp_agent_mail_db::queries::fetch_inbox(
+                            &cx,
+                            &pool,
+                            project.id.unwrap(),
+                            target.id.unwrap(),
+                            false,
+                            None,
+                            10,
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert_eq!(inbox.len(), 2, "both real sends reached the target mailbox");
+                    let owned =
+                        ensure_atc_executor_identity(&runtime, &mut cache, &project_key).unwrap();
+                    let sender = runtime
+                        .block_on(mcp_agent_mail_db::queries::get_agent(
+                            &cx,
+                            &pool,
+                            project.id.unwrap(),
+                            atc::ATC_AGENT_NAME,
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert!(mcp_agent_mail_tools::session_identity::holds(
+                        &owned, &sender
+                    ));
+                    let mut replacement = sender.clone();
+                    replacement.inception_ts += 1;
+                    assert!(!mcp_agent_mail_tools::session_identity::holds(
+                        &owned,
+                        &replacement
+                    ));
+                    let writer =
+                        mcp_agent_mail_db::DbConn::open_file(database_path.to_str().unwrap())
+                            .unwrap();
+                    writer
+                        .execute_sync(
+                            "UPDATE agents SET inception_ts = inception_ts + 1 WHERE id = ?",
+                            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(
+                                sender.id.unwrap(),
+                            )],
+                        )
+                        .unwrap();
+                    let stale_send =
+                        runtime.block_on(mcp_agent_mail_tools::messaging::send_message(
+                            &owned,
+                            project_key.clone(),
+                            atc::ATC_AGENT_NAME.to_string(),
+                            vec!["BlueLake".to_string()],
+                            "stale ATC sender".to_string(),
+                            "must not deliver".to_string(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            Some(false),
+                            None,
+                            None,
+                        ));
+                    assert!(
+                        stale_send.is_err(),
+                        "old session cannot own a replacement incarnation"
+                    );
+                    runtime
+                        .block_on(mcp_agent_mail_db::queries::set_agent_retired_at(
+                            &cx,
+                            &pool,
+                            sender.id.unwrap(),
+                            Some(mcp_agent_mail_db::now_micros()),
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert!(
+                        ensure_atc_executor_identity(&runtime, &mut cache, &project_key).is_err()
+                    );
+                    runtime
+                        .block_on(mcp_agent_mail_db::queries::set_agent_retired_at(
+                            &cx,
+                            &pool,
+                            sender.id.unwrap(),
+                            None,
+                        ))
+                        .into_result()
+                        .unwrap();
+                    runtime
+                        .block_on(mcp_agent_mail_db::queries::update_agent_registration_token(
+                            &cx,
+                            &pool,
+                            sender.id.unwrap(),
+                            "privately-rotated-owner-token",
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert!(
+                        ensure_atc_executor_identity(&runtime, &mut cache, &project_key).is_err()
+                    );
+                    assert!(
+                        execute_atc_probe_effect(&runtime, &mut cache, &effect, &project_key)
+                            .is_err()
+                    );
+                    replacement = sender.clone();
+                    replacement.retired_at = Some(mcp_agent_mail_db::now_micros());
+                    assert!(verify_atc_executor_identity(&replacement).is_err());
+                    replacement = sender;
+                    replacement.program = "ordinary-client".to_string();
+                    assert!(verify_atc_executor_identity(&replacement).is_err());
+                }));
+                shutdown_archive_write_queues();
+                if let Err(payload) = result {
+                    std::panic::resume_unwind(payload);
+                }
+            },
+        );
+    }
+
+    #[test]
     fn queued_atc_release_rechecks_capacity_before_dispatch() {
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
@@ -28119,7 +29018,7 @@ first body
                         })
                         .collect::<std::collections::BTreeMap<_, _>>()
                 };
-                sweep_open_experiences_for_resolution(&pool, created + 400, 600_000_000);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 400, 600_000_000);
                 let stored = stored_outcomes();
                 assert_eq!(stored.len(), 11);
                 for (id, (state, outcome)) in &stored {
@@ -28144,7 +29043,7 @@ first body
                 ))
                 .expect("observe original project's agent");
                 drop(conn);
-                sweep_open_experiences_for_resolution(&pool, created + 600, 600_000_000);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 600, 600_000_000);
                 let stored = stored_outcomes();
                 for id in [1, 2] {
                     assert_eq!(stored[&id].0, "resolved");
@@ -28172,7 +29071,7 @@ first body
                 conn.execute_raw("UPDATE projects SET created_at = 'unreadable' WHERE id = 1")
                     .expect("make identity authority unreadable");
                 drop(conn);
-                sweep_open_experiences_for_resolution(&pool, created + 700, 0);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 700, 0);
                 let stored = stored_outcomes();
                 assert_eq!(stored[&12].0, "executed");
                 assert!(stored[&12].1.is_none());
@@ -28182,7 +29081,7 @@ first body
                 ))
                 .expect("restore identity authority");
                 drop(conn);
-                sweep_open_experiences_for_resolution(&pool, created + 800, 0);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 800, 0);
                 assert_eq!(stored_outcomes()[&12].0, "resolved");
                 atc::reset_global_atc_state_for_test(&config);
             },
@@ -28471,6 +29370,7 @@ first body
         .expect("append conflict experience");
 
         resolve_conflict_experiences_on_reservation_event(
+            &cx,
             &pool,
             "AlphaAgent",
             "/tmp/project-a",
@@ -28579,6 +29479,7 @@ first body
         .expect("append planned experience");
 
         capture_atc_execution_result(
+            &cx,
             &pool,
             Some(stored.experience_id),
             "live",
@@ -28808,6 +29709,7 @@ first body
 
     #[test]
     fn atc_server_content_rejection_preserves_sidecar_before_state_promotion() {
+        let _caller = atc_test_caller();
         const CANARY: &str = "ghp_ATC_SYNTHETIC_SERVER_CANARY_20261027";
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
@@ -28939,6 +29841,7 @@ first body
                     ),
                 ] {
                     resolve_conflict_experiences_on_reservation_event(
+                        &cx,
                         &pool,
                         &stored_conflict.subject,
                         stored_conflict.project_key.as_deref().unwrap(),
@@ -28952,6 +29855,7 @@ first body
                     );
                 }
                 resolve_conflict_experiences_on_reservation_event(
+                    &cx,
                     &pool,
                     &stored_conflict.subject,
                     stored_conflict.project_key.as_deref().unwrap(),
@@ -28971,6 +29875,7 @@ first body
                 .expect("append planned execution fixture");
                 let before_execution = reopened_atc_content_snapshot(&db_path_str);
                 capture_atc_execution_result(
+                    &cx,
                     &pool,
                     Some(stored_planned.experience_id),
                     "canary",
@@ -28982,6 +29887,7 @@ first body
                     "rejected execution context left a dispatched row behind"
                 );
                 capture_atc_execution_result(
+                    &cx,
                     &pool,
                     Some(stored_planned.experience_id),
                     "canary",
@@ -29022,9 +29928,9 @@ first body
 
     #[test]
     fn mail_ws_state_upgrade_request_returns_not_supported_detail() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/ws-state",
             &[("Connection", "Upgrade"), ("Upgrade", "websocket")],
@@ -29041,9 +29947,9 @@ first body
 
     #[test]
     fn mail_ws_input_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/ws-input", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/ws-input", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("deferred json");
@@ -29052,9 +29958,9 @@ first body
 
     #[test]
     fn web_dashboard_route_returns_501_deferred_html() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/web-dashboard", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/web-dashboard", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
         assert_eq!(
@@ -29068,9 +29974,9 @@ first body
 
     #[test]
     fn web_dashboard_state_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/web-dashboard/state", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/web-dashboard/state", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("deferred json");
@@ -29080,9 +29986,9 @@ first body
 
     #[test]
     fn web_dashboard_input_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/web-dashboard/input", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/web-dashboard/input", &[]);
         req.body = br#"{"type":"Input","data":{"kind":"Key","key":"j","modifiers":0}}"#.to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
@@ -29092,9 +29998,24 @@ first body
 
     #[test]
     fn mail_ws_input_post_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = mcp_agent_mail_core::Config {
+            http_operator_bearer_token: Some("deferred-browser-private-operator-credential".into()),
+            ..authenticated_routing_config()
+        };
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/mail/ws-input", &[]);
+        let mut req = make_request(
+            Http1Method::Post,
+            "/mail/ws-input",
+            &[
+                (
+                    "Authorization",
+                    "Bearer deferred-browser-private-operator-credential",
+                ),
+                ("Content-Type", "application/json"),
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
+        );
         req.body = br#"{"events": [{"type":"Ping"}]}"#.to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
@@ -29111,10 +30032,10 @@ first body
         ));
         let config = mcp_agent_mail_core::Config {
             storage_root,
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/archive/browser/demo/file?path=messages/missing.md",
             &[],
@@ -29138,12 +30059,12 @@ first body
         ));
         let config = mcp_agent_mail_core::Config {
             storage_root,
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
-            "/mail/archive/time-travel/snapshot?project=demo&agent=bad_name&timestamp=2026-02-11T12:30",
+            "/mail/archive/time-travel/snapshot?project=demo&agent=..&timestamp=2026-02-11T12:30",
             &[],
         );
         let resp = block_on(state.handle(req));
@@ -29199,7 +30120,7 @@ first body
                     "https://b.example.test".to_string(),
                 ],
                 http_cors_allow_credentials: true,
-                http_bearer_token: None,
+                http_bearer_token: Some("cors-test-authentication-secret-32bytes".to_string()),
                 database_url: "sqlite:///:memory:".to_string(),
                 ..Default::default()
             });
@@ -29215,9 +30136,20 @@ first body
                     (Http1Method::Options, "/api/", 204),
                     (Http1Method::Get, "/web-dashboard", 501),
                 ] {
-                    let headers = origin.map(|origin| ("Origin", origin));
-                    let request = make_request(method, path, headers.as_slice());
+                    let mut headers = vec![(
+                        "Authorization",
+                        "Bearer cors-test-authentication-secret-32bytes",
+                    )];
+                    if let Some(origin) = origin {
+                        headers.push(("Origin", origin));
+                    }
+                    let request = make_request(method, path, &headers);
                     let response = block_on(state.handle(request));
+                    let expected_status = if origin == Some("https://denied.example.test") {
+                        403
+                    } else {
+                        expected_status
+                    };
                     assert_eq!(response.status, expected_status, "route {path}");
                     assert_eq!(
                         response_header(&response, "vary"),
@@ -29248,7 +30180,7 @@ first body
     fn cors_preflight_includes_configured_headers() {
         let config = mcp_agent_mail_core::Config {
             http_cors_enabled: true,
-            http_cors_origins: vec!["*".to_string()],
+            http_cors_origins: vec!["http://example.com".to_string()],
             http_cors_allow_methods: vec!["*".to_string()],
             http_cors_allow_headers: vec!["*".to_string()],
             http_cors_allow_credentials: false,
@@ -29268,7 +30200,7 @@ first body
         assert!(resp.status == 200 || resp.status == 204);
         assert_eq!(
             response_header(&resp, "access-control-allow-origin"), // ubs:ignore — wildcard test explicitly disables credentials and checks their absence below
-            Some("*")
+            Some("http://example.com")
         );
         assert_eq!(
             response_header(&resp, "access-control-allow-methods"),
@@ -29286,7 +30218,7 @@ first body
     fn cors_headers_present_on_normal_responses() {
         let config = mcp_agent_mail_core::Config {
             http_cors_enabled: true,
-            http_cors_origins: vec!["*".to_string()],
+            http_cors_origins: vec!["http://example.com".to_string()],
             ..Default::default()
         };
         let state = build_state(config);
@@ -29299,7 +30231,7 @@ first body
         assert_eq!(resp.status, 200);
         assert_eq!(
             response_header(&resp, "access-control-allow-origin"),
-            Some("*")
+            Some("http://example.com")
         );
     }
 
@@ -29383,12 +30315,21 @@ first body
         let req = make_request(
             Http1Method::Get,
             "/health/liveness",
-            &[("Origin", "http://example.com")],
+            &[
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
         );
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         assert!(response_header(&resp, "access-control-allow-origin").is_none());
         assert!(response_header(&resp, "vary").is_none());
+        let hostile = make_request(
+            Http1Method::Get,
+            "/health/liveness",
+            &[("Host", "127.0.0.1:8765"), ("Origin", "http://example.com")],
+        );
+        assert_eq!(block_on(state.handle(hostile)).status, 403);
     }
 
     #[test]
@@ -29398,29 +30339,29 @@ first body
             database_url: "sqlite:///:memory:".to_string(),
             ..Default::default()
         };
-        let state = build_state(config);
+        with_ready_health_state(config, |state, _| {
+            let req = make_request(Http1Method::Get, "/api/", &[]);
+            let resp = block_on(state.handle(req));
+            assert_eq!(resp.status, 401);
+            let body: serde_json::Value =
+                serde_json::from_slice(&resp.body).expect("bearer auth response json");
+            assert_eq!(body["detail"], "Unauthorized");
 
-        let req = make_request(Http1Method::Get, "/api/", &[]);
-        let resp = block_on(state.handle(req));
-        assert_eq!(resp.status, 401);
-        let body: serde_json::Value =
-            serde_json::from_slice(&resp.body).expect("bearer auth response json");
-        assert_eq!(body["detail"], "Unauthorized");
-
-        // Health routes must bypass bearer auth.
-        for path in &[
-            "/health/liveness",
-            "/health/readiness",
-            "/health",
-            "/healthz",
-        ] {
-            let req_health = make_request(Http1Method::Get, path, &[]);
-            let resp_health = block_on(state.handle(req_health));
-            assert_eq!(
-                resp_health.status, 200,
-                "health path should bypass auth: {path}"
-            );
-        }
+            // Health routes must bypass bearer auth.
+            for path in &[
+                "/health/liveness",
+                "/health/readiness",
+                "/health",
+                "/healthz",
+            ] {
+                let req_health = make_request(Http1Method::Get, path, &[]);
+                let resp_health = block_on(state.handle(req_health));
+                assert_eq!(
+                    resp_health.status, 200,
+                    "health path should bypass auth: {path}"
+                );
+            }
+        });
     }
 
     #[test]
@@ -29535,11 +30476,12 @@ first body
         mcp_agent_mail_core::Config {
             http_host: "127.0.0.1".to_string(),
             http_bearer_token: Some("mail-rbac-static".to_string()),
+            http_operator_bearer_token: Some("mail-rbac-private-operator-credential".to_string()),
             http_jwt_enabled: true,
             http_jwt_secret: Some("mail-rbac-jwt".to_string()),
             http_jwt_jwks_url: None,
-            http_jwt_issuer: None,
-            http_jwt_audience: None,
+            http_jwt_issuer: Some("issuer".to_string()),
+            http_jwt_audience: Some("mailbox".to_string()),
             http_jwt_algorithms: vec!["HS256".to_string()],
             http_jwt_role_claim: "role".to_string(),
             http_rbac_enabled: true,
@@ -29569,6 +30511,137 @@ first body
         req
     }
 
+    async fn mail_rbac_login_cookie(state: &HttpState, authorization: &str) -> String {
+        let mut request = make_request_with_peer_addr(
+            Http1Method::Post,
+            "/mail/auth/session",
+            &[
+                ("Host", "localhost:8765"),
+                ("Origin", "http://localhost:8765"),
+                ("Content-Type", "application/json"),
+                ("Authorization", authorization),
+            ],
+            Some(SocketAddr::from(([127, 0, 0, 1], 1234))),
+        );
+        // Client-controlled capability hints cannot mint operator provenance.
+        request.body =
+            br#"{"operator":true,"admin":true,"roles":["operator","admin","mail-operator"]}"#
+                .to_vec();
+        let response = state.handle(request).await;
+        assert_eq!(response.status, 200, "browser login: {:?}", response.body);
+        response_header(&response, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn browser_operator_cookie_is_revoked_by_secret_rotation_and_never_falls_back_from_bad_auth() {
+        let mut config = mail_rbac_test_config();
+        let mut state = build_state(config.clone());
+        let cookie = block_on(mail_rbac_login_cookie(
+            &state,
+            "Bearer mail-rbac-private-operator-credential",
+        ));
+        let request = |authorization: Option<&str>| {
+            let mut request = mail_rbac_post("/mail/p/overseer/send", authorization, "{}");
+            request.headers.push(("Cookie".into(), cookie.clone()));
+            request
+        };
+        assert_eq!(
+            block_on(state.handle(request(Some("Bearer wrong")))).status,
+            401
+        );
+        assert_eq!(
+            block_on(state.handle(request(Some("Bearer mail-rbac-static")))).status,
+            403,
+            "agent Authorization cannot inherit an operator cookie capability"
+        );
+        config.http_operator_bearer_token = Some("rotated-private-operator-credential".into());
+        state.config = config;
+        assert_eq!(
+            block_on(state.handle(request(None))).status,
+            401,
+            "operator secret rotation invalidates existing browser authority"
+        );
+    }
+
+    fn scoped_jwt_test_config() -> mcp_agent_mail_core::Config {
+        mcp_agent_mail_core::Config {
+            http_jwt_enabled: true,
+            http_jwt_secret: Some("secret".to_string()),
+            http_jwt_issuer: Some("issuer".to_string()),
+            http_jwt_audience: Some("mailbox".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn authenticated_rate_limit_config() -> mcp_agent_mail_core::Config {
+        mcp_agent_mail_core::Config {
+            http_bearer_token: Some("rate-limit-test-authentication-secret".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn authenticated_rate_limit_request(peer: Option<SocketAddr>) -> Http1Request {
+        make_request_with_peer_addr(
+            Http1Method::Post,
+            "/api/",
+            &[(
+                "Authorization",
+                "Bearer rate-limit-test-authentication-secret",
+            )],
+            peer,
+        )
+    }
+
+    fn scoped_jwt_claims(subject: &str, role: &str) -> serde_json::Value {
+        let now = chrono::Utc::now().timestamp();
+        serde_json::json!({
+            "sub": subject, "role": role, "iss": "issuer", "aud": "mailbox",
+            "iat": now, "exp": now + 300,
+        })
+    }
+
+    fn local_browser_get(uri: &str) -> Http1Request {
+        make_request_with_peer_addr(
+            Http1Method::Get,
+            uri,
+            &[("Host", "127.0.0.1:8765")],
+            Some(SocketAddr::from(([127, 0, 0, 1], 1234))),
+        )
+    }
+
+    #[test]
+    fn jwt_requires_each_scoping_and_lifetime_claim() {
+        let state = build_state(scoped_jwt_test_config());
+        let json_rpc = JsonRpcRequest::new("tools/list", None, 1);
+        let check_claims = |claims: &serde_json::Value| {
+            let auth = format!("Bearer {}", hs256_token(b"secret", claims));
+            let req = make_request_with_peer_addr(
+                Http1Method::Post,
+                "/api/",
+                &[("Authorization", auth.as_str())],
+                Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
+            );
+            block_on(state.check_rbac_and_rate_limit(&req, &json_rpc))
+        };
+        let claims = scoped_jwt_claims("user-123", "writer");
+        assert!(check_claims(&claims).is_none(), "valid control must pass");
+        for required in ["iss", "aud", "iat", "exp"] {
+            let mut incomplete = claims.clone();
+            incomplete
+                .as_object_mut()
+                .expect("claims object")
+                .remove(required);
+            let resp = check_claims(&incomplete)
+                .unwrap_or_else(|| panic!("missing {required} must be rejected"));
+            assert_unauthorized(&resp);
+        }
+    }
+
     #[test]
     fn mail_conversations_reject_invalid_auth_before_mailbox_admission() {
         with_serialized_tool_dispatch_env(&[], |_| {
@@ -29579,7 +30652,7 @@ first body
             let state = build_state(config);
             let forged_jwt = format!(
                 "Bearer {}",
-                hs256_token(b"wrong-secret", &serde_json::json!({"role": "reader"}))
+                hs256_token(b"wrong-secret", &scoped_jwt_claims("reader", "reader"))
             );
             for uri in [
                 "/mail/2/threads",
@@ -29589,15 +30662,15 @@ first body
                 "/mail/2/thread?thread_id=shared&token=wrong-token",
             ] {
                 for authorization in [None, Some("Bearer wrong-token"), Some(forged_jwt.as_str())] {
-                    let headers: Vec<_> = authorization
-                        .map(|value| ("Authorization", value))
-                        .into_iter()
-                        .collect();
+                    let mut headers = vec![("Host", "127.0.0.1:8765")];
+                    if let Some(value) = authorization {
+                        headers.push(("Authorization", value));
+                    }
                     let req = make_request_with_peer_addr(
                         Http1Method::Get,
                         uri,
                         &headers,
-                        Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
+                        Some(SocketAddr::from(([127, 0, 0, 1], 1234))),
                     );
                     let resp = block_on(state.handle(req));
                     assert_eq!(resp.status, 401, "unauthenticated conversation route {uri}");
@@ -29679,7 +30752,7 @@ first body
         with_mail_conversation_http_fixture(|state, pool| async move {
             let reader = format!(
                 "Bearer {}",
-                hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "reader"}))
+                hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("reader", "reader"))
             );
             for (uri, authorization, present, absent) in [
                 (
@@ -29696,7 +30769,7 @@ first body
                 ),
                 (
                     "/mail/2/threads?token=mail-rbac-static",
-                    None,
+                    Some("Bearer mail-rbac-static"),
                     "Numeric slug reply",
                     "Other project conversation",
                 ),
@@ -29714,7 +30787,7 @@ first body
                 ),
                 (
                     "/mail/other-project/thread/shared?token=mail-rbac-static",
-                    None,
+                    Some("Bearer mail-rbac-static"),
                     "PRIVATE_OTHER_PROJECT_BODY",
                     "PRIVATE_NUMERIC_PROJECT_BODY",
                 ),
@@ -29857,7 +30930,11 @@ first body
                 "/mail/2/thread/shared",
             ] {
                 let resp = state
-                    .handle(mail_rbac_post(uri, Some("Bearer mail-rbac-static"), "{}"))
+                    .handle(mail_rbac_post(
+                        uri,
+                        Some("Bearer mail-rbac-private-operator-credential"),
+                        "{}",
+                    ))
                     .await;
                 assert_eq!(
                     resp.status, 405,
@@ -29878,8 +30955,8 @@ first body
             assert!(!database_path.exists());
             assert!(mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env()).is_none());
 
-            for role in ["reader", "unknown", "writer"] {
-                let token = hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": role}));
+            for role in ["reader", "unknown", "writer", "mail-operator"] {
+                let token = hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("operator", role));
                 let auth = format!("Bearer {token}");
                 for (uri, body) in [
                     ("/mail/p/inbox/BlueLake/mark-read", r#"{"message_ids":[1]}"#),
@@ -29894,8 +30971,12 @@ first body
                     assert_eq!(resp.status, 403, "role={role}, route={uri}");
                     let payload: serde_json::Value =
                         serde_json::from_slice(&resp.body).expect("structured mail refusal");
-                    assert_eq!(payload["required_role"], "writer");
-                    assert_eq!(payload["error"], "forbidden");
+                    if role == "mail-operator" {
+                        assert!(payload["detail"].as_str().unwrap().contains("operator"));
+                    } else {
+                        assert_eq!(payload["required_role"], "writer");
+                        assert_eq!(payload["error"], "forbidden");
+                    }
                     assert!(
                         !database_path.exists(),
                         "a refused {uri} must not create the mailbox"
@@ -29913,11 +30994,26 @@ first body
                     );
                 }
             }
+            let disabled = build_state(mcp_agent_mail_core::Config {
+                http_operator_bearer_token: None,
+                ..mail_rbac_test_config()
+            });
+            let response = block_on(disabled.handle(mail_rbac_post(
+                "/mail/p/overseer/send",
+                Some("Bearer mail-rbac-static"),
+                "{}",
+            )));
+            assert_eq!(response.status, 403);
+            assert!(String::from_utf8_lossy(&response.body).contains("operator"));
+            assert!(
+                !database_path.exists(),
+                "disabled operator commands must not admit the mailbox"
+            );
         });
     }
 
     #[test]
-    fn mail_post_rbac_preserves_rows_and_accepts_configured_writers() {
+    fn mail_post_rbac_preserves_rows_and_requires_separate_operator_authority() {
         async fn snapshot(
             cx: &Cx,
             pool: &mcp_agent_mail_db::DbPool,
@@ -29988,12 +31084,25 @@ first body
                         .count();
                     let reader = format!(
                         "Bearer {}",
-                        hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "reader"}))
+                        hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("reader", "reader"))
                     );
+                    let mut writer_claims = scoped_jwt_claims("writer", "mail-operator");
+                    writer_claims["operator"] = serde_json::json!(true);
+                    writer_claims["admin"] = serde_json::json!(true);
+                    writer_claims["roles"] = serde_json::json!(["operator", "admin", "mail-operator"]);
                     let writer = format!(
                         "Bearer {}",
-                        hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "mail-operator"}))
+                        hs256_token(b"mail-rbac-jwt", &writer_claims)
                     );
+                    let writer_cookie = mail_rbac_login_cookie(&state, "Bearer mail-rbac-static").await;
+                    let jwt_cookie = mail_rbac_login_cookie(&state, &writer).await;
+                    let operator = "Bearer mail-rbac-private-operator-credential";
+                    let operator_cookie = mail_rbac_login_cookie(&state, operator).await;
+                    for headers in [vec![("Authorization", operator)], vec![("Cookie", operator_cookie.as_str())]] {
+                        let mut request = make_request(Http1Method::Post, "/mcp/", &headers);
+                        request.body = serde_json::to_vec(&JsonRpcRequest::new("initialize", None, 1_i64)).unwrap();
+                        assert_eq!(state.handle(request).await.status, 401, "operator authority never authenticates MCP");
+                    }
                     let overseer_body = r#"{"intent":"human_overseer_send","recipients":["BlueLake"],"subject":"RBAC","body_md":"Test","reason":"Regression"}"#;
                     for (uri, body) in [
                         ("/mail/p/inbox/BlueLake/mark-read", r#"{"message_ids":[1]}"#),
@@ -30001,9 +31110,21 @@ first body
                         ("/mail/p/overseer/send", overseer_body),
                         ("/mail/api/projects/1/siblings/2", r#"{"action":"confirm"}"#),
                     ] {
-                        let resp = state.handle(mail_rbac_post(uri, Some(&reader), body)).await;
-                        assert_eq!(resp.status, 403, "reader must not mutate {uri}");
-                        assert_eq!(snapshot(&cx, &pool).await, before, "denied route {uri}");
+                        for auth in [reader.as_str(), writer.as_str(), "Bearer mail-rbac-static"] {
+                            let resp = state.handle(mail_rbac_post(uri, Some(auth), body)).await;
+                            assert_eq!(resp.status, 403, "agent credentials must not mutate {uri}");
+                            if auth != reader.as_str() {
+                                assert!(String::from_utf8_lossy(&resp.body).to_ascii_lowercase().contains("operator"));
+                            }
+                            assert_eq!(snapshot(&cx, &pool).await, before, "denied route {uri}");
+                        }
+                        for cookie in [&writer_cookie, &jwt_cookie] {
+                            let mut request = mail_rbac_post(uri, None, body);
+                            request.headers.push(("Cookie".to_string(), cookie.clone()));
+                            let resp = state.handle(request).await;
+                            assert_eq!(resp.status, 403, "agent cookies must not mutate {uri}");
+                            assert_eq!(snapshot(&cx, &pool).await, before, "denied cookie route {uri}");
+                        }
                     }
                     assert_eq!(
                         std::fs::read_dir(&storage_root).expect("archive directory").count(),
@@ -30020,38 +31141,62 @@ first body
                     assert_eq!(state.handle(get).await.status, 200, "reader GET stays available");
                     assert_eq!(snapshot(&cx, &pool).await, before);
 
-                    // Exercise the actual write handler for all three accepted
-                    // credentials, including browser-only query authentication.
+                    // Only operator credentials authorize writes; a legacy query string
+                    // is ignored even when its accompanying header is valid.
                     for (uri, auth, id) in [
-                        ("/mail/p/inbox/BlueLake/mark-read", Some(writer.as_str()), 1),
-                        ("/mail/p/inbox/BlueLake/mark-read", Some("Bearer mail-rbac-static"), 2),
-                        ("/mail/p/inbox/BlueLake/mark-read?token=mail-rbac-static", None, 3),
+                        ("/mail/p/inbox/BlueLake/mark-read", Some(operator), 1),
+                        ("/mail/p/inbox/BlueLake/mark-read", None, 2),
+                        ("/mail/p/inbox/BlueLake/mark-read?token=mail-rbac-static", Some(operator), 3),
                     ] {
                         let body = format!(r#"{{"message_ids":[{id}]}}"#);
-                        let resp = state.handle(mail_rbac_post(uri, auth, &body)).await;
+                        let mut request = mail_rbac_post(uri, auth, &body);
+                        if auth.is_none() {
+                            request.headers.push(("Cookie".into(), operator_cookie.clone()));
+                        }
+                        let resp = state.handle(request).await;
                         assert_eq!(resp.status, 200, "authorized route {uri}: {:?}", resp.body);
                         assert_eq!(snapshot(&cx, &pool).await.2, id);
                     }
-                    let sent = state.handle(mail_rbac_post(
+                    let spoofed = state.handle(mail_rbac_post(
                         "/mail/p/overseer/send?token=mail-rbac-static",
                         Some(&reader),
                         overseer_body,
                     )).await;
-                    assert_eq!(sent.status, 200, "browser static token retains writer authority");
+                    assert_eq!(spoofed.status, 403, "query token must not elevate a reader");
+                    assert_eq!(snapshot(&cx, &pool).await, (3, 2, 3, 3, "suggested".to_string()));
+                    let sent = state.handle(mail_rbac_post(
+                        "/mail/p/overseer/send",
+                        Some(operator),
+                        overseer_body,
+                    )).await;
+                    assert_eq!(sent.status, 200, "separate operator credential has authority");
                     assert_eq!(snapshot(&cx, &pool).await, (4, 3, 3, 4, "suggested".to_string()));
                     let sibling = state.handle(mail_rbac_post(
                         "/mail/api/projects/1/siblings/2",
-                        Some("Bearer mail-rbac-static"),
+                        Some(operator),
                         r#"{"action":"confirm"}"#,
                     )).await;
                     assert_eq!(sibling.status, 200);
-                    let all_read = state.handle(mail_rbac_post(
+                    let mut all_read = mail_rbac_post(
                         "/mail/p/inbox/BlueLake/mark-all-read",
-                        Some(&writer),
+                        None,
                         "{}",
-                    )).await;
+                    );
+                    all_read.headers.push(("Cookie".into(), operator_cookie.clone()));
+                    let all_read = state.handle(all_read).await;
                     assert_eq!(all_read.status, 200);
                     assert_eq!(snapshot(&cx, &pool).await, (4, 3, 4, 4, "confirmed".to_string()));
+                    let mut intervention = mail_rbac_post("/mail/p/overseer/send", None, overseer_body);
+                    intervention.headers.push(("Cookie".into(), operator_cookie.clone()));
+                    let sent = state.handle(intervention).await;
+                    assert_eq!(sent.status, 200, "operator cookie can send a HumanOverseer intervention");
+                    let sent: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+                    assert_eq!(sent["audit"]["actor"], "HumanOverseer");
+                    let id = sent["message_id"].as_i64().unwrap();
+                    let mut read = mail_rbac_post("/mail/p/inbox/BlueLake/mark-read", None, &format!(r#"{{"message_ids":[{id}]}}"#));
+                    read.headers.push(("Cookie".into(), operator_cookie));
+                    assert_eq!(state.handle(read).await.status, 200);
+                    assert_eq!(snapshot(&cx, &pool).await, (5, 3, 5, 5, "confirmed".to_string()));
                 });
             },
         );
@@ -30065,27 +31210,25 @@ first body
             let uri = "/mail/p/overseer/send";
             let reader = format!(
                 "Bearer {}",
-                hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "reader"}))
+                hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("reader", "reader"))
             );
             let writer = format!(
                 "Bearer {}",
                 hs256_token(
                     b"mail-rbac-jwt",
-                    &serde_json::json!({"role": "mail-operator"})
+                    &scoped_jwt_claims("writer", "mail-operator")
                 )
             );
-            let expired = format!(
-                "Bearer {}",
-                hs256_token(
-                    b"mail-rbac-jwt",
-                    &serde_json::json!({"role": "mail-operator", "exp": 1})
-                )
-            );
+            let mut expired_claims = scoped_jwt_claims("writer", "mail-operator");
+            let now = chrono::Utc::now().timestamp();
+            expired_claims["iat"] = serde_json::json!(now - 300);
+            expired_claims["exp"] = serde_json::json!(now - 1);
+            let expired = format!("Bearer {}", hs256_token(b"mail-rbac-jwt", &expired_claims));
             let wrong_secret = format!(
                 "Bearer {}",
                 hs256_token(
                     b"other-secret",
-                    &serde_json::json!({"role": "mail-operator"})
+                    &scoped_jwt_claims("writer", "mail-operator")
                 )
             );
 
@@ -30133,8 +31276,7 @@ first body
             let payload: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
             assert_eq!(payload["detail"], "cross-origin request rejected");
 
-            // Query tokens authenticate the browser only. A valid reader JWT
-            // must not gain writer privileges by adding the same token to MCP.
+            // URL credentials never elevate an authenticated reader.
             let mut mcp = mail_rbac_post("/api?token=mail-rbac-static", Some(&reader), "");
             mcp.body = serde_json::to_vec(&JsonRpcRequest::new(
                 "tools/call",
@@ -30161,25 +31303,30 @@ first body
             });
             assert_eq!(
                 block_on(disabled.handle(mail_rbac_post(uri, Some(&reader), "not json"))).status,
-                400
+                403
             );
             assert_eq!(
                 block_on(disabled.handle(mail_rbac_post(uri, Some(&expired), "not json"))).status,
                 401
             );
 
-            let static_only = build_state(mcp_agent_mail_core::Config {
+            let static_only = build_ready_health_state(mcp_agent_mail_core::Config {
                 http_jwt_enabled: false,
                 ..config.clone()
             });
-            for (path, auth) in [
-                (uri, Some("Bearer mail-rbac-static")),
-                ("/mail/p/overseer/send?token=mail-rbac-static", None),
+            for (path, auth, status) in [
+                (uri, Some("Bearer mail-rbac-static"), 403),
+                (
+                    uri,
+                    Some("Bearer mail-rbac-private-operator-credential"),
+                    400,
+                ),
+                ("/mail/p/overseer/send?token=mail-rbac-static", None, 401),
             ] {
                 assert_eq!(
                     block_on(static_only.handle(mail_rbac_post(path, auth, "not json"))).status,
-                    400,
-                    "static credentials retain writer roles with JWT disabled"
+                    status,
+                    "static header credentials retain writer roles; URL credentials never authenticate"
                 );
             }
 
@@ -30192,8 +31339,8 @@ first body
                 req.peer_addr = Some(SocketAddr::from(([127, 0, 0, 1], 1234)));
                 assert_eq!(
                     block_on(local.handle(req)).status,
-                    400,
-                    "explicit local bypass remains complete"
+                    401,
+                    "legacy local bypass never authenticates missing or malformed credentials"
                 );
             }
             let mut forwarded = mail_rbac_post(uri, Some(&reader), "not json");
@@ -30216,13 +31363,13 @@ first body
             loopback.peer_addr = Some(SocketAddr::from(([127, 0, 0, 1], 1234)));
             assert_eq!(
                 block_on(no_auth.handle(loopback)).status,
-                400,
-                "direct no-auth loopback keeps writer access"
+                401,
+                "direct loopback access requires credentials"
             );
             assert_eq!(
                 block_on(no_auth.handle(mail_rbac_post(uri, None, "not json"))).status,
-                403,
-                "remote no-auth clients keep the default reader role"
+                401,
+                "remote no-auth clients receive no role"
             );
         });
     }
@@ -30267,7 +31414,7 @@ first body
     }
 
     #[test]
-    fn bearer_auth_localhost_bypass_applies_and_forwarded_headers_disable_it() {
+    fn bearer_auth_rejects_localhost_bypass_with_or_without_forwarded_headers() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("secret".to_string()),
             http_allow_localhost_unauthenticated: true,
@@ -30276,10 +31423,10 @@ first body
         let state = build_state(config);
         let local = SocketAddr::from(([127, 0, 0, 1], 1234));
 
-        // Localhost without forwarded headers bypasses bearer auth.
+        // A loopback peer never substitutes for a credential.
         let req_local = make_request_with_peer_addr(Http1Method::Get, "/api/", &[], Some(local));
         let resp_local = block_on(state.handle(req_local));
-        assert_eq!(resp_local.status, 405);
+        assert_eq!(resp_local.status, 401);
 
         // Forwarded headers disable bypass; missing auth must be 401.
         let req_forwarded = make_request_with_peer_addr(
@@ -30340,7 +31487,7 @@ first body
     }
 
     #[test]
-    fn localhost_bypass_requires_local_peer_and_no_forwarded_headers() {
+    fn localhost_authentication_requires_credentials_for_all_peer_shapes() {
         let config = mcp_agent_mail_core::Config {
             http_allow_localhost_unauthenticated: true,
             ..Default::default()
@@ -30355,7 +31502,7 @@ first body
             &[],
             Some(local_peer),
         );
-        assert!(state.allow_local_unauthenticated(&req));
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
 
         let req_forwarded = make_request_with_peer_addr(
             Http1Method::Get,
@@ -30363,7 +31510,12 @@ first body
             &[("X-Forwarded-For", "1.2.3.4")],
             Some(local_peer),
         );
-        assert!(!state.allow_local_unauthenticated(&req_forwarded));
+        assert_eq!(
+            block_on(state.check_bearer_auth(&req_forwarded))
+                .unwrap()
+                .status,
+            401
+        );
 
         let req_host_header = make_request_with_peer_addr(
             Http1Method::Get,
@@ -30371,7 +31523,12 @@ first body
             &[("Host", "localhost")],
             Some(non_local_peer),
         );
-        assert!(!state.allow_local_unauthenticated(&req_host_header));
+        assert_eq!(
+            block_on(state.check_bearer_auth(&req_host_header))
+                .unwrap()
+                .status,
+            401
+        );
     }
 
     #[test]
@@ -30394,10 +31551,7 @@ first body
         let state = build_state(config);
         let ipv6_loopback: SocketAddr = "[::1]:9000".parse().expect("ipv6 loopback");
         let req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(ipv6_loopback));
-        assert!(
-            state.allow_local_unauthenticated(&req),
-            "::1 must be recognized as localhost"
-        );
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
     }
 
     #[test]
@@ -30409,10 +31563,7 @@ first body
         let state = build_state(config);
         let local = SocketAddr::from(([127, 0, 0, 1], 1234));
         let req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(local));
-        assert!(
-            !state.allow_local_unauthenticated(&req),
-            "when config disabled, localhost must not bypass"
-        );
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
     }
 
     #[test]
@@ -30423,16 +31574,13 @@ first body
         };
         let state = build_state(config);
         let req = make_request(Http1Method::Post, "/api", &[]);
-        assert!(
-            !state.allow_local_unauthenticated(&req),
-            "missing peer_addr must not bypass"
-        );
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
     }
 
     // ── Base path Authorization injection (br-1bm.4.4) ────────────────────
 
     #[test]
-    fn base_passthrough_injects_authorization_for_localhost_only_on_base_no_slash() {
+    fn base_passthrough_never_synthesizes_localhost_authorization() {
         let config = mcp_agent_mail_core::Config {
             http_path: "/api/".to_string(),
             http_bearer_token: Some("secret".to_string()),
@@ -30444,33 +31592,12 @@ first body
 
         let local = SocketAddr::from(([127, 0, 0, 1], 1234));
 
-        // Base without slash: inject Authorization when missing.
-        let mut req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(local));
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &config,
-            &mut req,
-            "/api",
-            &base_no_slash,
-        );
-        assert_eq!(
-            header_value(&req, "authorization"),
-            Some("Bearer secret"),
-            "localhost base passthrough should synthesize Authorization"
-        );
-
-        // Base with trailing slash: do not inject (legacy injection is only on base_no_slash).
-        let mut req_slash =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(local));
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &config,
-            &mut req_slash,
-            "/api/",
-            &base_no_slash,
-        );
-        assert!(
-            header_value(&req_slash, "authorization").is_none(),
-            "base_with_slash should not synthesize Authorization"
-        );
+        let state = build_state(config);
+        for path in ["/api", "/api/"] {
+            let req = make_request_with_peer_addr(Http1Method::Post, path, &[], Some(local));
+            assert!(header_value(&req, "authorization").is_none());
+            assert_eq!(block_on(state.handle(req)).status, 401);
+        }
     }
 
     #[test]
@@ -30481,17 +31608,11 @@ first body
             http_allow_localhost_unauthenticated: true,
             ..Default::default()
         };
-        let base_no_slash = normalize_base_path(&config.http_path);
         let non_local = SocketAddr::from(([10, 0, 0, 1], 1234));
-
-        let mut req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(non_local));
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &config,
-            &mut req,
-            "/api",
-            &base_no_slash,
-        );
+        let state = build_state(config);
+        let req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(non_local));
         assert!(header_value(&req, "authorization").is_none());
+        assert_eq!(block_on(state.handle(req)).status, 401);
     }
 
     // ── Stateless dispatch tests (br-1bm.4.5) ────────────────────────────
@@ -30581,29 +31702,49 @@ first body
 
     #[test]
     fn dispatch_request_contact_preserves_contact_parameter_names() {
-        with_serialized_tool_dispatch_env(&[("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "0")], |_| {
-            // Use the real checkout as the project; the helper still isolates
-            // every mailbox/archive write, with ephemeral-root protection on.
-            let project_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .expect("workspace root")
-                .canonicalize()
-                .expect("existing project root");
+        // A private project under the checkout remains outside system temp
+        // roots, so ephemeral-root protection stays enabled for this fixture.
+        let fixture_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join(".slop/server-contact-fixtures");
+        std::fs::create_dir_all(&fixture_root).expect("private fixture parent");
+        let project_dir = tempfile::Builder::new()
+            .prefix("contact-project-")
+            .tempdir_in(&fixture_root)
+            .expect("private contact project");
+        let project_root = project_dir
+            .path()
+            .canonicalize()
+            .expect("existing project root");
+        let project_key = project_root
+            .to_str()
+            .expect("project root UTF-8")
+            .to_string();
+        let overrides = [
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "0"),
+            ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
+        ];
+        let exercise = |_| {
             assert!(project_root.is_dir());
             assert!(!mcp_agent_mail_core::ephemeral::path_has_ephemeral_root(
                 &project_root
             ));
-            let project_key = project_root
-                .to_str()
-                .expect("project root UTF-8")
-                .to_string();
             assert!(!mcp_agent_mail_core::ephemeral::is_ephemeral_project_path(
                 &project_key
             ));
             assert!(!mcp_agent_mail_core::ephemeral::ephemeral_project_roots_allowed());
             let config = mcp_agent_mail_core::Config::from_env();
             let state = build_state(config);
+            // Reuse the actual session bag populated by registration. Each
+            // dispatch still receives its normal fresh request Cx and cancel.
+            let session = SessionState::new();
+            let dispatch = |request| {
+                let cx = state.request_cx()?;
+                let cancel = DispatchCancel::new();
+                state.dispatch_inner_with_cx(request, Some(session.clone()), &cx, &cancel)
+            };
 
             let ensure_project = state.dispatch_inner(JsonRpcRequest::new(
                 "tools/call",
@@ -30622,7 +31763,7 @@ first body
                 "ensure_project should succeed before contact flow: {ensure_project:?}"
             );
 
-            let register_sender = state.dispatch_inner(JsonRpcRequest::new(
+            let register_sender = dispatch(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "register_agent",
@@ -30643,7 +31784,7 @@ first body
                 "sender registration should succeed: {register_sender:?}"
             );
 
-            let register_recipient = state.dispatch_inner(JsonRpcRequest::new(
+            let register_recipient = dispatch(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "register_agent",
@@ -30664,7 +31805,7 @@ first body
                 "recipient registration should succeed: {register_recipient:?}"
             );
 
-            let request_contact = state.dispatch_inner(JsonRpcRequest::new(
+            let request_contact = dispatch(JsonRpcRequest::new(
                 "tools/call",
                 Some(serde_json::json!({
                     "name": "request_contact",
@@ -30683,15 +31824,19 @@ first body
                     .is_ok_and(|result| result["isError"] != true),
                 "request_contact should accept documented from_agent/to_agent fields unchanged: {request_contact:?}"
             );
-        });
+        };
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("owned contact dispatch runtime");
+        runtime.block_on(async { with_serialized_tool_dispatch_env(&overrides, exercise) });
     }
 
     #[test]
     fn http_post_roundtrip_returns_json_rpc_response() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -30731,13 +31876,12 @@ first body
                 ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
             ],
             |project_key| {
-                // Sessions, not HTTP auth, are under test (GH#349): without
-                // these the first tools/call got RBAC's 403 (no loopback peer),
-                // or initialize got 401 from a host's user-level config.env
-                // bearer token, and the session code never ran.
+                // Authenticate every request so the real HTTP role and session
+                // gates remain in the path under test.
                 let mut state = build_state(mcp_agent_mail_core::Config {
-                    http_rbac_enabled: false,
-                    http_bearer_token: None,
+                    http_rbac_enabled: true,
+                    http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
+                    http_rbac_writer_roles: vec!["writer".to_string()],
                     http_jwt_enabled: false,
                     ..mcp_agent_mail_core::Config::from_env()
                 });
@@ -30747,9 +31891,13 @@ first body
                     .expect("admit the state probe");
                 let post =
                     |method: &str, params: serde_json::Value, id: i64, session: Option<&str>| {
-                        let headers: Vec<(&str, &str)> = session
-                            .map(|session| vec![("Mcp-Session-Id", session)])
-                            .unwrap_or_default();
+                        let mut headers = vec![(
+                            "Authorization",
+                            "Bearer http-session-test-authentication-secret",
+                        )];
+                        if let Some(session) = session {
+                            headers.push(("Mcp-Session-Id", session));
+                        }
                         let mut req = make_request(Http1Method::Post, "/api", &headers);
                         req.body =
                             serde_json::to_vec(&JsonRpcRequest::new(method, Some(params), id))
@@ -30828,14 +31976,27 @@ first body
                     tool("create_agent_identity", identity.clone(), 3, Some(&session));
                 assert!(!failed, "{alice}");
                 let alice = alice["name"].as_str().expect("alice").to_string();
-                let (failed, bob) = tool("create_agent_identity", identity, 4, None);
+                let bob_init = post(
+                    "initialize",
+                    serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "bob-session-test", "version": "1"},
+                    }),
+                    13,
+                    None,
+                );
+                assert_eq!(bob_init.status, 200);
+                let bob_session = response_header(&bob_init, "mcp-session-id")
+                    .expect("Bob initializes a separate owned session");
+                let (failed, bob) = tool("create_agent_identity", identity, 4, Some(bob_session));
                 assert!(!failed, "{bob}");
                 let bob = bob["name"].as_str().expect("bob").to_string();
                 let (failed, policy) = tool(
                     "set_contact_policy",
                     serde_json::json!({"project_key": project_key, "agent_name": bob, "policy": "open"}),
                     5,
-                    None,
+                    Some(bob_session),
                 );
                 assert!(!failed, "{policy}");
 
@@ -30872,7 +32033,13 @@ first body
                 let mut end = make_request(
                     Http1Method::Delete,
                     "/api",
-                    &[("Mcp-Session-Id", session.as_str())],
+                    &[
+                        (
+                            "Authorization",
+                            "Bearer http-session-test-authentication-secret",
+                        ),
+                        ("Mcp-Session-Id", session.as_str()),
+                    ],
                 );
                 end.body = Vec::new();
                 assert_eq!(block_on(state.handle(end)).status, 204);
@@ -30916,9 +32083,12 @@ first body
         for scenario in ["unknown", "expired", "evicted", "principal", "restart"] {
             let mut state = build_state(mcp_agent_mail_core::Config {
                 messaging_session_identity: true,
-                http_rbac_enabled: false,
-                http_bearer_token: None,
-                http_jwt_enabled: false,
+                http_rbac_enabled: true,
+                http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
+                http_jwt_enabled: true,
+                http_jwt_secret: Some("http-session-test-jwt-signing-secret".to_string()),
+                http_jwt_issuer: Some("issuer".to_string()),
+                http_jwt_audience: Some("mailbox".to_string()),
                 http_cors_origins: vec!["https://client.example".to_string()],
                 ..Default::default()
             });
@@ -30928,7 +32098,8 @@ first body
                 Duration::from_secs(60)
             };
             state.http_sessions = http_sessions::HttpSessionRegistry::with_limits(1, ttl);
-            let principal = http_sessions::principal_digest(None);
+            let authorization = "Bearer http-session-test-authentication-secret";
+            let principal = http_sessions::principal_digest(Some(authorization));
             let (id, _) = state.http_sessions.create(principal).expect("session");
             if scenario == "evicted" {
                 state.http_sessions.create(principal).expect("new session");
@@ -30940,13 +32111,25 @@ first body
             } else {
                 &id
             };
-            let mut headers = vec![
+            let different_authorization = format!(
+                "Bearer {}",
+                hs256_token(
+                    b"http-session-test-jwt-signing-secret",
+                    &scoped_jwt_claims("other-client", "writer"),
+                )
+            );
+            let headers = vec![
+                (
+                    "Authorization",
+                    if scenario == "principal" {
+                        different_authorization.as_str()
+                    } else {
+                        authorization
+                    },
+                ),
                 ("Mcp-Session-Id", supplied_id),
                 ("Origin", "https://client.example"),
             ];
-            if scenario == "principal" {
-                headers.push(("Authorization", "Bearer different-principal"));
-            }
             let mut req = make_request(Http1Method::Post, "/api", &headers);
             req.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
                 .expect("serialize request");
@@ -30966,7 +32149,11 @@ first body
                 "client must be told to initialize again: {scenario}: {body}"
             );
 
-            let mut stateless = make_request(Http1Method::Post, "/api", &[]);
+            let mut stateless = make_request(
+                Http1Method::Post,
+                "/api",
+                &[("Authorization", authorization)],
+            );
             stateless.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 2_i64))
                 .expect("serialize stateless request");
             assert_eq!(block_on(state.handle(stateless)).status, 200, "{scenario}");
@@ -30977,20 +32164,22 @@ first body
     fn opt_in_http_sessions_publish_only_successful_initialization() {
         let mut state = build_state(mcp_agent_mail_core::Config {
             messaging_session_identity: true,
-            http_rbac_enabled: false,
-            http_bearer_token: None,
+            http_rbac_enabled: true,
+            http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
             http_jwt_enabled: false,
             ..Default::default()
         });
         state.http_sessions =
             http_sessions::HttpSessionRegistry::with_limits(1, Duration::from_secs(60));
-        let principal = http_sessions::principal_digest(None);
+        let authorization = "Bearer http-session-test-authentication-secret";
+        let principal = http_sessions::principal_digest(Some(authorization));
         let (original, original_state) = state.http_sessions.create(principal).expect("session");
         original_state.set("preserved", 7_i64);
         let post = |request: &JsonRpcRequest, session: Option<&str>| {
-            let headers: Vec<(&str, &str)> = session
-                .map(|id| vec![("Mcp-Session-Id", id)])
-                .unwrap_or_default();
+            let mut headers = vec![("Authorization", authorization)];
+            if let Some(id) = session {
+                headers.push(("Mcp-Session-Id", id));
+            }
             let mut req = make_request(Http1Method::Post, "/api", &headers);
             req.body = serde_json::to_vec(request).expect("serialize request");
             block_on(state.handle(req))
@@ -31041,12 +32230,22 @@ first body
     fn disabled_http_sessions_keep_stateless_header_behavior() {
         let state = build_state(mcp_agent_mail_core::Config {
             messaging_session_identity: false,
-            http_rbac_enabled: false,
-            http_bearer_token: None,
+            http_rbac_enabled: true,
+            http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
             http_jwt_enabled: false,
             ..Default::default()
         });
-        let mut req = make_request(Http1Method::Post, "/api", &[("Mcp-Session-Id", "ignored")]);
+        let mut req = make_request(
+            Http1Method::Post,
+            "/api",
+            &[
+                (
+                    "Authorization",
+                    "Bearer http-session-test-authentication-secret",
+                ),
+                ("Mcp-Session-Id", "ignored"),
+            ],
+        );
         req.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
             .expect("serialize request");
         let resp = block_on(state.handle(req));
@@ -31054,12 +32253,32 @@ first body
         assert_eq!(response_header(&resp, "mcp-session-id"), None);
     }
 
+    fn authenticated_routing_config() -> mcp_agent_mail_core::Config {
+        mcp_agent_mail_core::Config {
+            http_bearer_token: Some("http-routing-test-authentication-secret".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn authenticated_routing_request(
+        method: Http1Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> Http1Request {
+        let mut authenticated = vec![(
+            "Authorization",
+            "Bearer http-routing-test-authentication-secret",
+        )];
+        authenticated.extend_from_slice(headers);
+        make_request(method, uri, &authenticated)
+    }
+
     #[test]
     fn http_post_roundtrip_accepts_mcp_alias_when_base_is_api() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/mcp", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/mcp", &[]);
         let json_rpc = JsonRpcRequest::new("tools/list", None, 11_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31081,11 +32300,11 @@ first body
     fn http_post_roundtrip_accepts_api_alias_when_base_is_mcp() {
         let config = mcp_agent_mail_core::Config {
             http_path: "/mcp/".to_string(),
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::new("tools/list", None, 12_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31125,21 +32344,22 @@ first body
             }
         }
 
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
         let body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
-        let mut req_base = make_request(Http1Method::Post, "/api", &[]);
+        let mut req_base = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         req_base.body = body.clone();
         let resp_base = block_on(state.handle(req_base));
 
-        let mut req_slash = make_request(Http1Method::Post, "/api/", &[]);
+        let mut req_slash = authenticated_routing_request(Http1Method::Post, "/api/", &[]);
         req_slash.body = body;
         let resp_slash = block_on(state.handle(req_slash));
 
         assert_eq!(resp_base.status, resp_slash.status);
+        assert_eq!(resp_base.status, 200, "both aliases must reach dispatch");
         let mut base_body: serde_json::Value =
             serde_json::from_slice(&resp_base.body).expect("parse /api JSON body");
         let mut slash_body: serde_json::Value =
@@ -31154,10 +32374,10 @@ first body
 
     #[test]
     fn http_post_notification_returns_accepted_with_empty_body() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::notification("notifications/initialized", None);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31176,11 +32396,11 @@ first body
 
     #[test]
     fn http_post_bad_jsonrpc_shape_returns_bad_request_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         // Missing required "method" field => malformed JSON-RPC request shape.
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         req.body = br#"{"jsonrpc":"2.0","id":1,"params":{}}"#.to_vec();
 
         let resp = block_on(state.handle(req));
@@ -31201,10 +32421,10 @@ first body
 
     #[test]
     fn http_post_unknown_jsonrpc_method_returns_method_not_found() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let json_rpc = JsonRpcRequest::new("wrong/method", None, 73_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31228,10 +32448,10 @@ first body
         // `#[serde(deny_unknown_fields)]` (FND-01): unknown top-level
         // members are now a protocol violation rather than being silently
         // ignored. This test pins the strict behavior end-to-end.
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         let payload = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 91,
@@ -31251,10 +32471,14 @@ first body
 
     #[test]
     fn http_post_invalid_content_type_returns_bad_request_transport_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(Http1Method::Post, "/api", &[("Content-Type", "text/plain")]);
+        let mut req = authenticated_routing_request(
+            Http1Method::Post,
+            "/api",
+            &[("Content-Type", "text/plain")],
+        );
         let json_rpc = JsonRpcRequest::new("tools/list", None, 101_i64);
         req.body = serde_json::to_vec(&json_rpc).expect("serialize json-rpc");
 
@@ -31276,10 +32500,10 @@ first body
 
     #[test]
     fn http_post_empty_application_json_body_returns_bad_request_transport_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/api",
             &[("Content-Type", "application/json")],
@@ -31298,13 +32522,10 @@ first body
 
     #[test]
     fn http_tools_call_param_decode_error_preserves_read_health() {
-        let config = mcp_agent_mail_core::Config {
-            http_rbac_enabled: false,
-            ..Default::default()
-        };
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut read_before = make_request(Http1Method::Post, "/api", &[]);
+        let mut read_before = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         read_before.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 701_i64))
             .expect("serialize tools/list request");
         let read_before_resp = block_on(state.handle(read_before));
@@ -31320,7 +32541,7 @@ first body
             "baseline read path should work before decode failure: {read_before_body}"
         );
 
-        let mut malformed_call = make_request(Http1Method::Post, "/api", &[]);
+        let mut malformed_call = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         malformed_call.body = serde_json::to_vec(&serde_json::json!({
             "jsonrpc": "2.0",
             "id": 702,
@@ -31363,7 +32584,7 @@ first body
             "decode failure must not be mislabeled as database trouble: {malformed_body}"
         );
 
-        let mut read_after = make_request(Http1Method::Post, "/api", &[]);
+        let mut read_after = authenticated_routing_request(Http1Method::Post, "/api", &[]);
         read_after.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 703_i64))
             .expect("serialize post-failure tools/list request");
         let read_after_resp = block_on(state.handle(read_after));
@@ -31382,10 +32603,10 @@ first body
 
     #[test]
     fn http_post_oversized_body_returns_bad_request_transport_error() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let mut req = make_request(
+        let mut req = authenticated_routing_request(
             Http1Method::Post,
             "/api",
             &[("Content-Type", "application/json")],
@@ -31406,9 +32627,9 @@ first body
 
     #[test]
     fn http_get_api_returns_method_not_allowed() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/api", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/api", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 405);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
@@ -31417,9 +32638,9 @@ first body
 
     #[test]
     fn http_put_api_returns_method_not_allowed() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Put, "/api", &[]);
+        let req = authenticated_routing_request(Http1Method::Put, "/api", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 405);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
@@ -31427,14 +32648,15 @@ first body
     }
 
     #[test]
-    fn http_delete_api_returns_method_not_allowed() {
-        let config = mcp_agent_mail_core::Config::default();
+    fn http_delete_api_without_session_returns_not_found() {
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Delete, "/api", &[]);
+        let req = authenticated_routing_request(Http1Method::Delete, "/api", &[]);
         let resp = block_on(state.handle(req));
-        assert_eq!(resp.status, 405);
+        assert_eq!(resp.status, 404);
+        assert!(response_header(&resp, "mcp-session-id").is_none());
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
-        assert_eq!(body["detail"], "Method Not Allowed");
+        assert_eq!(body["detail"], "Not Found");
     }
 
     #[test]
@@ -31443,19 +32665,18 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let mut req1 = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(peer));
+        let mut req1 = authenticated_rate_limit_request(Some(peer));
         req1.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
             .expect("serialize json-rpc");
         let resp1 = block_on(state.handle(req1));
         assert_eq!(resp1.status, 200);
 
-        let mut req2 = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(peer));
+        let mut req2 = authenticated_rate_limit_request(Some(peer));
         req2.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 2_i64))
             .expect("serialize json-rpc");
         let resp2 = block_on(state.handle(req2));
@@ -31471,13 +32692,11 @@ first body
     #[test]
     fn unauthenticated_requests_do_not_consume_rate_limit_bucket() {
         let config = mcp_agent_mail_core::Config {
-            http_bearer_token: Some("secret".to_string()),
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -31493,7 +32712,10 @@ first body
         let mut auth_ok = make_request_with_peer_addr(
             Http1Method::Post,
             "/api",
-            &[("Authorization", "Bearer secret")],
+            &[(
+                "Authorization",
+                "Bearer rate-limit-test-authentication-secret",
+            )],
             Some(peer),
         );
         auth_ok.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 11_i64))
@@ -31505,7 +32727,10 @@ first body
         let mut auth_limited = make_request_with_peer_addr(
             Http1Method::Post,
             "/api",
-            &[("Authorization", "Bearer secret")],
+            &[(
+                "Authorization",
+                "Bearer rate-limit-test-authentication-secret",
+            )],
             Some(peer),
         );
         auth_limited.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 12_i64))
@@ -31520,11 +32745,11 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -31570,11 +32795,9 @@ first body
     }
 
     #[test]
-    fn fresh_loopback_no_auth_server_does_not_forbid_send_message() {
-        // This is the config produced by a fresh `am serve-http`: the default
-        // listener is loopback and neither bearer nor JWT auth is configured.
-        // The request still exercises the actual HTTP JSON-RPC RBAC path rather
-        // than calling the role helper directly.
+    fn loopback_no_auth_server_rejects_send_message() {
+        // Even directly constructed invalid startup state must fail closed at
+        // the HTTP boundary, including requests from an actual loopback peer.
         let config = mcp_agent_mail_core::Config::default();
         assert_eq!(config.http_host, "127.0.0.1");
         assert!(config.http_bearer_token.is_none());
@@ -31595,17 +32818,11 @@ first body
         .expect("serialize json-rpc");
 
         let resp = block_on(state.handle(req));
-        assert_eq!(resp.status, 200, "request should reach tool dispatch");
-        let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
-        assert_ne!(
-            body["error"]["code"],
-            serde_json::json!(i32::from(McpErrorCode::ResourceForbidden)),
-            "fresh loopback no-auth serve-http must not reject send_message as reader-only: {body}"
-        );
+        assert_eq!(resp.status, 401);
     }
 
     #[test]
-    fn fresh_non_loopback_no_auth_server_keeps_send_message_reader_restricted() {
+    fn non_loopback_no_auth_server_rejects_send_message() {
         let config = mcp_agent_mail_core::Config {
             http_host: "0.0.0.0".to_string(),
             ..Default::default()
@@ -31626,13 +32843,10 @@ first body
         .expect("serialize json-rpc");
 
         let resp = block_on(state.handle(req));
-        assert_rbac_denied_response(&resp, serde_json::json!(35), "reader", "send_message");
+        assert_eq!(resp.status, 401);
     }
 
-    /// GH#231 fail-open regression: a loopback-BOUND backend behind a reverse
-    /// proxy receives remote traffic on 127.0.0.1. Forwarded headers must keep
-    /// the restrictive default role — the unauthenticated writer grant is for
-    /// direct local callers only.
+    /// Forwarded headers must never grant credentials to a loopback peer.
     #[test]
     fn loopback_bind_with_forwarded_header_keeps_send_message_forbidden() {
         let config = mcp_agent_mail_core::Config::default();
@@ -31659,15 +32873,13 @@ first body
 
             let resp = block_on(state.handle(req));
             assert_eq!(
-                resp.status, 403,
-                "forwarded header {header} must keep the reader default"
+                resp.status, 401,
+                "forwarded header {header} must not authenticate the request"
             );
         }
     }
 
-    /// GH#231 fail-open regression: a non-loopback PEER on a loopback bind
-    /// (misconfigured forwarding, container networking) must not receive the
-    /// unauthenticated writer grant.
+    /// A non-loopback peer must authenticate even on a loopback listener.
     #[test]
     fn loopback_bind_with_non_local_peer_keeps_send_message_forbidden() {
         let config = mcp_agent_mail_core::Config::default();
@@ -31687,7 +32899,7 @@ first body
         .expect("serialize json-rpc");
 
         let resp = block_on(state.handle(req));
-        assert_rbac_denied_response(&resp, serde_json::json!(37), "reader", "send_message");
+        assert_eq!(resp.status, 401);
     }
 
     #[test]
@@ -31697,7 +32909,7 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
@@ -31708,11 +32920,9 @@ first body
                 .as_secs(),
         )
         .expect("timestamp fits i64");
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "exp": now - 1
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iat"] = serde_json::json!(now - 300);
+        claims["exp"] = serde_json::json!(now - 1);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -31767,7 +32977,7 @@ first body
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -31785,7 +32995,7 @@ first body
         assert_eq!(invalid_resp.status, 401);
 
         // First valid JWT request should still pass.
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
         let mut valid_first = make_request_with_peer_addr(
@@ -31822,16 +33032,16 @@ first body
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let reader_claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let reader_claims = scoped_jwt_claims("user-123", "reader");
         let reader_token = hs256_token(b"secret", &reader_claims);
         let reader_auth = format!("Bearer {reader_token}");
 
-        let writer_claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let writer_claims = scoped_jwt_claims("user-123", "writer");
         let writer_token = hs256_token(b"secret", &writer_claims);
         let writer_auth = format!("Bearer {writer_token}");
 
@@ -31946,9 +33156,9 @@ first body
 
     #[test]
     fn http_get_unknown_path_returns_404_not_found() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/nonexistent/path", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/nonexistent/path", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 404);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
@@ -31957,9 +33167,9 @@ first body
 
     #[test]
     fn http_post_unknown_path_returns_404_not_found() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/random/endpoint", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/random/endpoint", &[]);
         req.body = b"{}".to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 404);
@@ -32038,9 +33248,9 @@ first body
 
     #[test]
     fn http_get_well_known_oauth_returns_metadata() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -32053,9 +33263,9 @@ first body
 
     #[test]
     fn http_post_well_known_oauth_returns_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -32068,9 +33278,9 @@ first body
 
     #[test]
     fn http_websocket_upgrade_on_ws_state_returns_501() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/ws-state",
             &[("Connection", "Upgrade"), ("Upgrade", "websocket")],
@@ -32088,12 +33298,11 @@ first body
     #[test]
     fn http_options_bypasses_bearer_auth() {
         let config = mcp_agent_mail_core::Config {
-            http_bearer_token: Some("secret".to_string()),
             http_allow_localhost_unauthenticated: false,
-            http_cors_origins: vec!["*".to_string()],
+            http_cors_origins: vec!["http://example.com".to_string()],
             http_cors_allow_methods: vec!["*".to_string()],
             http_cors_allow_headers: vec!["*".to_string()],
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 5678));
@@ -32122,9 +33331,24 @@ first body
 
     #[test]
     fn http_post_ws_input_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = mcp_agent_mail_core::Config {
+            http_operator_bearer_token: Some("deferred-browser-private-operator-credential".into()),
+            ..authenticated_routing_config()
+        };
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/mail/ws-input", &[]);
+        let mut req = make_request(
+            Http1Method::Post,
+            "/mail/ws-input",
+            &[
+                (
+                    "Authorization",
+                    "Bearer deferred-browser-private-operator-credential",
+                ),
+                ("Content-Type", "application/json"),
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
+        );
         req.body = br#"{"type":"Input","data":{"kind":"Key","key":"j","modifiers":0}}"#.to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
@@ -32149,7 +33373,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32160,7 +33384,13 @@ first body
         let req1 = make_request_with_peer_addr(
             Http1Method::Post,
             "/api/",
-            &[("X-Forwarded-For", "1.2.3.4")],
+            &[
+                (
+                    "Authorization",
+                    "Bearer rate-limit-test-authentication-secret",
+                ),
+                ("X-Forwarded-For", "1.2.3.4"),
+            ],
             Some(peer),
         );
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
@@ -32168,7 +33398,13 @@ first body
         let req2 = make_request_with_peer_addr(
             Http1Method::Post,
             "/api/",
-            &[("X-Forwarded-For", "5.6.7.8")],
+            &[
+                (
+                    "Authorization",
+                    "Bearer rate-limit-test-authentication-secret",
+                ),
+                ("X-Forwarded-For", "5.6.7.8"),
+            ],
             Some(peer),
         );
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
@@ -32210,8 +33446,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32219,10 +33454,10 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(serde_json::json!({})), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger via wildcard endpoint bucket");
         assert_eq!(resp.status, 429);
@@ -32236,8 +33471,7 @@ first body
             http_rate_limit_tools_burst: 1,
             http_rate_limit_resources_per_minute: 1,
             http_rate_limit_resources_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32246,18 +33480,18 @@ first body
         let res_rpc = JsonRpcRequest::new("resources/list", None, 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req_tool1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_tool1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_tool1, &tool_rpc)).is_none());
 
-        let req_res1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_res1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_res1, &res_rpc)).is_none());
 
-        let req_tool2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_tool2 = authenticated_rate_limit_request(Some(peer));
         let tool_resp = block_on(state.check_rbac_and_rate_limit(&req_tool2, &tool_rpc))
             .expect("tool rate limit should trigger on second tool request");
         assert_eq!(tool_resp.status, 429);
 
-        let req_res2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_res2 = authenticated_rate_limit_request(Some(peer));
         let res_resp = block_on(state.check_rbac_and_rate_limit(&req_res2, &res_rpc))
             .expect("resource rate limit should trigger on second resource request");
         assert_eq!(res_resp.status, 429);
@@ -32771,21 +34005,17 @@ first body
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
             http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let mut state = build_state(config);
         state.request_timeout_secs = 60;
-        let req = make_request_with_peer_addr(
-            Http1Method::Post,
-            "/api/",
-            &[],
-            Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
-        );
+        let req = authenticated_rate_limit_request(Some(SocketAddr::from(([10, 0, 0, 1], 1234))));
         let json_rpc = JsonRpcRequest::new("tools/list", None, 1_i64);
         let response = block_on(async {
             let cx = runtime_request_cx(
                 Budget::INFINITE.with_timeout(wall_now(), Duration::from_secs(1)),
-            );
+            )
+            .expect("owned request runtime");
             timeout(
                 wall_now(),
                 Duration::from_secs(5),
@@ -32823,8 +34053,7 @@ first body
             http_rate_limit_redis_url: Some("not-a-url".to_string()),
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32832,10 +34061,10 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(params), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger via memory fallback");
         if resp.status != 429 {
@@ -32882,8 +34111,7 @@ first body
             http_rate_limit_redis_url: Some("redis://127.0.0.1:1/0".to_string()),
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let now = rate_limit_now();
@@ -32897,7 +34125,7 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(params), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
         assert!(
             !state
@@ -32909,7 +34137,7 @@ first body
             "Redis command failures must not disable memory fallback cleanup"
         );
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger via memory fallback");
         if resp.status != 429 {
@@ -32961,8 +34189,7 @@ first body
             http_rate_limit_redis_url: Some(redis_url.clone()),
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
 
@@ -32972,7 +34199,7 @@ first body
         let json_rpc = JsonRpcRequest::new("tools/call", Some(params), 1);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
         // Assert the Redis key exists so we know the EVAL path ran (not memory fallback).
@@ -32983,7 +34210,7 @@ first body
         let tokens = block_on(redis.hget(&cx, &redis_key, "tokens")).expect("hget tokens");
         assert!(tokens.is_some(), "expected redis hash key to be created");
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("rate limit should trigger on second request");
         assert_eq!(resp.status, 429);
@@ -33182,7 +34409,7 @@ first body
             http_jwt_secret: Some("bounded-rate-key".to_string()),
             http_allow_localhost_unauthenticated: false,
             http_rate_limit_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let oversized = "é".repeat(RATE_LIMIT_MAX_KEY_BYTES);
@@ -33190,10 +34417,7 @@ first body
             (oversized.as_str(), "ordinary-subject"),
             ("health_check", oversized.as_str()),
         ] {
-            let token = hs256_token(
-                b"bounded-rate-key",
-                &serde_json::json!({"sub": subject, "role": "writer"}),
-            );
+            let token = hs256_token(b"bounded-rate-key", &scoped_jwt_claims(subject, "writer"));
             let auth = format!("Bearer {token}");
             let mut req = make_request_with_peer_addr(
                 Http1Method::Post,
@@ -33435,8 +34659,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33452,18 +34675,18 @@ first body
             1,
         );
 
-        let req_a1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_a1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_a1, &tool_a_rpc)).is_none());
 
-        let req_b1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_b1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req_b1, &tool_b_rpc)).is_none());
 
-        let req_a2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_a2 = authenticated_rate_limit_request(Some(peer));
         let resp_a = block_on(state.check_rbac_and_rate_limit(&req_a2, &tool_a_rpc))
             .expect("tool_a bucket should rate-limit on second request");
         assert_eq!(resp_a.status, 429);
 
-        let req_b2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req_b2 = authenticated_rate_limit_request(Some(peer));
         let resp_b = block_on(state.check_rbac_and_rate_limit(&req_b2, &tool_b_rpc))
             .expect("tool_b bucket should rate-limit on second request");
         assert_eq!(resp_b.status, 429);
@@ -33476,8 +34699,7 @@ first body
             http_rate_limit_per_minute: 1,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33489,21 +34711,21 @@ first body
             2,
         );
 
-        let other_req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let other_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&other_req1, &other_rpc)).is_none());
 
-        let other_req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let other_req2 = authenticated_rate_limit_request(Some(peer));
         let other_resp = block_on(state.check_rbac_and_rate_limit(&other_req2, &other_rpc))
             .expect("other request bucket should rate-limit on second request");
         assert_eq!(other_resp.status, 429);
 
-        let tool_req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let tool_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&tool_req1, &tool_rpc)).is_none(),
             "tools bucket should remain independent from other requests"
         );
 
-        let tool_req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let tool_req2 = authenticated_rate_limit_request(Some(peer));
         let tool_resp = block_on(state.check_rbac_and_rate_limit(&tool_req2, &tool_rpc))
             .expect("tool bucket should rate-limit on second request");
         assert_eq!(tool_resp.status, 429);
@@ -33515,8 +34737,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33532,24 +34753,22 @@ first body
             2,
         );
 
-        let wildcard_req1 =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let wildcard_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&wildcard_req1, &wildcard_rpc)).is_none());
 
-        let wildcard_req2 =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let wildcard_req2 = authenticated_rate_limit_request(Some(peer));
         let wildcard_resp =
             block_on(state.check_rbac_and_rate_limit(&wildcard_req2, &wildcard_rpc))
                 .expect("wildcard endpoint should rate-limit on second request");
         assert_eq!(wildcard_resp.status, 429);
 
-        let named_req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let named_req1 = authenticated_rate_limit_request(Some(peer));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&named_req1, &named_rpc)).is_none(),
             "named tools must not share wildcard endpoint bucket"
         );
 
-        let named_req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let named_req2 = authenticated_rate_limit_request(Some(peer));
         let named_resp = block_on(state.check_rbac_and_rate_limit(&named_req2, &named_rpc))
             .expect("named endpoint should rate-limit on second request");
         assert_eq!(named_resp.status, 429);
@@ -33561,8 +34780,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let json_rpc = JsonRpcRequest::new(
@@ -33571,10 +34789,10 @@ first body
             1,
         );
 
-        let req1 = make_request(Http1Method::Post, "/api/", &[]);
+        let req1 = authenticated_rate_limit_request(None);
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request(Http1Method::Post, "/api/", &[]);
+        let req2 = authenticated_rate_limit_request(None);
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("ip-unknown fallback bucket should rate-limit on second request");
         assert_eq!(resp.status, 429);
@@ -33672,8 +34890,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33683,10 +34900,10 @@ first body
             1,
         );
 
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &json_rpc)).is_none());
 
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &json_rpc))
             .expect("should be rate limited");
         assert_jsonrpc_error_response(
@@ -33704,8 +34921,7 @@ first body
             http_rate_limit_enabled: false,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33717,7 +34933,7 @@ first body
 
         // Even with rpm=1 burst=1, disabling rate limiting should allow all requests.
         for _ in 0..10 {
-            let req = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+            let req = authenticated_rate_limit_request(Some(peer));
             assert!(
                 block_on(state.check_rbac_and_rate_limit(&req, &json_rpc)).is_none(),
                 "rate limiting disabled should never block"
@@ -33836,8 +35052,7 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let json_rpc = JsonRpcRequest::new(
@@ -33850,28 +35065,24 @@ first body
         let peer_b = SocketAddr::from(([10, 0, 0, 2], 1234));
 
         // Each identity gets its own burst independently.
-        let office_network_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_a));
+        let office_network_request = authenticated_rate_limit_request(Some(peer_a));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&office_network_request, &json_rpc)).is_none()
         );
 
-        let home_wifi_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_b));
+        let home_wifi_request = authenticated_rate_limit_request(Some(peer_b));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&home_wifi_request, &json_rpc)).is_none(),
             "different IP should have independent rate limit bucket"
         );
 
         // Both should be exhausted now.
-        let office_retry_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_a));
+        let office_retry_request = authenticated_rate_limit_request(Some(peer_a));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&office_retry_request, &json_rpc)).is_some()
         );
 
-        let wifi_retry_request =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer_b));
+        let wifi_retry_request = authenticated_rate_limit_request(Some(peer_b));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&wifi_retry_request, &json_rpc)).is_some()
         );
@@ -33941,8 +35152,7 @@ first body
             http_rate_limit_tools_burst: 100,
             http_rate_limit_resources_per_minute: 1,
             http_rate_limit_resources_burst: 1,
-            http_rbac_enabled: false,
-            ..Default::default()
+            ..authenticated_rate_limit_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -33950,11 +35160,11 @@ first body
         let resource_rpc = JsonRpcRequest::new("resources/list", None, 1);
 
         // First resource request should pass.
-        let req1 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req1 = authenticated_rate_limit_request(Some(peer));
         assert!(block_on(state.check_rbac_and_rate_limit(&req1, &resource_rpc)).is_none());
 
         // Second should fail (resources rpm=1, burst=1).
-        let req2 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req2 = authenticated_rate_limit_request(Some(peer));
         let resp = block_on(state.check_rbac_and_rate_limit(&req2, &resource_rpc))
             .expect("resource rate limit should trigger");
         assert_eq!(resp.status, 429);
@@ -33965,7 +35175,7 @@ first body
             Some(serde_json::json!({ "name": "health_check", "arguments": {} })),
             2,
         );
-        let req3 = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(peer));
+        let req3 = authenticated_rate_limit_request(Some(peer));
         assert!(
             block_on(state.check_rbac_and_rate_limit(&req3, &tool_rpc)).is_none(),
             "tools should use separate config with higher limit"
@@ -34091,10 +35301,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34115,10 +35325,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"not-the-secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34152,10 +35362,10 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_algorithms: vec!["RS256".to_string()],
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34188,10 +35398,13 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer", "exp": 1_i64 });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        let now = chrono::Utc::now().timestamp();
+        claims["iat"] = serde_json::json!(now - 300);
+        claims["exp"] = serde_json::json!(now - 1);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34224,11 +35437,11 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims =
-            serde_json::json!({ "sub": "user-123", "role": "writer", "nbf": 4_102_444_800_i64 });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["nbf"] = serde_json::json!(chrono::Utc::now().timestamp() + 60);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34262,11 +35475,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_issuer: Some("issuer-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims =
-            serde_json::json!({ "sub": "user-123", "role": "writer", "iss": "issuer-wrong" });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iss"] = serde_json::json!("issuer-wrong");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34300,10 +35513,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_audience: Some("aud-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer", "aud": "aud-wrong" });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["aud"] = serde_json::json!("aud-wrong");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34337,14 +35551,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_issuer: Some("issuer-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "iss": "issuer-expected"
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iss"] = serde_json::json!("issuer-expected");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34377,14 +35588,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_audience: Some("aud-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "aud": "aud-expected"
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["aud"] = serde_json::json!("aud-expected");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34515,10 +35723,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34538,7 +35746,6 @@ first body
                 "claims": claims,
                 "tool": "health_check",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
@@ -34552,10 +35759,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34580,7 +35787,6 @@ first body
                 "claims": claims,
                 "tool": "list_agents",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
@@ -34638,10 +35844,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34665,10 +35871,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34689,7 +35895,6 @@ first body
                 "claims": claims,
                 "tool": null,
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "expected_status": 403,
                 "actual_status": resp.status,
             }),
@@ -34698,15 +35903,15 @@ first body
     }
 
     #[test]
-    fn rbac_resources_allowed_for_unknown_role() {
+    fn rbac_resources_reject_unknown_role() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "nobody" });
+        let claims = scoped_jwt_claims("user-123", "nobody");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34720,33 +35925,32 @@ first body
         );
         let resp = block_on(state.check_rbac_and_rate_limit(&req, &json_rpc));
         write_rbac_artifact(
-            "rbac_resources_allowed_for_unknown_role",
+            "rbac_resources_reject_unknown_role",
             &serde_json::json!({
                 "claims": claims,
                 "resource_method": "resources/read",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
         assert!(
-            resp.is_none(),
-            "resources should be allowed regardless of role membership"
+            resp.is_some_and(|response| response.status == 403),
+            "resources require configured reader or writer membership"
         );
     }
 
     #[test]
-    fn rbac_localhost_bypass_allows_reader_for_writer_tool() {
+    fn rbac_localhost_bypass_does_not_elevate_reader_to_writer() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
             http_allow_localhost_unauthenticated: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34761,19 +35965,18 @@ first body
         );
         let resp = block_on(state.check_rbac_and_rate_limit(&req, &json_rpc));
         write_rbac_artifact(
-            "rbac_localhost_bypass_allows_reader_for_writer_tool",
+            "rbac_localhost_bypass_does_not_elevate_reader_to_writer",
             &serde_json::json!({
                 "claims": claims,
                 "tool": "send_message",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
         assert!(
-            resp.is_none(),
-            "localhost bypass should skip RBAC restrictions"
+            resp.is_some_and(|response| response.status == 403),
+            "localhost requests must retain the authenticated reader's permissions"
         );
     }
 
@@ -34784,10 +35987,10 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
             http_allow_localhost_unauthenticated: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34811,7 +36014,6 @@ first body
                 "claims": claims,
                 "tool": "send_message",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "expected_status": 403,
                 "actual_status": resp.status,
             }),
@@ -34828,11 +36030,11 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34886,7 +36088,7 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
@@ -34894,7 +36096,7 @@ first body
                 let jwks = state.fetch_jwks(&jwks_url2, true).await;
                 assert!(jwks.is_ok(), "fetch_jwks failed: {jwks:?}");
 
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
                 header.kid = Some("kid-1".to_string());
                 let token = jsonwebtoken::encode(
@@ -34948,12 +36150,12 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
             runtime.block_on(async move {
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256); // kid missing
                 let token = jsonwebtoken::encode(
                     &header,
@@ -35007,7 +36209,7 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url.clone()),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
@@ -35016,7 +36218,7 @@ first body
                 // should still attempt a forced refresh before failing.
                 let _ = state.fetch_jwks(&jwks_url, true).await;
 
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
                 header.kid = Some("kid-missing".to_string());
                 let token = jsonwebtoken::encode(
@@ -35056,12 +36258,12 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
             runtime.block_on(async move {
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let token = hs256_token(b"secret", &claims);
                 let auth = format!("Bearer {token}");
                 let req = make_request_with_peer_addr(
@@ -35112,6 +36314,61 @@ first body
             ..Default::default()
         };
         build_state(config)
+    }
+
+    #[test]
+    fn security_jwks_client_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+
+        // Exercise the actual configured client against a real redirect. This
+        // HTTP fixture proves redirect refusal, not TLS certificate validation.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let location = format!("http://{}/keys", target.local_addr().unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "JWKS client never connected");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("redirect fixture accept: {error}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let state = build_jwt_state_with_url(&url);
+            let runtime = build_http_runtime().expect("real HTTP runtime");
+            let response = runtime.block_on(async {
+                let cx = Cx::current().expect("owned runtime context");
+                timeout(
+                    wall_now(),
+                    Duration::from_secs(2),
+                    state.jwks_http_client.send_get(&cx, &url),
+                )
+                .await
+                .expect("redirect response timed out")
+                .expect("redirect response")
+            });
+            assert_eq!(response.status, 302);
+            assert!(matches!(
+                target.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        });
     }
 
     /// Mini TCP server returning a configurable HTTP status code.
@@ -36768,6 +38025,9 @@ first body
                 integrity_check_on_startup: false,
                 http_bearer_token: Some("private".to_string()),
                 http_rbac_default_role: "writer".to_string(),
+                http_operator_bearer_token: Some(
+                    "private-mail-admission-operator-token".to_string(),
+                ),
                 ..Default::default()
             };
             with_health_serving_env(&config, || {
@@ -36799,7 +38059,10 @@ first body
                             method,
                             route,
                             &[
-                                ("Authorization", "Bearer private"),
+                                (
+                                    "Authorization",
+                                    "Bearer private-mail-admission-operator-token",
+                                ),
                                 ("Content-Type", "application/json"),
                                 ("Host", "localhost:8765"),
                                 ("Origin", "http://localhost:8765"),
@@ -36849,7 +38112,7 @@ first body
             };
             with_health_serving_env(&config, || {
                 let pool = create_pool(&DbPoolConfig::from_env()).expect("serving pool");
-                let cx = runtime_request_cx(Budget::INFINITE);
+                let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                 let project = block_on(mcp_agent_mail_db::queries::ensure_project(
                     &cx,
                     &pool,
@@ -36957,7 +38220,7 @@ first body
                     // A real unavailable serving pool must still replace that
                     // success with a failure. The supervisor refresh is not a
                     // stale-success exemption, and transport liveness survives.
-                    let cx = runtime_request_cx(Budget::INFINITE);
+                    let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                     let held = block_on(pool.acquire(&cx))
                         .into_result()
                         .expect("hold the sole serving connection");
@@ -37014,9 +38277,11 @@ first body
                     .blocking_threads(1, 1)
                     .build()
                     .expect("owned readiness runtime");
-                state.health_refresh_scheduler =
-                    Some(health_enrichment_scheduler(runtime.handle()));
-                let cx = runtime_request_cx(Budget::INFINITE);
+                state.health_refresh_scheduler = Some(health_enrichment_scheduler(
+                    runtime.handle(),
+                    runtime.request_cx_with_budget(Budget::INFINITE),
+                ));
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
                 let held = block_on(pool.acquire(&cx))
                     .into_result()
                     .expect("hold sole live lease");
@@ -37125,7 +38390,7 @@ first body
             next_config.database_pool_size = Some(2);
             with_health_serving_env(&next_config, || {
                 let second = create_pool(&DbPoolConfig::from_env()).expect("next serving pool");
-                let cx = runtime_request_cx(Budget::INFINITE);
+                let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                 drop(
                     block_on(second.acquire(&cx))
                         .into_result()
@@ -37365,8 +38630,10 @@ first body
                 .blocking_handle()
                 .expect("owned blocking pool");
             with_ready_health_state(config, |state, _archive| {
-                state.health_refresh_scheduler =
-                    Some(health_enrichment_scheduler(runtime.handle()));
+                state.health_refresh_scheduler = Some(health_enrichment_scheduler(
+                    runtime.handle(),
+                    runtime.request_cx_with_budget(Budget::INFINITE),
+                ));
                 let serving_pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
 
                 for expired in [false, true] {
@@ -37489,6 +38756,109 @@ first body
     }
 
     #[test]
+    fn serving_readiness_refresh_carries_context_to_actual_blocking_worker() {
+        with_serialized_health_route(|| {
+            with_ready_health_state(isolated_health_config(), |state, _archive| {
+                let runtime = RuntimeBuilder::new()
+                    .worker_threads(2)
+                    .blocking_threads(1, 1)
+                    .build()
+                    .expect("serving runtime");
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                let schedule = health_enrichment_scheduler(runtime.handle(), cx.clone());
+                let (tx, rx) = std::sync::mpsc::channel();
+                let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
+                let lexical_required = serving_search_uses_lexical(&state.config);
+                schedule(Box::new(move |cx| {
+                    // This is the native blocking-pool path which cannot use
+                    // runtime_request_cx: no executor handle is installed.
+                    assert!(Runtime::current_handle().is_none());
+                    let probe =
+                        probe_serving_mail_pool(cx, &pool, lexical_required, Instant::now());
+                    tx.send(probe).expect("probe receiver");
+                }));
+                let probe = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("real serving-pool probe completed");
+                assert!(probe.database.is_ok(), "{:?}", probe.database);
+                assert!(probe.lexical.failure().is_none());
+
+                state.health_refresh_scheduler =
+                    Some(health_enrichment_scheduler(runtime.handle(), cx.clone()));
+                {
+                    let mut cache = lock_mutex(&state.mail_readiness);
+                    cache.sample = None;
+                    cache.last_attempt = None;
+                }
+                assert!(state.mail_readiness().result().is_err());
+                wait_for_mail_readiness_refresh(state);
+                assert!(state.mail_readiness().result().is_ok());
+
+                let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
+                let expired = Instant::now()
+                    .checked_sub(MAIL_READINESS_PROBE_BUDGET + Duration::from_millis(1))
+                    .unwrap();
+                let probe = probe_serving_mail_pool(&cx, &pool, lexical_required, expired);
+                assert!(probe.database.unwrap_err().contains("before admission"));
+            });
+        });
+    }
+
+    #[test]
+    fn serving_readiness_worker_keeps_scheduling_ceiling_and_live_cancellation() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        with_serialized_health_route(|| {
+            with_ready_health_state(isolated_health_config(), |state, _archive| {
+                let runtime = RuntimeBuilder::new()
+                    .worker_threads(2)
+                    .blocking_threads(1, 1)
+                    .build()
+                    .expect("serving runtime");
+                let budget = Budget::INFINITE.with_timeout(wall_now(), Duration::from_secs(30));
+                let cx = runtime.request_cx_with_budget(budget);
+                let task_id = cx.task_id();
+                let schedule = health_enrichment_scheduler(runtime.handle(), cx.clone());
+                let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
+                let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let (result_tx, result_rx) = std::sync::mpsc::channel();
+                {
+                    let _caller = Cx::set_current(Some(cx.clone()));
+                    let _restriction =
+                        Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
+                    schedule(Box::new(move |worker| {
+                        assert!(Runtime::current_handle().is_none());
+                        let ambient = Cx::current().expect("admitted serving context");
+                        assert!(!worker.capabilities().io);
+                        assert!(!ambient.capabilities().io);
+                        assert_eq!(worker.task_id(), task_id);
+                        assert_eq!(ambient.task_id(), task_id);
+                        assert_eq!(worker.budget().deadline, budget.deadline);
+                        entered_tx.send(()).expect("worker entered");
+                        release_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("cancel after admission");
+                        assert!(worker.is_cancel_requested());
+                        assert!(ambient.is_cancel_requested());
+                        let probe = probe_serving_mail_pool(worker, &pool, false, Instant::now());
+                        result_tx.send(probe.database).expect("probe receiver");
+                    }));
+                }
+                entered_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("actual blocking worker entered");
+                cx.set_cancel_requested(true);
+                release_tx.send(()).expect("release cancelled worker");
+                let result = result_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("cancelled probe completed");
+                assert!(result.unwrap_err().contains("before admission"));
+            });
+        });
+    }
+
+    #[test]
     fn health_enrichment_unavailable_runtime_never_runs_probe_inline() {
         let dir = tempfile::tempdir().expect("tempdir");
         let config = health_enrichment_fixture(dir.path());
@@ -37496,25 +38866,35 @@ first body
         assert!(fetch_atc_experience_health(&config.database_url).is_some());
         let no_pool = RuntimeBuilder::new()
             .worker_threads(1)
+            .blocking_threads(0, 0)
             .build()
             .expect("runtime without pool");
         assert!(no_pool.handle().blocking_handle().is_none());
-        let (stopped, shutdown_waiter) = {
+        let (stopped, stopped_cx, shutdown_waiter) = {
             let runtime = RuntimeBuilder::new()
                 .worker_threads(1)
                 .blocking_threads(1, 1)
                 .build()
                 .expect("runtime to stop");
             let handle = runtime.handle();
+            let cx = runtime.request_cx_with_budget(Budget::INFINITE);
             let waiter = runtime.clone();
             // A retained RuntimeHandle is a strong owner. Explicitly close
             // admission; dropping only Runtime would leave it operational.
             assert!(!runtime.shutdown_timeout(Duration::ZERO));
-            (handle, waiter)
+            (handle, cx, waiter)
         };
-        for handle in [None, Some(no_pool.handle()), Some(stopped)] {
+        for owner in [
+            None,
+            Some((
+                no_pool.handle(),
+                no_pool.request_cx_with_budget(Budget::INFINITE),
+            )),
+            Some((stopped, stopped_cx)),
+        ] {
             let mut state = build_state(config.clone());
-            state.health_refresh_scheduler = handle.map(health_enrichment_scheduler);
+            state.health_refresh_scheduler =
+                owner.map(|(runtime, cx)| health_enrichment_scheduler(runtime, cx));
             state.schedule_health_enrichment_refresh();
             let mut body = serde_json::json!({});
             enrich_readiness_response(&state.config, &state.health_enrichment, &mut body);
@@ -37565,7 +38945,10 @@ first body
             .build()
             .expect("runtime");
         let mut state = build_state(config);
-        state.health_refresh_scheduler = Some(health_enrichment_scheduler(runtime.handle()));
+        state.health_refresh_scheduler = Some(health_enrichment_scheduler(
+            runtime.handle(),
+            runtime.request_cx_with_budget(Budget::INFINITE),
+        ));
         state.schedule_health_enrichment_refresh();
         wait_for_health_enrichment(&state);
         assert_eq!(
@@ -37870,9 +39253,9 @@ first body
 
     #[test]
     fn well_known_oauth_returns_mcp_oauth_false() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -37885,9 +39268,9 @@ first body
 
     #[test]
     fn well_known_oauth_mcp_variant_returns_same_response() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server/mcp",
             &[],
@@ -37900,9 +39283,9 @@ first body
 
     #[test]
     fn well_known_oauth_has_json_content_type() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -37916,9 +39299,9 @@ first body
 
     #[test]
     fn well_known_oauth_rejects_post_with_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/.well-known/oauth-authorization-server",
             &[],
@@ -37931,9 +39314,9 @@ first body
 
     #[test]
     fn well_known_oauth_mcp_rejects_post_with_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Post,
             "/.well-known/oauth-authorization-server/mcp",
             &[],
@@ -38052,10 +39435,10 @@ first body
 
     #[test]
     fn error_response_format_uses_detail_key() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
         // Request a path that will 404.
-        let req = make_request(Http1Method::Get, "/nonexistent", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/nonexistent", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 404);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -38515,7 +39898,7 @@ first body
         let config = mcp_agent_mail_core::Config {
             http_request_log_enabled: true,
             log_json_enabled: true,
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
         let capture = StdioCapture::install().expect("stdio capture install");
@@ -38523,7 +39906,10 @@ first body
         let req = make_request_with_peer_addr(
             Http1Method::Get,
             "/nonexistent/path",
-            &[],
+            &[(
+                "Authorization",
+                "Bearer http-routing-test-authentication-secret",
+            )],
             Some("127.0.0.1:1234".parse().unwrap()),
         );
         let resp = block_on(state.handle(req));
@@ -39840,12 +41226,12 @@ first body
     #[test]
     fn build_web_ui_url_normalizes_wildcard_and_ipv6_hosts() {
         assert_eq!(
-            build_web_ui_url("0.0.0.0", 8765, None),
+            build_web_ui_url("0.0.0.0", 8765),
             "http://127.0.0.1:8765/mail"
         );
-        assert_eq!(build_web_ui_url("::", 8765, None), "http://[::1]:8765/mail");
+        assert_eq!(build_web_ui_url("::", 8765), "http://[::1]:8765/mail");
         assert_eq!(
-            build_web_ui_url("2001:db8::42", 8765, None),
+            build_web_ui_url("2001:db8::42", 8765),
             "http://[2001:db8::42]:8765/mail"
         );
     }
@@ -40580,15 +41966,34 @@ first body
         );
     }
 
-    fn atc_message_test_pool() -> mcp_agent_mail_db::DbPool {
-        create_pool(&DbPoolConfig {
+    struct AtcTestCaller {
+        _context: asupersync::cx::cx::CurrentCxGuard,
+        _runtime: Runtime,
+    }
+
+    fn atc_test_caller() -> AtcTestCaller {
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("ATC fixture runtime");
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        AtcTestCaller {
+            _context: Cx::set_current(Some(cx)),
+            _runtime: runtime,
+        }
+    }
+
+    fn atc_message_test_pool() -> (AtcTestCaller, mcp_agent_mail_db::DbPool) {
+        let caller = atc_test_caller();
+        let pool = create_pool(&DbPoolConfig {
             database_url: "sqlite:///:memory:".to_string(),
             min_connections: 0,
             max_connections: 1,
             warmup_connections: 0,
             ..Default::default()
         })
-        .expect("create ATC message test pool")
+        .expect("create ATC message test pool");
+        (caller, pool)
     }
 
     #[test]
@@ -40603,7 +42008,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live"), ("WORKTREES_ENABLED", "true")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
 
                 let acquire_args = serde_json::json!({
@@ -40728,7 +42133,7 @@ first body
             ],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let acquire_args = serde_json::json!({
                     "project_key": "/tmp/alpha",
@@ -40786,7 +42191,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live"), ("WORKTREES_ENABLED", "true")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
 
                 let acquire_args = serde_json::json!({
@@ -40859,7 +42264,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let payload = serde_json::json!({
                     "deliveries": [{
@@ -40942,6 +42347,7 @@ first body
 
     #[test]
     fn send_message_atc_observation_appends_once_from_tool_contents() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -41028,6 +42434,7 @@ first body
 
     #[test]
     fn send_message_atc_observation_appends_once_from_tool_payload_via_env_pool() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -41112,6 +42519,7 @@ first body
 
     #[test]
     fn send_message_atc_observation_appends_once_with_explicit_env_pool_and_call_args() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -41213,7 +42621,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let call_args = serde_json::json!({
                     "project_key": "/tmp/alpha",
@@ -41312,7 +42720,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let raw_project = "/tmp/alpha";
                 let normalized_project = normalize_project_value(raw_project.to_string());
@@ -41377,7 +42785,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -41486,7 +42894,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -41587,6 +42995,7 @@ first body
 
     #[test]
     fn message_feedback_interleavings_keep_ack_and_count_one_resolution() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -41669,7 +43078,12 @@ first body
                             assert_eq!(prefetched.state, initial_state);
                             assert!(competing_snapshot.is_none(), "race hook must run once");
                             if competing == "ack_overdue" {
-                                sweep_open_experiences_for_resolution(&pool, now, i64::MAX / 4);
+                                sweep_open_experiences_for_resolution(
+                                    &cx,
+                                    &pool,
+                                    now,
+                                    i64::MAX / 4,
+                                );
                             } else {
                                 let tool = if competing == "read" {
                                     "mark_message_read"
@@ -41690,6 +43104,7 @@ first body
                         };
                         if incoming == "ack_overdue" {
                             sweep_open_experiences_with_before_message_mutation(
+                                &cx,
                                 &pool,
                                 now,
                                 i64::MAX / 4,
@@ -41755,7 +43170,7 @@ first body
                                 Some(&pool),
                             );
                         }
-                        sweep_open_experiences_for_resolution(&pool, now, i64::MAX / 4);
+                        sweep_open_experiences_for_resolution(&cx, &pool, now, i64::MAX / 4);
                         assert!(
                             reopened_atc_content_snapshot(&db_path_str) == acknowledged_snapshot,
                             "replayed feedback must preserve persisted rows and rollups"
@@ -41777,6 +43192,7 @@ first body
 
     #[test]
     fn message_feedback_rejects_metadata_before_missing_terminal_or_shadow_logs() {
+        let _caller = atc_test_caller();
         const CANARY: &str = "ghp_ATC_SYNTHETIC_FEEDBACK_LOG_CANARY_20261027";
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
@@ -41923,7 +43339,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -41958,6 +43374,7 @@ first body
                 .expect("send row should exist before sweep");
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -41993,7 +43410,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42028,6 +43445,7 @@ first body
                 .expect("non-ack row should exist before sweep");
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -42060,7 +43478,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "shadow")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42096,6 +43514,7 @@ first body
                 assert_eq!(before.state, ExperienceState::Executed);
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -42128,7 +43547,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42174,6 +43593,7 @@ first body
                 .expect("late-ack row should exist before sweep");
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -42437,6 +43857,7 @@ first body
 
     #[test]
     fn atc_denied_reservations_reach_deadlock_detection_and_scoped_resolution() {
+        let _caller = atc_test_caller();
         const CHILD: &str = "AM_TEST_ATC_RESERVATION_FEEDBACK_CHILD";
         if std::env::var_os(CHILD).is_none() {
             // ATC write mode is a process-lifetime choice. Keep the real tool,
@@ -42642,7 +44063,7 @@ first body
             0,
             "release by slug must clear conflicts observed through the full path"
         );
-        sweep_open_experiences_for_resolution(&pool, activity_at, 600_000_000);
+        sweep_open_experiences_for_resolution(&cx, &pool, activity_at, 600_000_000);
         let sidecar = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(pool.sqlite_path());
         let verify = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
             .expect("independent sidecar reopen");
@@ -42798,6 +44219,7 @@ first body
             None,
             None,
             Some(false),
+            None,
         ))
         .expect("real registration generates an agent name");
         let agent: serde_json::Value = serde_json::from_str(&registration).unwrap();
@@ -43811,13 +45233,13 @@ first body
 
             let rt = RuntimeBuilder::current_thread().build().expect("runtime");
 
-            // GH#221 stale-on-error: with a stale cached key set present, a
-            // failed refresh (bad JSON) serves the stale entry instead of
+            // Within the five-minute trust window, a failed refresh (bad JSON)
+            // serves the stale entry instead of
             // erroring — and must still release the lock (asserted below).
             let r = rt.block_on(state.fetch_jwks(&url, false));
             assert!(
                 r.is_ok(),
-                "failed refresh must serve the stale cached JWKS (GH#221)"
+                "brief refresh failure may serve JWKS within its trust window"
             );
 
             // The refreshing flag must be cleared.
@@ -44042,9 +45464,8 @@ first body
         });
     }
 
-    /// During a JWKS endpoint outage, stale keys continue to serve
-    /// requests (fail-open for availability).  But invalid tokens must
-    /// still be rejected — stale cache doesn't weaken authentication.
+    /// During a brief JWKS endpoint outage, cached keys inside the bounded
+    /// trust window still verify correct signatures and reject wrong keys.
     #[test]
     fn jwks_outage_stale_cache_preserves_auth_security() {
         use base64::Engine as _;
@@ -44075,9 +45496,12 @@ first body
 
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
 
-        // Stale-while-revalidate: should return cached JWKS despite outage.
+        // Brief stale-while-revalidate stays inside the five-minute bound.
         let result = rt.block_on(state.fetch_jwks("http://127.0.0.1:1/unreachable", false));
-        assert!(result.is_ok(), "stale cache should be served during outage");
+        assert!(
+            result.is_ok(),
+            "brief outage can use the bounded stale cache"
+        );
         let jwks = result.unwrap();
         assert!(
             jwks.find("kid-outage").is_some(),
@@ -44090,7 +45514,7 @@ first body
             .store(false, std::sync::atomic::Ordering::Release);
 
         // Valid token with correct secret: should be verifiable against stale cache.
-        let claims = serde_json::json!({"sub": "user-1", "role": "reader"});
+        let claims = scoped_jwt_claims("user-1", "reader");
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
         header.kid = Some("kid-outage".to_string());
         let valid_token = jsonwebtoken::encode(
@@ -44120,6 +45544,137 @@ first body
             decoded.is_err(),
             "invalid token must be rejected even with stale cache"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn jwks_outage_cannot_extend_key_trust_with_freshly_issued_tokens() {
+        use base64::Engine as _;
+
+        let secret = b"outage-security-regression-key-at-least-32-bytes";
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({
+            "keys": [{"kty":"oct", "alg":"HS256", "kid":"outage-key",
+                "k":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)}]
+        }))
+        .unwrap();
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        // R1: the actual HTTP client receives invalid JWKS over a real local
+        // socket. No TLS or remote-issuer availability claim is made here.
+        with_counted_delayed_jwks_server(b"not valid JWKS", 16, Duration::ZERO, &requests, |url| {
+            let state = build_state(mcp_agent_mail_core::Config {
+                http_jwt_enabled: true,
+                http_jwt_algorithms: vec!["HS256".into()],
+                http_jwt_jwks_url: Some(url.clone()),
+                http_jwt_issuer: Some("issuer".into()),
+                http_jwt_audience: Some("mailbox".into()),
+                ..Default::default()
+            });
+            seed_expired_cache(&state, &jwks);
+            let fetched_at = state
+                .jwks_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .fetched_at;
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            let issued = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000).unwrap();
+            let request = |iat| {
+                let mut claims = scoped_jwt_claims("outage-reader", "reader");
+                claims["iat"] = serde_json::json!(iat);
+                claims["exp"] = serde_json::json!(iat + 120);
+                let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+                header.kid = Some("outage-key".into());
+                let token = jsonwebtoken::encode(
+                    &header,
+                    &claims,
+                    &jsonwebtoken::EncodingKey::from_secret(secret).expect("hmac key"),
+                )
+                .unwrap();
+                make_request(
+                    Http1Method::Get,
+                    "/mail",
+                    &[("Authorization", &format!("Bearer {token}"))],
+                )
+            };
+            let earlier = request(issued - 30);
+            for refreshing in [false, true] {
+                state.jwks_refreshing.store(refreshing, Ordering::Release);
+                assert!(
+                    runtime
+                        .block_on(state.decode_jwt_with_cx(
+                            &runtime.request_cx_with_budget(Budget::INFINITE),
+                            &earlier,
+                        ))
+                        .is_ok(),
+                    "a short outage retains bounded authentication"
+                );
+                assert_eq!(
+                    state
+                        .jwks_cache
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .fetched_at,
+                    fetched_at
+                );
+            }
+            state.jwks_refreshing.store(false, Ordering::Release);
+            assert!(
+                runtime.block_on(state.fetch_jwks(&url, true)).is_err(),
+                "forced refresh must never hide a failure behind cached keys"
+            );
+            assert_eq!(
+                state
+                    .jwks_cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .fetched_at,
+                fetched_at
+            );
+            state
+                .jwks_cache
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .fetched_at = Instant::now().checked_sub(JWKS_MAX_CACHE_AGE).unwrap();
+            let expired_at = state
+                .jwks_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .fetched_at;
+            let renewed = request(issued);
+            for refreshing in [true, false] {
+                state.jwks_refreshing.store(refreshing, Ordering::Release);
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                assert!(
+                    runtime
+                        .block_on(state.decode_jwt_with_cx(&cx, &renewed))
+                        .is_err(),
+                    "fresh iat/exp cannot renew expired signing-key trust"
+                );
+                assert_eq!(
+                    state
+                        .jwks_cache
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .fetched_at,
+                    expired_at
+                );
+            }
+            assert!(
+                requests.load(Ordering::SeqCst) >= 3,
+                "real refresh failures were exercised"
+            );
+        });
     }
 
     // ── Transport compatibility lock assertions (br-3vwi.13.9) ───────────
@@ -44166,10 +45721,10 @@ first body
 
     #[test]
     fn compat_lock_oauth_well_known_accessible() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, COMPAT_OAUTH_WELL_KNOWN, &[]);
+        let req = authenticated_routing_request(Http1Method::Get, COMPAT_OAUTH_WELL_KNOWN, &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(
             resp.status, 200,
@@ -44181,18 +45736,20 @@ first body
 
     #[test]
     fn compat_lock_mail_ui_routes_to_handler() {
-        let config = mcp_agent_mail_core::Config::default();
-        let state = build_state(config);
-
-        // /mail should not 404 — it routes to mail_ui::dispatch
-        let req = make_request(Http1Method::Get, COMPAT_MAIL_UI_PREFIX, &[]);
-        let resp = block_on(state.handle(req));
-        // Mail UI may return 200, 302, or even 404 for specific sub-paths,
-        // but it must NOT return 401 (auth is only for MCP endpoint).
-        assert_ne!(
-            resp.status, 401,
-            "COMPAT LOCK: /mail must not require bearer auth"
-        );
+        with_serialized_tool_dispatch_env(&[], |_| {
+            let isolated = mcp_agent_mail_core::Config::from_env();
+            let state = build_state(mcp_agent_mail_core::Config {
+                database_url: isolated.database_url,
+                storage_root: isolated.storage_root,
+                ..authenticated_routing_config()
+            });
+            let req = authenticated_routing_request(Http1Method::Get, COMPAT_MAIL_UI_PREFIX, &[]);
+            let resp = block_on(state.handle(req));
+            assert!(
+                !matches!(resp.status, 401 | 403),
+                "an authenticated writer must reach the private mail handler"
+            );
+        });
     }
 
     // ── D3: query-parameter token auth for /mail ─────────────────
@@ -44249,7 +45806,7 @@ first body
             "/mail/static/../storage.sqlite3",
             "/mail/static/tailwind-3.4.17.min.js/extra",
         ] {
-            let resp = block_on(state.handle(make_request(Http1Method::Get, path, &[])));
+            let resp = block_on(state.handle(local_browser_get(path)));
             assert_eq!(resp.status, 401, "private or unknown route {path}");
         }
         let resp = block_on(state.handle(make_request(
@@ -44278,17 +45835,21 @@ first body
     }
 
     #[test]
-    fn mail_route_accepts_query_token_when_bearer_configured() {
+    fn mail_route_rejects_query_token_when_bearer_configured() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("test-secret-42".to_string()),
             ..Default::default()
         };
         let state = build_state(config);
 
-        // Request with correct ?token= query param should NOT get 401.
-        let req = make_request(Http1Method::Get, "/mail?token=test-secret-42", &[]);
+        // A valid credential in the URL must never authenticate a browser API.
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=test-secret-42",
+            &[],
+        );
         let resp = block_on(state.handle(req));
-        assert_ne!(resp.status, 401, "/mail with correct ?token= must not 401");
+        assert_eq!(resp.status, 401, "query credentials must not authenticate");
     }
 
     #[test]
@@ -44299,7 +45860,11 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail?token=wrong-token", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=wrong-token",
+            &[],
+        );
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "/mail with wrong ?token= must 401");
     }
@@ -44312,45 +45877,53 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "/mail without any token must 401");
     }
 
     #[test]
-    fn mail_subpath_accepts_query_token() {
+    fn mail_subpath_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("abc123".to_string()),
             ..Default::default()
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail/dashboard?token=abc123", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/projects/private/agents?token=abc123",
+            &[],
+        );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/mail/dashboard with correct token must not 401"
+            "mail subpaths must reject credentials in URLs"
         );
     }
 
     #[test]
-    fn mail_route_accepts_percent_encoded_query_token() {
+    fn mail_route_rejects_percent_encoded_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("a+b/c?d=e&f".to_string()),
             ..Default::default()
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail?token=a%2Bb%2Fc%3Fd%3De%26f", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=a%2Bb%2Fc%3Fd%3De%26f",
+            &[],
+        );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/mail with percent-encoded token must authenticate"
+            "percent-encoding must not restore URL credential authentication"
         );
     }
 
     #[test]
-    fn web_dashboard_route_accepts_query_token() {
+    fn web_dashboard_route_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dash-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44358,16 +45931,16 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/web-dashboard?token=dash-secret", &[]);
+        let req = local_browser_get("/web-dashboard?token=dash-secret");
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/web-dashboard query token must authenticate"
+            "/web-dashboard query token must not authenticate"
         );
     }
 
     #[test]
-    fn web_dashboard_state_route_accepts_query_token() {
+    fn web_dashboard_state_route_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dash-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44381,14 +45954,14 @@ first body
             &[],
         );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/web-dashboard/state query token must authenticate"
+            "/web-dashboard/state query token must not authenticate"
         );
     }
 
     #[test]
-    fn web_dashboard_stream_route_accepts_query_token() {
+    fn web_dashboard_stream_route_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dash-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44402,19 +45975,17 @@ first body
             &[],
         );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/web-dashboard/stream query token must authenticate"
+            "/web-dashboard/stream query token must not authenticate"
         );
     }
 
     #[test]
-    fn build_web_ui_url_percent_encodes_token() {
-        let url = build_web_ui_url("100.64.0.1", 8765, Some("a+b/c?d=e&f"));
-        assert_eq!(
-            url,
-            "http://100.64.0.1:8765/mail?token=a%2Bb%2Fc%3Fd%3De%26f"
-        );
+    fn build_web_ui_url_has_no_credential_query() {
+        let url = build_web_ui_url("100.64.0.1", 8765);
+        assert_eq!(url, "http://100.64.0.1:8765/mail");
+        assert!(!url.contains('?'));
     }
 
     #[test]
@@ -44426,7 +45997,7 @@ first body
             ..Default::default()
         };
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(
             resp.status, 401,
@@ -44440,10 +46011,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-only-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "mail-user", "role": "writer" });
+        let claims = scoped_jwt_claims("mail-user", "writer");
         let token = hs256_token(b"jwt-only-secret", &claims);
         let auth = format!("Bearer {token}");
         let req = make_request(
@@ -44468,7 +46039,7 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = local_browser_get("/mail");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let content_type = resp
@@ -44482,12 +46053,12 @@ first body
         );
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
-            body.contains("HTTP_BEARER_TOKEN"),
-            "HTML must mention env var"
+            body.contains("/mail/auth/session"),
+            "HTML must submit credentials to the session exchange"
         );
         assert!(
-            body.contains("How to fix"),
-            "HTML must include remediation steps"
+            body.contains("type=\"password\""),
+            "HTML must use a private credential field"
         );
     }
 
@@ -44500,7 +46071,7 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/web-dashboard", &[]);
+        let req = local_browser_get("/web-dashboard");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let content_type = resp
@@ -44514,8 +46085,8 @@ first body
         );
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
-            body.contains("/web-dashboard"),
-            "HTML must explain dashboard query-token usage"
+            body.contains("Sign in"),
+            "HTML must explain browser session sign-in"
         );
     }
 
@@ -44650,7 +46221,7 @@ first body
     }
 
     #[test]
-    fn e4_no_bearer_config_allows_all_routes() {
+    fn e4_no_bearer_config_rejects_mailbox_reads() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: None,
             http_jwt_enabled: false,
@@ -44658,18 +46229,17 @@ first body
         };
         let state = build_state(config);
 
-        // Without any auth configured, /mail should be accessible.
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox", &[]);
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/mail without auth config must not return 401 (got {})",
+            "mailbox reads require configured authentication (got {})",
             resp.status
         );
     }
 
     #[test]
-    fn e4_html_remediation_contains_localhost_tip() {
+    fn e4_html_remediation_offers_session_sign_in() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44677,13 +46247,13 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = local_browser_get("/mail");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
-            body.contains("localhost"),
-            "HTML remediation must mention localhost access tip"
+            body.contains("Sign in") && !body.contains("?token="),
+            "HTML must offer sign-in without bearer credentials in URLs"
         );
     }
 
@@ -44697,7 +46267,7 @@ first body
         let state = build_state(config);
 
         // /mail/dashboard (browser route) must return HTML 401, not JSON.
-        let req = make_request(Http1Method::Get, "/mail/dashboard", &[]);
+        let req = local_browser_get("/mail/dashboard");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let content_type = resp
@@ -44712,8 +46282,7 @@ first body
     }
 
     #[test]
-    fn e4_query_token_is_constant_time_safe() {
-        // Wrong token must still return 401 (not bypass via timing).
+    fn e4_partial_and_empty_query_credentials_never_authenticate() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("correct-token".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44722,18 +46291,22 @@ first body
         let state = build_state(config);
 
         // Similar-prefix token must fail.
-        let req = make_request(Http1Method::Get, "/mail?token=correct-toke", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=correct-toke",
+            &[],
+        );
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "partial token must not authenticate");
 
         // Empty token must fail.
-        let req = make_request(Http1Method::Get, "/mail?token=", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox?token=", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "empty token must not authenticate");
     }
 
     #[test]
-    fn e4_bearer_header_and_query_token_both_accepted() {
+    fn e4_bearer_header_authenticates_but_query_credentials_do_not() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dual-test-token".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44751,30 +46324,43 @@ first body
         assert_ne!(resp.status, 401, "Bearer header must authenticate");
 
         // Query token auth.
-        let req = make_request(Http1Method::Get, "/mail?token=dual-test-token", &[]);
-        let resp = block_on(state.handle(req));
-        assert_ne!(resp.status, 401, "query token must authenticate");
-
-        // Dashboard query token auth.
         let req = make_request(
             Http1Method::Get,
-            "/web-dashboard?token=dual-test-token",
+            "/mail/api/unified-inbox?token=dual-test-token",
             &[],
         );
         let resp = block_on(state.handle(req));
-        assert_ne!(resp.status, 401, "dashboard query token must authenticate");
+        assert_eq!(resp.status, 401, "query token must not authenticate");
+
+        // Dashboard query token auth.
+        let req = local_browser_get("/web-dashboard?token=dual-test-token");
+        let resp = block_on(state.handle(req));
+        assert_eq!(
+            resp.status, 401,
+            "dashboard query token must not authenticate"
+        );
     }
 
     #[test]
     fn compat_lock_mcp_aliases_all_accepted() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = mcp_agent_mail_core::Config {
+            http_bearer_token: Some("alias-test-authentication-secret-32bytes".to_string()),
+            ..Default::default()
+        };
         let state = build_state(config);
 
         let json_rpc = JsonRpcRequest::new("tools/list", None, 999_i64);
         let body = serde_json::to_vec(&json_rpc).expect("serialize");
 
         for &alias in COMPAT_MCP_ALIASES {
-            let mut req = make_request(Http1Method::Post, alias, &[]);
+            let mut req = make_request(
+                Http1Method::Post,
+                alias,
+                &[(
+                    "Authorization",
+                    "Bearer alias-test-authentication-secret-32bytes",
+                )],
+            );
             req.body = body.clone();
             let resp = block_on(state.handle(req));
             assert_eq!(
@@ -44786,7 +46372,7 @@ first body
 
     #[test]
     fn compat_lock_initialize_handshake_succeeds_on_all_aliases() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         let init_req = serde_json::json!({
@@ -44805,7 +46391,7 @@ first body
         let body = serde_json::to_vec(&init_req).expect("serialize");
 
         for &alias in COMPAT_MCP_ALIASES {
-            let mut req = make_request(Http1Method::Post, alias, &[]);
+            let mut req = authenticated_routing_request(Http1Method::Post, alias, &[]);
             req.body = body.clone();
             let resp = block_on(state.handle(req));
             assert_eq!(
@@ -44852,11 +46438,11 @@ first body
 
     #[test]
     fn compat_lock_get_on_mcp_endpoint_yields_405() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
 
         for &alias in COMPAT_MCP_ALIASES {
-            let req = make_request(Http1Method::Get, &format!("{alias}/"), &[]);
+            let req = authenticated_routing_request(Http1Method::Get, &format!("{alias}/"), &[]);
             let resp = block_on(state.handle(req));
             assert_eq!(
                 resp.status, 405,
@@ -44930,7 +46516,7 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let now = i64::try_from(
@@ -44941,11 +46527,9 @@ first body
         )
         .expect("timestamp fits i64");
         // Use exp = now - 1 to ensure the token is definitely expired
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "exp": now - 1
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iat"] = serde_json::json!(now - 300);
+        claims["exp"] = serde_json::json!(now - 1);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -44978,16 +46562,12 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        // Set iat to year 2100
-        let future_iat = 4_102_444_800_i64;
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "iat": future_iat
-        });
+        let future_iat = chrono::Utc::now().timestamp() + 60;
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iat"] = serde_json::json!(future_iat);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45010,11 +46590,7 @@ first body
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
-        // Note: JWT standard doesn't require iat validation by default, but
-        // tokens from the future are suspicious. If the implementation doesn't
-        // reject future iat, this test documents that behavior.
-        // The jsonwebtoken crate does NOT validate iat by default, so this may allow.
-        // This test documents the actual behavior.
+        assert_unauthorized(&resp.expect("future iat must be rejected"));
     }
 
     #[test]
@@ -45070,11 +46646,11 @@ first body
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let jwt_token = hs256_token(b"jwt-secret", &claims);
         let auth = format!("Bearer {jwt_token}");
 
@@ -45142,11 +46718,11 @@ first body
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let jwt_token = hs256_token(b"jwt-secret", &claims);
         let auth = format!("Bearer {jwt_token}");
 
@@ -45166,9 +46742,9 @@ first body
     }
 
     #[test]
-    fn localhost_bypass_allows_unauthenticated_when_enabled() {
-        // When http_allow_localhost_unauthenticated=true and request is from
-        // localhost (127.0.0.1), no auth should be required.
+    fn legacy_localhost_bypass_does_not_authenticate_loopback() {
+        // The legacy flag cannot grant authentication, even in directly
+        // constructed state that bypasses startup configuration validation.
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("secret-token".to_string()),
             http_jwt_enabled: false,
@@ -45178,14 +46754,13 @@ first body
         };
         let state = build_state(config);
 
-        let json_rpc = JsonRpcRequest::new("tools/list", None, 1);
         let local_peer = SocketAddr::from(([127, 0, 0, 1], 1234));
 
         // Request without any Authorization header
         let req = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(local_peer));
-        let resp = block_on(state.check_rbac_and_rate_limit(&req, &json_rpc));
+        let resp = block_on(state.check_bearer_auth(&req));
         write_jwt_artifact(
-            "localhost_bypass_allows_unauthenticated_when_enabled",
+            "legacy_localhost_bypass_does_not_authenticate_loopback",
             &serde_json::json!({
                 "config": {
                     "http_allow_localhost_unauthenticated": true,
@@ -45197,14 +46772,11 @@ first body
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
-        assert!(
-            resp.is_none(),
-            "localhost bypass should allow unauthenticated requests from 127.0.0.1"
-        );
+        assert_unauthorized(&resp.expect("loopback must authenticate"));
     }
 
     #[test]
-    fn localhost_bypass_allows_unauthenticated_when_jwt_enabled() {
+    fn legacy_localhost_bypass_does_not_authenticate_with_jwt_enabled() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-secret".to_string()),
@@ -45224,27 +46796,27 @@ first body
 
         let resp = block_on(state.handle(req));
         assert_eq!(
-            resp.status, 200,
-            "localhost bypass must allow unauthenticated requests even when JWT auth is enabled"
+            resp.status, 401,
+            "legacy localhost bypass must not authenticate requests"
         );
     }
 
     #[test]
-    fn localhost_bypass_preserves_valid_jwt_sub_for_rate_limit_identity() {
+    fn loopback_valid_jwt_sub_is_used_for_rate_limit_identity() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
-            http_allow_localhost_unauthenticated: true,
+            http_allow_localhost_unauthenticated: false,
             http_rbac_enabled: false,
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims_a = serde_json::json!({ "sub": "local-user-a", "role": "writer" });
-        let claims_b = serde_json::json!({ "sub": "local-user-b", "role": "writer" });
+        let claims_a = scoped_jwt_claims("local-user-a", "writer");
+        let claims_b = scoped_jwt_claims("local-user-b", "writer");
         let auth_a = format!("Bearer {}", hs256_token(b"secret", &claims_a));
         let auth_b = format!("Bearer {}", hs256_token(b"secret", &claims_b));
         let json_rpc = JsonRpcRequest::new(
@@ -45331,10 +46903,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45368,10 +46940,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "mystery" });
+        let claims = scoped_jwt_claims("user-123", "mystery");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45410,17 +46982,13 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
         let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,  // valid expiry
-            "iat": now,
-            "nbf": now + 300,  // not valid for another 5 minutes
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["nbf"] = serde_json::json!(now + 60);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45438,7 +47006,7 @@ first body
             &serde_json::json!({
                 "claims": claims,
                 "now": now,
-                "nbf": now + 300,
+                "nbf": now + 60,
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
@@ -45455,10 +47023,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45492,10 +47060,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45528,10 +47096,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45558,10 +47126,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45596,16 +47164,11 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,
-            "iat": now,
-        });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"jwt-secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45641,17 +47204,12 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
         // Token signed with wrong secret
-        let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,
-            "iat": now,
-        });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"wrong-secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45689,17 +47247,12 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_algorithms: vec!["RS256".to_string()], // only RS256 allowed
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
         // Sign with HS256 but config only allows RS256
-        let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,
-            "iat": now,
-        });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45734,14 +47287,12 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         // Multiple roles as array
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": ["reader", "writer", "auditor"]
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["role"] = serde_json::json!(["reader", "writer", "auditor"]);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 

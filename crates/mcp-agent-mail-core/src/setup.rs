@@ -13125,9 +13125,9 @@ mod tests {
         }
         write!(
             script,
-            "umask {mask:03o}\nif setup_single_toml_config codex \"$1\" am; then\n\
+            "umask {mask:03o}\noriginal_umask=$(umask)\nif setup_single_toml_config codex \"$1\" am; then\n\
              printf 'OK:\\n'\nelse\nrc=$?\n[ \"$rc\" = 1 ] || exit \"$rc\"\n\
-             printf 'SKIP:\\n'\nfi\n"
+             printf 'SKIP:\\n'\nfi\n[ \"$(umask)\" = \"$original_umask\" ] || exit 9\n"
         )
         .unwrap();
         let mut child = Command::new("bash")

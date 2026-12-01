@@ -212,7 +212,7 @@
               <div class="flex items-start justify-between mb-3">
                 <div class="flex-1 min-w-0">
                   <h3 class="text-lg font-semibold text-slate-900 dark:text-white group-hover:text-primary-600 dark:group-hover:text-primary-400 transition-colors line-clamp-1 mb-2">
-                    <a :href="window.agentMailAppendAuth(`/mail/{{ project.slug }}/message/${item.id}`)"
+                    <a :href="`/mail/{{ project.slug }}/message/${item.id}`"
                        class="after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-primary-500 focus-visible:after:rounded-lg"
                        x-text="item.subject || '(No subject)'"></a>
                   </h3>
@@ -228,7 +228,7 @@
                       <span x-text="formatTimestampLocal(item.created) || item.created"></span>
                     </div>
                     <template x-if="item.thread_url">
-                      <a :href="window.agentMailAppendAuth(item.thread_url)"
+                      <a :href="item.thread_url"
                          class="relative z-10 flex items-center gap-1.5 min-w-0 px-2 py-1 bg-primary-100 dark:bg-primary-900/30 hover:bg-primary-200 dark:hover:bg-primary-800/40 text-primary-700 dark:text-primary-300 rounded-md transition-colors focus-visible:ring-2 focus-visible:ring-primary-500"
                          :aria-label="'Open thread ' + item.thread_id">
                         <i data-lucide="messages-square" class="w-3.5 h-3.5"></i>
@@ -454,7 +454,7 @@
           const projectSlug = {{ project.slug | tojson }};
           const agentName = {{ agent | tojson }};
 
-          const response = await fetch(window.agentMailAppendAuth(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-read`), {
+          const response = await fetch(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-read`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -513,7 +513,7 @@
           const projectSlug = {{ project.slug | tojson }};
           const agentName = {{ agent | tojson }};
 
-          const response = await fetch(window.agentMailAppendAuth(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-all-read`), {
+          const response = await fetch(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-all-read`, {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',

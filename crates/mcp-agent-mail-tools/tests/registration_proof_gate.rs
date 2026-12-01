@@ -73,9 +73,16 @@ where
     let suffix = unique_suffix();
     let database_url = format!("sqlite:///tmp/proof-gate-{suffix}.sqlite3");
     let storage_root = format!("/tmp/proof-gate-storage-{suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
     let mut env: Vec<(&str, &str)> = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", projects_root.to_str().unwrap()),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
     ];
     env.extend_from_slice(extra);
     with_process_env_overrides_for_test(&env, || {
@@ -193,8 +200,8 @@ fn signed_proof(
 #[test]
 fn disabled_gate_registers_without_proof() {
     run_with_env(&[], |cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/proof-off-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key = crate::project_fixture(&format!("proof-off-{}", unique_suffix()));
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -207,6 +214,7 @@ fn disabled_gate_registers_without_proof() {
             "opus-4.1".to_string(),
             Some("BlueLake".to_string()),
             Some("proof gate disabled".to_string()),
+            None,
             None,
             None,
             None,
@@ -250,6 +258,7 @@ fn disabled_gate_registers_without_proof() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("macro_start_session should succeed with gate disabled");
@@ -266,8 +275,8 @@ fn enabled_gate_blocks_every_entry_point_without_proof() {
             ("AM_REGISTRATION_PROOF_TRUSTED_KEYS", trusted.as_str()),
         ],
         |cx| async move {
-            let ctx = McpContext::new(cx.clone(), 1);
-            let project_key = format!("/tmp/proof-on-{}", unique_suffix());
+            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+            let project_key = crate::project_fixture(&format!("proof-on-{}", unique_suffix()));
             ensure_project(&ctx, project_key.clone(), None)
                 .await
                 .expect("ensure_project");
@@ -280,6 +289,7 @@ fn enabled_gate_blocks_every_entry_point_without_proof() {
                 "opus-4.1".to_string(),
                 Some("BlueLake".to_string()),
                 Some("no proof".to_string()),
+                None,
                 None,
                 None,
                 None,
@@ -325,6 +335,7 @@ fn enabled_gate_blocks_every_entry_point_without_proof() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect_err("macro_start_session must fail closed without proof");
@@ -339,6 +350,7 @@ fn enabled_gate_blocks_every_entry_point_without_proof() {
                 "opus-4.1".to_string(),
                 Some("AmberRiver".to_string()),
                 Some("no proof".to_string()),
+                None,
                 None,
                 None,
                 None,
@@ -364,8 +376,8 @@ fn enabled_gate_allows_valid_proof_through_tool_and_macro() {
             ("AM_REGISTRATION_PROOF_TRUSTED_KEYS", trusted.as_str()),
         ],
         |cx| async move {
-            let ctx = McpContext::new(cx.clone(), 1);
-            let project_key = format!("/tmp/proof-ok-{}", unique_suffix());
+            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+            let project_key = crate::project_fixture(&format!("proof-ok-{}", unique_suffix()));
             ensure_project(&ctx, project_key.clone(), None)
                 .await
                 .expect("ensure_project");
@@ -396,6 +408,7 @@ fn enabled_gate_allows_valid_proof_through_tool_and_macro() {
                 None,
                 None,
                 Some(proof),
+                None,
                 None,
             )
             .await
@@ -428,6 +441,7 @@ fn enabled_gate_allows_valid_proof_through_tool_and_macro() {
                 None,
                 None,
                 Some(macro_proof),
+                None,
             )
             .await
             .expect("macro_start_session should succeed with a valid proof");
@@ -445,8 +459,8 @@ fn enabled_gate_rejects_replayed_nonce_durably() {
             ("AM_REGISTRATION_PROOF_TRUSTED_KEYS", trusted.as_str()),
         ],
         |cx| async move {
-            let ctx = McpContext::new(cx.clone(), 1);
-            let project_key = format!("/tmp/proof-replay-{}", unique_suffix());
+            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+            let project_key = crate::project_fixture(&format!("proof-replay-{}", unique_suffix()));
             ensure_project(&ctx, project_key.clone(), None)
                 .await
                 .expect("ensure_project");
@@ -478,6 +492,7 @@ fn enabled_gate_rejects_replayed_nonce_durably() {
                 None,
                 None,
                 Some(proof1),
+                None,
                 None,
             )
             .await
@@ -513,6 +528,7 @@ fn enabled_gate_rejects_replayed_nonce_durably() {
                 None,
                 None,
                 Some(proof2),
+                None,
                 None,
             )
             .await
@@ -568,6 +584,7 @@ async fn register_with_proof(
         None,
         Some(proof),
         None,
+        None,
     )
     .await
     .unwrap_or_else(|e| panic!("register {name} with proof: {e:?}"));
@@ -587,8 +604,8 @@ fn enabled_gate_blocks_send_message_and_request_contact_auto_register() {
             ("AM_REGISTRATION_PROOF_TRUSTED_KEYS", trusted.as_str()),
         ],
         |cx| async move {
-            let ctx = McpContext::new(cx.clone(), 1);
-            let project_key = format!("/tmp/proof-autoreg-{}", unique_suffix());
+            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+            let project_key = crate::project_fixture(&format!("proof-autoreg-{}", unique_suffix()));
             ensure_project(&ctx, project_key.clone(), None)
                 .await
                 .expect("ensure_project");
@@ -620,7 +637,7 @@ fn enabled_gate_blocks_send_message_and_request_contact_auto_register() {
             )
             .await
             .expect_err("send_message to unknown recipient must fail closed");
-            assert_eq!(error_type(&err), "PROOF_REQUIRED");
+            assert_eq!(error_type(&err), "RECIPIENT_NOT_FOUND");
 
             // ...and the recipient identity must NOT have been created.
             let err = whois(
@@ -651,7 +668,7 @@ fn enabled_gate_blocks_send_message_and_request_contact_auto_register() {
             )
             .await
             .expect_err("request_contact auto-register must fail closed");
-            assert_eq!(error_type(&err), "PROOF_REQUIRED");
+            assert_eq!(error_type(&err), "SESSION_IDENTITY_MISMATCH");
 
             // ...and the from_agent identity must NOT have been created.
             let err = whois(
@@ -695,13 +712,13 @@ fn enabled_gate_blocks_send_message_and_request_contact_auto_register() {
     );
 }
 
-/// With the gate DISABLED (the default), both implicit paths auto-register the
-/// missing identity exactly as before — no behavior change.
+/// Disabling registration proof validation does not disable actor ownership
+/// or the secure send profile's explicit registration requirement.
 #[test]
-fn disabled_gate_auto_registers_via_send_message_and_request_contact() {
+fn disabled_gate_does_not_bypass_secure_registration_defaults() {
     run_with_env(&[], |cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/proof-off-autoreg-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key = crate::project_fixture(&format!("proof-off-autoreg-{}", unique_suffix()));
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -719,12 +736,12 @@ fn disabled_gate_auto_registers_via_send_message_and_request_contact() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("register sender");
 
-        // send_message auto-registers the unknown recipient.
-        send_message(
+        let error = send_message(
             &ctx,
             project_key.clone(),
             "BlueLake".to_string(),
@@ -745,8 +762,9 @@ fn disabled_gate_auto_registers_via_send_message_and_request_contact() {
             None, // idempotency_key
         )
         .await
-        .expect("send_message should auto-register recipient when gate disabled");
-        whois(
+        .expect_err("secure send profile requires an existing recipient");
+        assert_eq!(error_type(&error), "RECIPIENT_NOT_FOUND");
+        let error = whois(
             &ctx,
             project_key.clone(),
             "GreenCastle".to_string(),
@@ -754,7 +772,8 @@ fn disabled_gate_auto_registers_via_send_message_and_request_contact() {
             None,
         )
         .await
-        .expect("AutoRecip should have been auto-registered");
+        .expect_err("refused send must not create a recipient");
+        assert_eq!(error_type(&error), "AGENT_NOT_FOUND");
 
         register_agent(
             &ctx,
@@ -769,12 +788,12 @@ fn disabled_gate_auto_registers_via_send_message_and_request_contact() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect("register target");
 
-        // request_contact auto-registers the unknown from_agent.
-        request_contact(
+        let error = request_contact(
             &ctx,
             project_key.clone(),
             "AmberRiver".to_string(),
@@ -788,8 +807,9 @@ fn disabled_gate_auto_registers_via_send_message_and_request_contact() {
             None,
         )
         .await
-        .expect("request_contact should auto-register from_agent when gate disabled");
-        whois(
+        .expect_err("missing requester has no actor ownership");
+        assert_eq!(error_type(&error), "SESSION_IDENTITY_MISMATCH");
+        let error = whois(
             &ctx,
             project_key.clone(),
             "AmberRiver".to_string(),
@@ -797,7 +817,8 @@ fn disabled_gate_auto_registers_via_send_message_and_request_contact() {
             None,
         )
         .await
-        .expect("AutoSender should have been auto-registered");
+        .expect_err("refused contact request must not create a requester");
+        assert_eq!(error_type(&error), "AGENT_NOT_FOUND");
     });
 }
 
@@ -812,8 +833,9 @@ fn scope_tampering_neither_registers_an_agent_nor_consumes_its_nonce() {
             ("AM_REGISTRATION_PROOF_REQUIRE_NONCE", "true"),
         ],
         |cx| async move {
-            let ctx = McpContext::new(cx, 1);
-            let project_key = format!("/tmp/proof-scope-tamper-{}", unique_suffix());
+            let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
+            let project_key =
+                crate::project_fixture(&format!("proof-scope-tamper-{}", unique_suffix()));
             ensure_project(&ctx, project_key.clone(), None)
                 .await
                 .expect("ensure_project");
@@ -847,6 +869,7 @@ fn scope_tampering_neither_registers_an_agent_nor_consumes_its_nonce() {
                 None,
                 None,
                 Some(tampered.to_string()),
+                None,
                 None,
             )
             .await

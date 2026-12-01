@@ -392,6 +392,7 @@ fn spawn_inner_child(
         .env(inner_env, "1")
         .env(SCRATCH_ENV, scratch)
         .env(PROJECT_ENV, project_dir)
+        .env("PROJECT_ALLOWED_ROOTS", project_dir)
         .env("STORAGE_ROOT", storage_root)
         .env("DATABASE_URL", database_url)
         // The scratch project lives under a private tempdir, and STORAGE_ROOT is
@@ -549,7 +550,7 @@ fn run_selftest_sequence_in_process(project_key: &str) -> WriteSelftestReport {
     let project_key = project_key.to_string();
     let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
     rt.block_on(async move {
-        let ctx = McpContext::new(cx, 1);
+        let ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
         let mut steps: Vec<StepResult> = Vec::new();
 
         // 1: ensure_project
@@ -575,6 +576,7 @@ fn run_selftest_sequence_in_process(project_key: &str) -> WriteSelftestReport {
             None,
             None,
             None,
+            None,
         )
         .await
         {
@@ -593,6 +595,7 @@ fn run_selftest_sequence_in_process(project_key: &str) -> WriteSelftestReport {
             "selftest".to_string(),
             Some(RECIPIENT.to_string()),
             Some("doctor write-selftest recipient".to_string()),
+            None,
             None,
             None,
             None,
@@ -953,7 +956,10 @@ fn run_mcp_inner() -> CliResult<()> {
         }
     };
 
-    let report = run_mcp_selftest_in_process(&project_key);
+    let report = crate::context::run_async(async {
+        let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
+        Ok(run_mcp_selftest_in_process(&cx, &project_key))
+    })?;
     let mut value = report.to_json();
     if let Value::Object(ref mut map) = value {
         map.insert("isolation_verified".to_string(), Value::Bool(true));
@@ -1022,7 +1028,7 @@ fn tools_call_request(name: &str, arguments: Value, id: i64) -> fastmcp::JsonRpc
 
 /// Run the MCP decode self-test against the (scratch) global config + pool.
 /// Reused by the inner child and by in-process tests.
-fn run_mcp_selftest_in_process(project_key: &str) -> McpSelftestReport {
+fn run_mcp_selftest_in_process(cx: &asupersync::Cx, project_key: &str) -> McpSelftestReport {
     use fastmcp::{JsonRpcMessage, StdioTransport, Transport};
     use std::io::Cursor;
 
@@ -1032,12 +1038,11 @@ fn run_mcp_selftest_in_process(project_key: &str) -> McpSelftestReport {
 
     // Check 1: a valid `initialize` frame must decode as a request.
     {
-        let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
         match serde_json::to_vec(&build_initialize_request(1)) {
             Ok(mut bytes) => {
                 bytes.push(b'\n');
                 let mut transport = StdioTransport::new(Cursor::new(bytes), Vec::new());
-                match transport.recv(&cx) {
+                match transport.recv(cx) {
                     Ok(JsonRpcMessage::Request(req)) if req.method == "initialize" => {
                         checks.push(CheckResult::pass("decode_round_trip"));
                     }
@@ -1069,10 +1074,9 @@ fn run_mcp_selftest_in_process(project_key: &str) -> McpSelftestReport {
 
     // Check 2: the L2 malformed frame MUST be rejected as a protocol error.
     {
-        let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE);
         let mut transport =
             StdioTransport::new(Cursor::new(L2_MALFORMED_FIXTURE.to_vec()), Vec::new());
-        match transport.recv(&cx) {
+        match transport.recv(cx) {
             Err(_) => checks.push(CheckResult::pass_with(
                 "decode_failure_detected",
                 "malformed JSON-RPC correctly surfaced as a protocol decode error".to_string(),

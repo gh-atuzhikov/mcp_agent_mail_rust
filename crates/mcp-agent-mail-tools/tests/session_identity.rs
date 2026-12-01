@@ -1,4 +1,4 @@
-//! GH#279: opt-in MCP session-bound agent identity, through the real tool
+//! GH#279: MCP session-bound agent identity, through the real tool
 //! entry points.
 //!
 //! With `MESSAGING_SESSION_IDENTITY` on, a session that created an identity
@@ -62,9 +62,17 @@ where
     let db_path = format!("/tmp/session-identity-{suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/session-identity-storage-{suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
+    let projects_path = projects_root.to_str().unwrap();
     let env = [
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", projects_path),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
         ("WORKTREES_ENABLED", if worktrees { "1" } else { "0" }),
         (
             "MESSAGING_SESSION_IDENTITY",
@@ -110,6 +118,9 @@ async fn create_identity(ctx: &McpContext, project: &str) -> String {
     .expect("identity JSON");
     assert!(created.get("registration_token").is_none());
     let name = created["name"].as_str().expect("agent name").to_string();
+    if !Config::get().messaging_session_identity {
+        return name;
+    }
     mcp_agent_mail_tools::contacts::set_contact_policy(
         ctx,
         project.to_string(),
@@ -264,7 +275,7 @@ fn session_bound_identity_sends_without_a_token_and_cannot_be_borrowed() {
         let session_a = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let session_b = McpContext::with_state(cx.clone(), 2, SessionState::new());
         let stateless = McpContext::with_state(cx.clone(), 3, SessionState::new());
-        let project = format!("/tmp/session-identity-{}", unique_suffix());
+        let project = crate::project_fixture(&format!("session-identity-{}", unique_suffix()));
         ensure_project(&session_a, project.clone(), None)
             .await
             .expect("ensure project");
@@ -314,6 +325,7 @@ fn session_bound_identity_sends_without_a_token_and_cannot_be_borrowed() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect_err("borrowed re-registration");
@@ -323,31 +335,28 @@ fn session_bound_identity_sends_without_a_token_and_cannot_be_borrowed() {
 }
 
 #[test]
-fn unbound_sessions_keep_the_trusted_local_contract() {
+fn unbound_sessions_require_identity_proof() {
     run_with_session_identity(true, false, |cx| async move {
         let session = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-identity-{}", unique_suffix());
+        let project = crate::project_fixture(&format!("session-identity-{}", unique_suffix()));
         ensure_project(&session, project.clone(), None)
             .await
             .expect("ensure project");
         let alice = create_identity(&session, &project).await;
         let bob = create_identity(&other, &project).await;
 
-        // A session holding no identity in the project may act as any agent,
-        // unverified, exactly as without the feature.
+        // An empty session has no authority over an existing identity.
         let stateless = McpContext::with_state(cx.clone(), 3, SessionState::new());
-        let sent = send_as(&stateless, &project, &alice, &bob)
+        let error = send_as(&stateless, &project, &alice, &bob)
             .await
-            .expect("trusted-local send");
-        assert_eq!(sent["verified_sender"], false);
-        assert!(sent.get("sender_verification").is_none());
+            .expect_err("unbound send");
+        assert_eq!(error, "SESSION_IDENTITY_MISMATCH");
         assert_eq!(
             inbox(&stateless, &project, &bob)
                 .await
-                .expect("inbox")
-                .len(),
-            1
+                .expect_err("unbound inbox"),
+            "SESSION_IDENTITY_MISMATCH"
         );
 
         // Registering a new agent by name binds it to that session.
@@ -359,6 +368,7 @@ fn unbound_sessions_keep_the_trusted_local_contract() {
                 "codex-cli".to_string(),
                 "gpt-5".to_string(),
                 Some("PurpleHill".to_string()),
+                None,
                 None,
                 None,
                 None,
@@ -390,7 +400,8 @@ fn registration_refresh_preserves_canonical_session_ownership() {
     run_with_session_identity(true, true, |cx| async move {
         let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-registration-refresh-{}", unique_suffix());
+        let project =
+            crate::project_fixture(&format!("session-registration-refresh-{}", unique_suffix()));
         ensure_project(&owner, project.clone(), None)
             .await
             .expect("project");
@@ -411,6 +422,7 @@ fn registration_refresh_preserves_canonical_session_ownership() {
                 Some("updated task".to_string()),
                 None,
                 Some(true),
+                None,
                 None,
                 None,
                 None,
@@ -442,7 +454,8 @@ fn registering_existing_agent_with_reused_id_does_not_bind_it() {
     run_with_session_identity(true, true, |cx| async move {
         let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let stale = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-reused-registration-{}", unique_suffix());
+        let project =
+            crate::project_fixture(&format!("session-reused-registration-{}", unique_suffix()));
         ensure_project(&owner, project.clone(), None)
             .await
             .expect("project");
@@ -459,11 +472,28 @@ fn registering_existing_agent_with_reused_id_does_not_bind_it() {
         };
         mcp_agent_mail_tools::session_identity::bind(&stale, &previous);
         let before = mcp_agent_mail_tools::session_identity::session_bindings(&stale);
-        register_named(&stale, &project, "PurpleHill").await;
+        let error = register_agent(
+            &stale,
+            project.clone(),
+            "codex-cli".to_string(),
+            "gpt-5".to_string(),
+            Some("PurpleHill".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .expect_err("a reused numeric id is not registration authority");
+        assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
         assert_eq!(
             mcp_agent_mail_tools::session_identity::session_bindings(&stale),
             before,
-            "trusted-local profile refresh must not promote a reused id to ownership"
+            "refused profile refresh must not promote a reused id to ownership"
         );
         let refreshed = stored_agent(&cx, &project, "PurpleHill").await;
         assert!(!mcp_agent_mail_tools::session_identity::holds(
@@ -530,7 +560,8 @@ fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
         run_with_session_identity(true, fail_closed, |cx| async move {
             let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
             let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
-            let project = format!("/tmp/session-incarnation-{}", unique_suffix());
+            let project =
+                crate::project_fixture(&format!("session-incarnation-{}", unique_suffix()));
             ensure_project(&owner, project.clone(), None)
                 .await
                 .expect("project");
@@ -601,6 +632,7 @@ fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect_err("old ownership cannot re-register the replacement");
@@ -635,7 +667,8 @@ fn bearer_rotation_and_revocation_preserve_real_session_ownership() {
     run_with_session_identity(true, true, |cx| async move {
         let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-token-independent-{}", unique_suffix());
+        let project =
+            crate::project_fixture(&format!("session-token-independent-{}", unique_suffix()));
         ensure_project(&owner, project.clone(), None)
             .await
             .expect("project");
@@ -679,7 +712,7 @@ fn contact_mutations_authorize_the_requester_recipient_and_policy_owner() {
     run_with_session_identity(true, false, |cx| async move {
         let session_a = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let session_b = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-contacts-{}", unique_suffix());
+        let project = crate::project_fixture(&format!("session-contacts-{}", unique_suffix()));
         ensure_project(&session_a, project.clone(), None)
             .await
             .expect("ensure project");
@@ -783,14 +816,15 @@ fn handshake_preflights_both_actors_before_creating_links_agents_or_projects() {
     run_with_session_identity(true, false, |cx| async move {
         let session_a = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let session_b = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-handshake-{}", unique_suffix());
+        let project = crate::project_fixture(&format!("session-handshake-{}", unique_suffix()));
         ensure_project(&session_a, project.clone(), None)
             .await
             .expect("ensure project");
         let alice = create_identity(&session_a, &project).await;
         let bob = create_identity(&session_b, &project).await;
         let before_links = contact_rows(&cx, &project, &bob).await;
-        let missing_project = format!("/tmp/session-handshake-missing-{}", unique_suffix());
+        let missing_project =
+            crate::project_fixture(&format!("session-handshake-missing-{}", unique_suffix()));
 
         let error = handshake(&session_a, &project, &alice, &bob, None, true)
             .await
@@ -859,8 +893,8 @@ fn cross_project_contacts_check_the_recipient_binding_in_its_own_project() {
     run_with_session_identity(true, false, |cx| async move {
         let session_a = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let session_b = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let source = format!("/tmp/session-contact-source-{}", unique_suffix());
-        let target = format!("/tmp/session-contact-target-{}", unique_suffix());
+        let source = crate::project_fixture(&format!("session-contact-source-{}", unique_suffix()));
+        let target = crate::project_fixture(&format!("session-contact-target-{}", unique_suffix()));
         ensure_project(&session_a, source.clone(), None)
             .await
             .expect("source project");
@@ -889,12 +923,11 @@ fn cross_project_contacts_check_the_recipient_binding_in_its_own_project() {
         .await
         .expect("the bound recipient decides even with another source-project identity");
 
-        // Existing per-project contract: no target-project binding leaves
-        // that project's trusted-local authorization unchanged.
-        let approved = handshake(&session_a, &source, &alice, &bob, Some(&target), true)
+        // Source ownership cannot approve a contact as the target identity.
+        let error = handshake(&session_a, &source, &alice, &bob, Some(&target), true)
             .await
-            .expect("unbound target project retains trusted-local behavior");
-        assert_eq!(approved["response"]["approved"], true);
+            .expect_err("unbound target project");
+        assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
 
         let _other_target_identity = create_identity(&session_a, &target).await;
         let before_links = contact_rows(&cx, &target, &bob).await;
@@ -942,7 +975,8 @@ fn implicit_contact_registration_does_not_borrow_or_establish_session_identity()
     run_with_session_identity(true, false, |cx| async move {
         let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let unbound = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-implicit-contact-{}", unique_suffix());
+        let project =
+            crate::project_fixture(&format!("session-implicit-contact-{}", unique_suffix()));
         ensure_project(&owner, project.clone(), None)
             .await
             .expect("ensure project");
@@ -972,36 +1006,28 @@ fn implicit_contact_registration_does_not_borrow_or_establish_session_identity()
             asupersync::OutcomeError::Err(mcp_agent_mail_db::DbError::NotFound { .. })
         ));
 
-        // The same first-use macro remains valid for a trusted-local caller:
-        // implicit registration must not acquire a new binding mid-handshake.
-        let approved = handshake(&unbound, &project, implicit_requester, &target, None, true)
+        let error = handshake(&unbound, &project, implicit_requester, &target, None, true)
             .await
-            .expect("unbound implicit requester can complete its handshake");
-        assert_eq!(approved["response"]["approved"], true);
+            .expect_err("unbound implicit registration cannot establish authority");
+        assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
         assert_eq!(
             mcp_agent_mail_tools::session_identity::session_bindings(&unbound),
             Vec::new()
         );
-        let before = serde_json::to_value(stored_agent(&cx, &project, implicit_requester).await)
-            .expect("implicit requester snapshot");
         let error = request(&owner, &project, implicit_requester, &target, None)
             .await
             .expect_err("naming an implicit requester still does not confer ownership");
         assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
-        assert_eq!(
-            serde_json::to_value(stored_agent(&cx, &project, implicit_requester).await)
-                .expect("implicit requester snapshot"),
-            before
-        );
     });
 }
 
 #[test]
-fn disabled_session_identity_preserves_trusted_local_contact_macros() {
+fn disabled_session_identity_does_not_grant_contact_authority() {
     run_with_session_identity(false, false, |cx| async move {
         let session_a = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let session_b = McpContext::with_state(cx.clone(), 2, SessionState::new());
-        let project = format!("/tmp/session-contact-default-{}", unique_suffix());
+        let project =
+            crate::project_fixture(&format!("session-contact-default-{}", unique_suffix()));
         ensure_project(&session_a, project.clone(), None)
             .await
             .expect("ensure project");
@@ -1012,11 +1038,11 @@ fn disabled_session_identity_preserves_trusted_local_contact_macros() {
             Vec::new()
         );
 
-        let approved = handshake(&session_a, &project, &bob, &alice, None, true)
+        let error = handshake(&session_a, &project, &bob, &alice, None, true)
             .await
-            .expect("trusted-local handshake may act as both named agents");
-        assert_eq!(approved["response"]["approved"], true);
-        respond_contact(
+            .expect_err("disabled binding is not ownership proof");
+        assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
+        let error = respond_contact(
             &session_b,
             project.clone(),
             alice,
@@ -1026,18 +1052,21 @@ fn disabled_session_identity_preserves_trusted_local_contact_macros() {
             None,
         )
         .await
-        .expect("trusted-local recipient response");
-        set_contact_policy(
+        .expect_err("recipient proof required");
+        assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
+        let before = stored_agent(&cx, &project, &bob).await.contact_policy;
+        let error = set_contact_policy(
             &session_a,
             project.clone(),
             bob.clone(),
             "block_all".to_string(),
         )
         .await
-        .expect("trusted-local policy update");
+        .expect_err("policy proof required");
+        assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
         assert_eq!(
             stored_agent(&cx, &project, &bob).await.contact_policy,
-            "block_all"
+            before
         );
     });
 }
@@ -1056,9 +1085,13 @@ async fn register_named(ctx: &McpContext, project: &str, name: &str) {
         None,
         None,
         None,
+        None,
     )
     .await
     .expect("register named identity");
+    if !Config::get().messaging_session_identity {
+        return;
+    }
     set_contact_policy(
         ctx,
         project.to_string(),
@@ -1067,6 +1100,82 @@ async fn register_named(ctx: &McpContext, project: &str, name: &str) {
     )
     .await
     .expect("open named identity contacts");
+}
+
+#[test]
+fn reconnect_requires_the_current_private_registration_token() {
+    run_with_session_identity(true, true, |cx| async move {
+        let original = McpContext::with_state(cx.clone(), 1, SessionState::new());
+        let attacker = McpContext::with_state(cx.clone(), 2, SessionState::new());
+        let reconnect = McpContext::with_state(cx.clone(), 3, SessionState::new());
+        let project = crate::project_fixture(&format!("session-reconnect-{}", unique_suffix()));
+        ensure_project(&original, project.clone(), None)
+            .await
+            .unwrap();
+        register_named(&original, &project, "BlueLake").await;
+        let token = stored_token(&cx, &project, "BlueLake")
+            .await
+            .expect("private registration token");
+        let before = serde_json::to_value(stored_agent(&cx, &project, "BlueLake").await).unwrap();
+        for supplied in [None, Some("incorrect-private-token".to_string())] {
+            let error = register_agent(
+                &attacker,
+                project.clone(),
+                "attacker".to_string(),
+                "attacker".to_string(),
+                Some("BlueLake".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                supplied.clone(),
+            )
+            .await
+            .expect_err("a separate client cannot take over a named identity");
+            assert_eq!(
+                tool_error_code(&error),
+                Some(if supplied.is_some() {
+                    "AUTHENTICATION_REQUIRED"
+                } else {
+                    "SESSION_IDENTITY_MISMATCH"
+                })
+            );
+            assert_eq!(
+                serde_json::to_value(stored_agent(&cx, &project, "BlueLake").await).unwrap(),
+                before
+            );
+            assert_eq!(
+                mcp_agent_mail_tools::session_identity::session_bindings(&attacker),
+                [] as [mcp_agent_mail_tools::session_identity::SessionBinding; 0]
+            );
+        }
+        register_agent(
+            &reconnect,
+            project.clone(),
+            "reconnected-client".to_string(),
+            "model".to_string(),
+            Some("BlueLake".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            Some(token),
+        )
+        .await
+        .expect("retained private credential permits reconnect");
+        inbox(&reconnect, &project, "BlueLake")
+            .await
+            .expect("reconnect established session ownership");
+        inbox(&original, &project, "BlueLake")
+            .await
+            .expect("existing session still owns the same incarnation");
+    });
 }
 
 async fn product_inbox(
@@ -1097,8 +1206,8 @@ fn product_inbox_authorizes_every_project_before_returning_body_or_metadata() {
             let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
             let unbound = McpContext::with_state(cx.clone(), 3, SessionState::new());
             let suffix = unique_suffix();
-            let first = format!("/tmp/session-product-first-{suffix}");
-            let second = format!("/tmp/session-product-second-{suffix}");
+            let first = crate::project_fixture(&format!("session-product-first-{suffix}"));
+            let second = crate::project_fixture(&format!("session-product-second-{suffix}"));
             let product = format!("session-product-{suffix}");
             ensure_product(&owner, None, Some(product.clone()))
                 .await
@@ -1113,6 +1222,13 @@ fn product_inbox_authorizes_every_project_before_returning_body_or_metadata() {
             }
             register_named(&owner, &first, "BlueLake").await;
             register_named(&other, &second, "BlueLake").await;
+            if !enabled {
+                let error = product_inbox(&owner, &product, "BlueLake", true, 50)
+                    .await
+                    .expect_err("disabled bindings confer no product actor authority");
+                assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
+                return;
+            }
             let sender_second = create_identity(&other, &second).await;
             let sender_first = create_identity(&other, &first).await;
             send_as(&other, &second, &sender_second, "BlueLake")
@@ -1122,14 +1238,12 @@ fn product_inbox_authorizes_every_project_before_returning_body_or_metadata() {
                 .await
                 .expect("first project message");
 
-            // Ownership in the first project does not constrain the second
-            // project's trusted-local behavior until this session binds there.
+            // Every project requires proof before any metadata or body escapes.
             for bodies in [false, true] {
-                let rows = product_inbox(&owner, &product, "bluelake", bodies, 50)
+                let error = product_inbox(&owner, &product, "bluelake", bodies, 50)
                     .await
-                    .expect("own and unbound-project inboxes");
-                assert_eq!(rows.as_array().expect("inbox array").len(), 2);
-                assert_eq!(rows[0].get("body_md").is_some(), bodies);
+                    .expect_err("unbound second-project identity");
+                assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
             }
             let second_before = serde_json::to_value(stored_agent(&cx, &second, "BlueLake").await)
                 .expect("second viewer snapshot");
@@ -1156,16 +1270,10 @@ fn product_inbox_authorizes_every_project_before_returning_body_or_metadata() {
                 second_before,
                 "product inbox authorization never updates agent activity or profile"
             );
-            let rows = product_inbox(&unbound, &product, "BlueLake", true, 50)
+            let error = product_inbox(&unbound, &product, "BlueLake", true, 50)
                 .await
-                .expect("unbound session retains product access");
-            assert_eq!(rows.as_array().unwrap().len(), 2);
-            assert!(
-                rows.as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|row| row["read_ts"].is_null())
-            );
+                .expect_err("unbound session cannot read product inboxes");
+            assert_eq!(tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
         });
     }
 }
@@ -1180,9 +1288,9 @@ fn product_inbox_scope_excludes_later_links_and_legacy_name_aliases() {
         let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let sender = McpContext::with_state(cx.clone(), 2, SessionState::new());
         let suffix = unique_suffix();
-        let first = format!("/tmp/session-scope-first-{suffix}");
-        let second = format!("/tmp/session-scope-second-{suffix}");
-        let foreign = format!("/tmp/session-scope-foreign-{suffix}");
+        let first = crate::project_fixture(&format!("session-scope-first-{suffix}"));
+        let second = crate::project_fixture(&format!("session-scope-second-{suffix}"));
+        let foreign = crate::project_fixture(&format!("session-scope-foreign-{suffix}"));
         let product = format!("session-scope-{suffix}");
         let product_json: Value = serde_json::from_str(
             &ensure_product(&owner, None, Some(product.clone()))
@@ -1369,7 +1477,8 @@ fn build_slots_authorize_before_creating_or_changing_lease_files() {
             let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
             let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
             let unbound = McpContext::with_state(cx.clone(), 3, SessionState::new());
-            let project = format!("/tmp/session-build-slots-{}", unique_suffix());
+            let project =
+                crate::project_fixture(&format!("session-build-slots-{}", unique_suffix()));
             let project_json: Value = serde_json::from_str(
                 &ensure_project(&owner, project.clone(), None)
                     .await
@@ -1392,6 +1501,16 @@ fn build_slots_authorize_before_creating_or_changing_lease_files() {
                 None,
             )
             .await;
+            if !enabled {
+                assert_eq!(
+                    tool_error_code(
+                        &denied.expect_err("disabled bindings confer no lease authority")
+                    ),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+                assert!(!slots_root.exists());
+                return;
+            }
             if enabled {
                 assert_eq!(
                     tool_error_code(&denied.expect_err("borrowed acquire")),
@@ -1530,7 +1649,7 @@ fn build_slots_authorize_before_creating_or_changing_lease_files() {
                 None,
             )
             .await
-            .expect("unbound unregistered actor remains supported");
+            .expect_err("unbound unregistered actor has no lease authority");
         });
     }
 }
@@ -1542,7 +1661,8 @@ fn force_release_authorizes_the_requester_and_preserves_operator_override() {
         run_with_session_identity(enabled, false, |cx| async move {
             let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
             let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
-            let project = format!("/tmp/session-force-release-{}", unique_suffix());
+            let project =
+                crate::project_fixture(&format!("session-force-release-{}", unique_suffix()));
             ensure_project(&owner, project.clone(), None)
                 .await
                 .expect("project");
@@ -1588,6 +1708,29 @@ fn force_release_authorizes_the_requester_and_preserves_operator_override() {
                 Some(true),
             )
             .await;
+            if !enabled {
+                assert_eq!(
+                    tool_error_code(
+                        &refused.expect_err("disabled bindings confer no operator authority")
+                    ),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+                assert_eq!(
+                    serde_json::to_value(
+                        mcp_agent_mail_db::queries::get_reservations_by_ids(
+                            &cx,
+                            &pool,
+                            &[reservation_id]
+                        )
+                        .await
+                        .into_result()
+                        .expect("unchanged reservation")
+                    )
+                    .unwrap(),
+                    before
+                );
+                return;
+            }
             if enabled {
                 assert_eq!(
                     tool_error_code(&refused.expect_err("borrowed operator name")),

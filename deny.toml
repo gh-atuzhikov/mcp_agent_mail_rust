@@ -39,37 +39,37 @@ ignore = true
 [[licenses.clarify]]
 crate = "frankensearch"
 expression = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
-license-files = [{ path = "../LICENSE", hash = 0x3e2e0c66 }]
+license-files = [{ path = "LICENSE", hash = 0x3e2e0c66 }]
 
 [[licenses.clarify]]
 crate = "frankensearch-core"
 expression = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
-license-files = [{ path = "../../LICENSE", hash = 0x3e2e0c66 }]
+license-files = [{ path = "LICENSE", hash = 0x3e2e0c66 }]
 
 [[licenses.clarify]]
 crate = "frankensearch-embed"
 expression = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
-license-files = [{ path = "../../LICENSE", hash = 0x3e2e0c66 }]
+license-files = [{ path = "LICENSE", hash = 0x3e2e0c66 }]
 
 [[licenses.clarify]]
 crate = "frankensearch-fusion"
 expression = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
-license-files = [{ path = "../../LICENSE", hash = 0x3e2e0c66 }]
+license-files = [{ path = "LICENSE", hash = 0x3e2e0c66 }]
 
 [[licenses.clarify]]
 crate = "frankensearch-index"
 expression = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
-license-files = [{ path = "../../LICENSE", hash = 0x3e2e0c66 }]
+license-files = [{ path = "LICENSE", hash = 0x3e2e0c66 }]
 
 [[licenses.clarify]]
 crate = "frankensearch-lexical"
 expression = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
-license-files = [{ path = "../../LICENSE", hash = 0x3e2e0c66 }]
+license-files = [{ path = "LICENSE", hash = 0x3e2e0c66 }]
 
 [[licenses.clarify]]
 crate = "frankensearch-rerank"
 expression = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
-license-files = [{ path = "../../LICENSE", hash = 0x3e2e0c66 }]
+license-files = [{ path = "LICENSE", hash = 0x3e2e0c66 }]
 
 [bans]
 multiple-versions = "allow"

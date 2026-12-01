@@ -3468,7 +3468,7 @@ mod tests {
                     10,
                 )
                 .unwrap();
-                assert!(page.events.is_empty());
+                assert_eq!(page.events, Vec::<InboxDeliveryEvent>::new());
                 assert!(!page.has_more);
                 assert_eq!(page.next_cursor, baseline.tail_cursor);
                 assert_eq!(page.tail_cursor, baseline.tail_cursor);

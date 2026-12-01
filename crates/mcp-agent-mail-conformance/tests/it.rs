@@ -7,6 +7,9 @@
 //! test in its own process. Declare new test files below;
 //! `every_test_file_is_linked` fails for any `tests/*.rs` left out.
 
+// The real stdio dispatcher has a finite, deeply nested async Send proof.
+#![recursion_limit = "256"]
+
 mod conformance;
 mod conformance_debug;
 mod contact_enforcement_outage;

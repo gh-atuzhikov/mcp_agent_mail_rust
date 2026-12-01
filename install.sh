@@ -15,7 +15,8 @@
 #   --easy-mode        Auto-update PATH in shell rc files
 #   --no-easy          Do not auto-update PATH, even for piped installs
 #   --verify           Run an additional self-test after install
-#   --from-source      Build from source instead of downloading binary
+#   --from-source      Build the reviewed fork source (required)
+#   --source-revision  Exact reviewed 40-character source commit (required)
 #   --quiet            Suppress non-error output
 #   --verbose          Enable detailed installer diagnostics
 #   --no-gum           Disable gum formatting even if available
@@ -40,10 +41,10 @@ umask 022
 # substitution. No pipeline in this script ends in a builtin that would need it.
 
 VERSION="${VERSION:-}"
-OWNER="${OWNER:-Dicklesworthstone}"
-REPO="${REPO:-mcp_agent_mail_rust}"
+OWNER="gh-atuzhikov"
+REPO="mcp_agent_mail_rust"
 ISSUES_URL="${ISSUES_URL:-https://github.com/${OWNER}/${REPO}/issues}"
-INSTALL_SCRIPT_URL="${INSTALL_SCRIPT_URL:-https://raw.githubusercontent.com/${OWNER}/${REPO}/main/install.sh}"
+INSTALL_SCRIPT_URL=""
 DEST_DEFAULT="$HOME/.local/bin"
 DEST="${DEST:-$DEST_DEFAULT}"
 EASY=0
@@ -51,6 +52,7 @@ QUIET=0
 VERBOSE=0
 VERIFY=0
 FROM_SOURCE=0
+SOURCE_REVISION=""
 CHECKSUM="${CHECKSUM:-}"
 CHECKSUM_URL="${CHECKSUM_URL:-}"
 SIGSTORE_BUNDLE_URL="${SIGSTORE_BUNDLE_URL:-}"
@@ -5426,7 +5428,9 @@ setup_single_toml_config() {
       return 2
     fi
     local create_result
-    create_result=$(python3 - "$config_path" "$section_header" "$desired_url" "$desired_startup_timeout_sec" "$desired_auth_header" <<'PY'
+    # Apple Bash stages large heredocs on disk. Set their private mode inside
+    # this existing subshell, without changing the caller's restrictive umask.
+    create_result=$(umask 077; python3 - "$config_path" "$section_header" "$desired_url" "$desired_startup_timeout_sec" "$desired_auth_header" <<'PY'
 import os
 import stat
 import sys
@@ -8868,7 +8872,8 @@ Options:
   --no-easy          Do not auto-update PATH in shell rc files
   --verify           Run an additional self-test after install
                      (archive verification is already required by default)
-  --from-source      Build from source instead of downloading binary
+  --from-source      Build the reviewed fork source (required)
+  --source-revision  Exact reviewed 40-character source commit (required)
   --quiet            Suppress non-error output
   --verbose          Enable detailed installer diagnostics
   --offline          Skip network preflight checks
@@ -8953,6 +8958,11 @@ while [ $# -gt 0 ]; do
       fi
       CHECKSUM_URL="$2"; shift 2;;
     --from-source) FROM_SOURCE=1; shift;;
+    --source-revision)
+      [ "$#" -ge 2 ] || { err "--source-revision requires a commit"; exit 2; }
+      SOURCE_REVISION="$2"
+      shift 2
+      ;;
     --quiet|-q) QUIET=1; shift;;
     --verbose) VERBOSE=1; shift;;
     --offline) OFFLINE=1; shift;;
@@ -8974,6 +8984,17 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "$UNINSTALL" -eq 0 ] && { [ "$FROM_SOURCE" -ne 1 ] || \
+   ! [[ "$SOURCE_REVISION" =~ ^[0-9a-f]{40}$ ]] || \
+   [ -z "$VERSION" ] || [ "$VERSION" = "latest" ]; }; then
+  err "This fork permits reviewed, pinned source builds only; binary installation is disabled."
+  err "Use --from-source --version <reviewed-tag> --source-revision <full-commit>."
+  INSTALLER_EXIT_SUCCESS=1
+  exit 2
+fi
+
+INSTALL_SCRIPT_URL="https://raw.githubusercontent.com/${OWNER}/${REPO}/${SOURCE_REVISION}/install.sh"
 
 # Initialize persistent diagnostics only after option parsing establishes that
 # this is not a dry-run. verbose() remains stdout-only for dry-run previews.
@@ -9649,6 +9670,10 @@ if [ "$FROM_SOURCE" -eq 1 ]; then
     exit 1
   fi
   source_commit=$(git -C "$TMP/src" rev-parse HEAD 2>/dev/null || true)
+  if [ "$source_commit" != "$SOURCE_REVISION" ]; then
+    err "Release tag $VERSION does not match the reviewed source commit $SOURCE_REVISION."
+    exit 1
+  fi
   if ! [[ "$source_commit" =~ ^[0-9a-f]{40}$ ]]; then
     err "Could not resolve one exact source commit for release tag $VERSION."
     exit 1

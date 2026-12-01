@@ -13,7 +13,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use fs2::FileExt;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
@@ -108,7 +110,7 @@ impl Binding {
     // an in-place recovery that retained the database's physical file identity.
     fn capture(cx: &Cx, pool: &DbPool, config: &Config, stop: &AtomicBool) -> Result<Self, String> {
         checkpoint(cx, stop).map_err(|error| error.to_string())?;
-        let conn = outcome(block_on(pool.acquire(cx)))?;
+        let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
         checkpoint(cx, stop).map_err(|error| error.to_string())?;
         let mode = conn
             .query_sync("PRAGMA query_only", &[])
@@ -568,7 +570,22 @@ impl Store {
         let synced = temporary.as_file().metadata()?;
         self.check_lock()?;
         check_path(&self.path)?;
+        #[cfg(not(windows))]
         let published = temporary.persist(&self.path).map_err(|error| error.error)?;
+        #[cfg(windows)]
+        let published = {
+            // Clear FILE_ATTRIBUTE_TEMPORARY before publishing, as persist
+            // does, but use std's native POSIX rename fallback when an old
+            // durability witness still holds the destination open.
+            let (file, path) = temporary.keep().map_err(|error| error.error)?;
+            let mut staging_path = tempfile::TempPath::try_from_path(path)?;
+            std::fs::rename(&staging_path, &self.path)?;
+            // On failure the TempPath retains ordinary staging cleanup. The
+            // old staging name no longer exists after a successful rename;
+            // disarm cleanup without reopening or changing its attributes.
+            staging_path.disable_cleanup(true);
+            file
+        };
         #[cfg(test)]
         tests::after_checkpoint_persist()?;
         #[cfg(unix)]
@@ -1457,13 +1474,17 @@ mod tests {
             std::fs::write(&path, b"replacement authority").unwrap();
             #[cfg(windows)]
             match_creation_time(&path, &original);
-            let _new_owner = (!changed_source).then(|| Store::open(binding.clone()).unwrap());
+            let new_owner = (!changed_source).then(|| Store::open(binding.clone()).unwrap());
             assert_eq!(
                 store.save(&cursor).unwrap_err().kind(),
                 io::ErrorKind::InvalidData
             );
             assert!(store.confirmed.is_none());
             assert_eq!(std::fs::read(&store.path).unwrap(), before);
+            // Keep the competing owner through the stale-publication checks.
+            // Windows byte-range locks forbid the independent pathname read
+            // below until that owner's exclusive lock has been released.
+            drop(new_owner);
             assert_eq!(std::fs::read(&path).unwrap(), b"replacement authority");
         }
     }
@@ -1671,7 +1692,7 @@ mod tests {
             .unwrap();
             let cx = Cx::for_testing();
             let conn = outcome(block_on(pool.acquire(&cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', '/project', 1)").unwrap();
+            conn.execute_sync("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', ?, 1)", &[mcp_agent_mail_db::sqlmodel_core::Value::Text(crate::recovery::agent_reconcile::tests::project_key(&config, "project"))]).unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts, registration_token) VALUES(101, 101, 'BlueLake', 'test', 'test', 'checkpoint', 1000000, 2000000, 'never-checkpoint-this-token')").unwrap();
             drop(conn);
             test(&cx, &pool, &config, temp.path());

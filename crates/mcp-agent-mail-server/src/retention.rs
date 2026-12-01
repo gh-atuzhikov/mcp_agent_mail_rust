@@ -16,11 +16,14 @@ pub use archive::{
 };
 
 /// Start archive maintenance, durable-intent replay and active lease repair.
+///
 /// Repeated starts do not create additional workers.
-pub fn start(config: &mcp_agent_mail_core::Config) {
-    archive::start(config);
-    pending::start(config);
-    active::start(config);
+/// Joined workers retain this serving runtime and borrow its drivers through
+/// explicit contexts, without occupying its executor during blocking loops.
+pub fn start(config: &mcp_agent_mail_core::Config, runtime: &asupersync::runtime::Runtime) {
+    archive::start(config, runtime);
+    pending::start(config, runtime);
+    active::start(config, runtime);
 }
 
 /// Stop and join all maintenance workers before closing the mailbox.

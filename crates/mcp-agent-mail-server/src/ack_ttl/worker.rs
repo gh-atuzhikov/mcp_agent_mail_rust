@@ -32,7 +32,7 @@ fn selected_pool(config: &Config) -> DbPoolConfig {
     selected
 }
 
-pub(super) fn run(config: &Config) {
+pub(super) fn run(cx: &asupersync::Cx, config: &Config) {
     let interval = Duration::from_secs(config.ack_ttl_scan_interval_seconds.max(5));
     let startup_delay = interval.min(Duration::from_secs(8));
     let selected = selected_pool(config);
@@ -51,7 +51,7 @@ pub(super) fn run(config: &Config) {
     }
     supervise(
         &SHUTDOWN,
-        || scan_loop(config, &selected, interval, &SHUTDOWN),
+        || scan_loop(cx, config, &selected, interval, &SHUTDOWN),
         |delay| pause(delay, &SHUTDOWN),
         |started| started.elapsed(),
     );
@@ -101,7 +101,13 @@ fn supervise(
     }
 }
 
-fn scan_loop(config: &Config, selected: &DbPoolConfig, interval: Duration, stop: &AtomicBool) {
+fn scan_loop(
+    cx: &asupersync::Cx,
+    config: &Config,
+    selected: &DbPoolConfig,
+    interval: Duration,
+    stop: &AtomicBool,
+) {
     let mut pool = None;
     let mut state = AckScanState::default();
     loop {
@@ -109,7 +115,7 @@ fn scan_loop(config: &Config, selected: &DbPoolConfig, interval: Duration, stop:
             return;
         }
         let started = Instant::now();
-        let result = run_pass(config, selected, &mut pool, &mut state, stop, || {
+        let result = run_pass(cx, config, selected, &mut pool, &mut state, stop, || {
             started.elapsed() < ACK_SCAN_SLICE_BUDGET
         });
         let failed = result.is_err();
@@ -142,6 +148,7 @@ fn scan_loop(config: &Config, selected: &DbPoolConfig, interval: Duration, stop:
 }
 
 fn run_pass(
+    cx: &asupersync::Cx,
     config: &Config,
     selected: &DbPoolConfig,
     pool: &mut Option<DbPool>,
@@ -160,6 +167,7 @@ fn run_pass(
     // The slice rechecks shutdown before any query and owns its generation
     // lease through all escalations. Opening a pool is not a scan permit.
     let result = run_ack_ttl_slice(
+        cx,
         config,
         pool.as_ref()
             .expect("successful admission installs the pool"),
@@ -247,7 +255,16 @@ mod tests {
             let mut state = AckScanState::default();
             let stop = AtomicBool::new(false);
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || true
+                )
+                .unwrap(),
                 (1, 1)
             );
             let conn = block_on(control.acquire(&cx)).into_result().unwrap();
@@ -297,6 +314,11 @@ mod tests {
     fn failed_open_retries_the_restored_mailbox_and_publishes_a_real_escalation() {
         mcp_agent_mail_core::config::with_isolated_default_storage_root_for_test(|_| {
             let (temp, config) = fixture();
+            let runtime = asupersync::runtime::RuntimeBuilder::new()
+                .worker_threads(1)
+                .build()
+                .unwrap();
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
             let mailbox = temp.path().join("mailbox");
             std::fs::create_dir_all(&mailbox).unwrap();
             drop(seed(&config));
@@ -309,8 +331,16 @@ mod tests {
             let mut pool = None;
             let mut state = AckScanState::default();
             let stop = AtomicBool::new(false);
-            let error = run_pass(&config, &selected, &mut pool, &mut state, &stop, || true)
-                .expect_err("a regular-file parent cannot admit a database");
+            let error = run_pass(
+                &cx,
+                &config,
+                &selected,
+                &mut pool,
+                &mut state,
+                &stop,
+                || true,
+            )
+            .expect_err("a regular-file parent cannot admit a database");
             assert!(
                 error.contains("ACK scan database admission failed"),
                 "{error}"
@@ -329,7 +359,16 @@ mod tests {
             std::fs::rename(&mailbox, temp.path().join("admission-evidence")).unwrap();
             std::fs::rename(&retained, &mailbox).unwrap();
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || true
+                )
+                .unwrap(),
                 (1, 1)
             );
             let cx = Cx::for_testing();
@@ -368,7 +407,16 @@ mod tests {
             assert_eq!(value["db_generation"], generation);
             assert_eq!(value["id"], id);
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || true
+                )
+                .unwrap(),
                 (1, 1)
             );
             let conn = block_on(pool.as_ref().unwrap().acquire(&cx))
@@ -441,11 +489,29 @@ mod tests {
             let mut state = AckScanState::default();
             let stop = AtomicBool::new(false);
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || true
+                )
+                .unwrap(),
                 (3, 3)
             );
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || false).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || false
+                )
+                .unwrap(),
                 (3, 1)
             );
             let cursor = state.cursor.clone();
@@ -455,8 +521,16 @@ mod tests {
             assert!(cursor.is_some());
             // An actual source-validation error, not a mocked query outcome.
             set_generation(&control, &cx, "");
-            let error = run_pass(&config, &selected, &mut pool, &mut state, &stop, || true)
-                .expect_err("invalid generation must refuse the page");
+            let error = run_pass(
+                &cx,
+                &config,
+                &selected,
+                &mut pool,
+                &mut state,
+                &stop,
+                || true,
+            )
+            .expect_err("invalid generation must refuse the page");
             assert!(error.contains("failed to read overdue ACK page"), "{error}");
             assert!(
                 pool.is_none(),
@@ -477,7 +551,16 @@ mod tests {
             // message 3 remains in the unconsumed window; message 2 is now ACKed.
             config.ack_escalation_enabled = true;
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || true
+                )
+                .unwrap(),
                 (1, 1)
             );
             assert!(pool.is_some());
@@ -522,11 +605,31 @@ mod tests {
             let mut state = AckScanState::default();
             let stop = AtomicBool::new(false);
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || false).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || false
+                )
+                .unwrap(),
                 (3, 1)
             );
             set_generation(&control, &cx, "");
-            assert!(run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).is_err());
+            assert!(
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || true
+                )
+                .is_err()
+            );
             assert!(pool.is_none());
             // Exercise the persisted generation contract. This is not a
             // physical file-swap or cross-process recovery qualification.
@@ -534,7 +637,16 @@ mod tests {
             set_generation(&control, &cx, &replacement);
             config.ack_escalation_enabled = true;
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || false).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || false
+                )
+                .unwrap(),
                 (3, 1)
             );
             assert_eq!(
@@ -569,12 +681,22 @@ mod tests {
     #[test]
     fn shutdown_before_admission_never_opens_the_mailbox() {
         let (temp, config) = fixture();
+        let cx = asupersync::Cx::for_testing();
         let selected = selected_pool(&config);
         let mut pool = None;
         let mut state = AckScanState::default();
         let stop = AtomicBool::new(true);
         assert_eq!(
-            run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).unwrap(),
+            run_pass(
+                &cx,
+                &config,
+                &selected,
+                &mut pool,
+                &mut state,
+                &stop,
+                || true
+            )
+            .unwrap(),
             (0, 0)
         );
         assert!(pool.is_none());
@@ -778,8 +900,16 @@ mod tests {
                     let mut pool = None;
                     let mut state = AckScanState::default();
                     assert_eq!(
-                        run_pass(&config, &selected, &mut pool, &mut state, &stop, || true)
-                            .unwrap(),
+                        run_pass(
+                            &cx,
+                            &config,
+                            &selected,
+                            &mut pool,
+                            &mut state,
+                            &stop,
+                            || true
+                        )
+                        .unwrap(),
                         (1, 1)
                     );
                     let claims = read_claims();
@@ -892,7 +1022,16 @@ mod tests {
             let mut pool = None;
             let mut state = AckScanState::default();
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || false).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || false
+                )
+                .unwrap(),
                 (3, 1)
             );
             let engine = pool.as_ref().unwrap().engine_identity_key();
@@ -904,9 +1043,15 @@ mod tests {
             let promotion =
                 mcp_agent_mail_db::write_barrier::try_acquire_promotion_barrier_if_idle()
                     .expect("isolated process has no active writer");
-            let result = run_pass(&config, &selected, &mut pool, &mut state, &stop, || {
-                panic!("admission refusal must not process a row")
-            });
+            let result = run_pass(
+                &cx,
+                &config,
+                &selected,
+                &mut pool,
+                &mut state,
+                &stop,
+                || panic!("admission refusal must not process a row"),
+            );
             drop(promotion);
             let error = result.expect_err("promotion must refuse the scan");
             assert_eq!(error, "ACK scan deferred: recovery write admission is busy");
@@ -921,7 +1066,16 @@ mod tests {
                 Duration::from_secs(60)
             );
             assert_eq!(
-                run_pass(&config, &selected, &mut pool, &mut state, &stop, || true).unwrap(),
+                run_pass(
+                    &cx,
+                    &config,
+                    &selected,
+                    &mut pool,
+                    &mut state,
+                    &stop,
+                    || true
+                )
+                .unwrap(),
                 (2, 2)
             );
             assert_eq!(pool.as_ref().unwrap().engine_identity_key(), engine);

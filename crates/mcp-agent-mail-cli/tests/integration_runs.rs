@@ -26,7 +26,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn artifacts_dir() -> PathBuf {
-    repo_root().join("tests/artifacts/cli/integration")
+    repo_root().join(".slop/security/cli-integration")
 }
 
 fn write_artifact(case: &str, args: &[&str], out: &Output) {
@@ -60,6 +60,7 @@ struct TestEnv {
     home_dir: PathBuf,
     xdg_config_home: PathBuf,
     hostile_repo: PathBuf,
+    http_token: String,
 }
 
 impl TestEnv {
@@ -82,6 +83,7 @@ impl TestEnv {
             home_dir,
             xdg_config_home,
             hostile_repo,
+            http_token: mcp_agent_mail_core::setup::generate_token().expect("private HTTP token"),
         }
     }
 
@@ -92,6 +94,10 @@ impl TestEnv {
     fn base_env(&self) -> Vec<(String, String)> {
         vec![
             ("DATABASE_URL".to_string(), self.database_url()),
+            (
+                "PROJECT_ALLOWED_ROOTS".to_string(),
+                self.tmp.path().display().to_string(),
+            ),
             (
                 "STORAGE_ROOT".to_string(),
                 self.storage_root.display().to_string(),
@@ -140,6 +146,12 @@ impl TestEnv {
     fn isolated_env(&self) -> Vec<(String, String)> {
         let mut env = self.base_env();
         env.extend(self.hermetic_env());
+        env
+    }
+
+    fn authenticated_http_env(&self) -> Vec<(String, String)> {
+        let mut env = self.isolated_env();
+        env.push(("HTTP_BEARER_TOKEN".to_string(), self.http_token.clone()));
         env
     }
 
@@ -710,14 +722,16 @@ fn serve_stdio_recovers_accepted_send_after_archive_failure_and_restart() {
         &conn,
         1,
         "idle-recovery",
-        &env.hostile_repo.display().to_string(),
+        &env.hostile_repo
+            .canonicalize()
+            .unwrap()
+            .display()
+            .to_string(),
     );
-    insert_agent(&conn, 1, 1, "BlueLake", "test", "test");
-    insert_agent(&conn, 2, 1, "GreenStone", "test", "test");
-    conn.execute_raw("UPDATE agents SET contact_policy = 'open'")
-        .unwrap();
     conn.close_sync().unwrap();
     mcp_agent_mail_db::pool::wal_checkpoint_truncate_path(&env.db_path).unwrap();
+
+    let sender_token = register_archive_test_actors(&env);
 
     // Real filesystem failures, confined to this private mailbox. Leave the
     // canonical messages directory readable for the ID-floor safety scan;
@@ -752,6 +766,7 @@ fn serve_stdio_recovers_accepted_send_after_archive_failure_and_restart() {
             json!({
                 "project_key": env.hostile_repo.display().to_string(),
                 "sender_name": "BlueLake", "to": ["GreenStone"],
+                "sender_token": sender_token,
                 "subject": "idle recovery", "body_md": "Retain this accepted message."
             })
         )
@@ -793,8 +808,12 @@ fn serve_stdio_recovers_accepted_send_after_archive_failure_and_restart() {
     assert_ne!(accepted["result"]["isError"], true, "{accepted}; {stderr}");
     let payload: Value =
         serde_json::from_str(accepted["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(payload["count"], 1, "{payload}");
-    let message_id = payload["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+    assert_eq!(
+        payload["target_outcomes"].as_array().unwrap().len(),
+        1,
+        "{payload}"
+    );
+    let message_id = payload["message_id"].as_i64().unwrap();
     assert!(
         failed_materialization,
         "archive failure was not observed: {stderr}"
@@ -977,6 +996,55 @@ impl Drop for ArchivePressureServer {
     fn drop(&mut self) {
         let _ = self.stop();
     }
+}
+
+fn register_archive_test_actors(env: &TestEnv) -> String {
+    // Establish actors through a real client before the deliberate outage.
+    // A restarted process receives only the retained private sender proof.
+    let mut registration = ArchivePressureServer::start_with_env(env, &[]);
+    let mut sender_token = None;
+    for name in ["BlueLake", "GreenStone"] {
+        let agent = registration.request(
+            "register_agent",
+            json!({
+                "project_key": env.hostile_repo.display().to_string(), "name": name,
+                "program": "test", "model": "test", "return_registration_token": true,
+            }),
+        );
+        if name == "BlueLake" {
+            sender_token = Some(agent["registration_token"].as_str().unwrap().to_string());
+        }
+        registration.request(
+            "set_contact_policy",
+            json!({
+                "project_key": env.hostile_repo.display().to_string(), "agent_name": name,
+                "policy": "open",
+            }),
+        );
+    }
+    let preparation_deadline = Instant::now() + Duration::from_secs(45);
+    loop {
+        let ready = ["BlueLake", "GreenStone"].iter().all(|name| {
+            env.storage_root
+                .join("projects/idle-recovery/agents")
+                .join(name)
+                .join("profile.json")
+                .exists()
+        });
+        let health = registration.request("health_check", json!({}));
+        if ready && health["queues"]["wbq"]["depth"].as_u64() == Some(0) {
+            break;
+        }
+        assert!(
+            Instant::now() < preparation_deadline,
+            "registered actor profiles must settle before outage"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    registration
+        .stop()
+        .expect("reap registration client before outage");
+    sender_token.expect("registered private sender credential")
 }
 
 #[cfg(unix)]
@@ -1371,14 +1439,11 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
         &conn,
         1,
         "idle-recovery",
-        env.hostile_repo.to_str().unwrap(),
+        env.hostile_repo.canonicalize().unwrap().to_str().unwrap(),
     );
-    insert_agent(&conn, 1, 1, "BlueLake", "test", "test");
-    insert_agent(&conn, 2, 1, "GreenStone", "test", "test");
-    conn.execute_raw("UPDATE agents SET contact_policy = 'open'")
-        .unwrap();
     conn.close_sync().unwrap();
     mcp_agent_mail_db::pool::wal_checkpoint_truncate_path(&env.db_path).unwrap();
+    let sender_token = register_archive_test_actors(&env);
 
     let config = mcp_agent_mail_core::Config {
         storage_root: env.storage_root.clone(),
@@ -1403,17 +1468,23 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
     let message_arguments = json!({
         "project_key": env.hostile_repo.display().to_string(),
         "sender_name": "BlueLake", "to": ["GreenStone"],
+        "sender_token": sender_token,
         "subject": "idle recovery", "body_md": "Retain this accepted message.",
         "topic": "pressure-recovery", "thread_id": "pressure-recovery"
     });
     // First occupy the drain with a real accepted message bundle. The held
     // project flock prevents its archive write from completing.
     let first = server.request("send_message", message_arguments.clone());
-    assert_eq!(first["count"], 1, "{first}");
-    let mut accepted_ids = vec![first["deliveries"][0]["payload"]["id"].as_i64().unwrap()];
+    assert_eq!(
+        first["target_outcomes"].as_array().unwrap().len(),
+        1,
+        "{first}"
+    );
+    let mut accepted_ids = vec![first["message_id"].as_i64().unwrap()];
 
-    // Enqueue only the observed free capacity. Profiles fill the WBQ without
-    // creating mail rows or consuming the one-entry fallback backlog. The
+    // Enqueue only the observed free capacity. Fresh identity profiles fill
+    // the WBQ without rotating the retained sender credential, creating mail
+    // rows or consuming the one-entry fallback backlog. The
     // stdio dispatcher admits at most 64 pending requests, so pipeline the
     // profiles in batches well below that bound.
     const PROFILE_BATCH: u64 = 32;
@@ -1430,7 +1501,7 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
                     "register_agent",
                     json!({
                         "project_key": env.hostile_repo.display().to_string(),
-                        "name": "BlueLake", "program": "test", "model": "test",
+                        "program": "test", "model": "test",
                         "task_description": "private queue pressure"
                     }),
                 )
@@ -1454,8 +1525,12 @@ fn serve_stdio_recovers_journal_failure_and_full_backlog_after_restart() {
     // be recovered from the DB after the process and its queues are gone.
     for index in 0..6 {
         let response = server.request("send_message", message_arguments.clone());
-        assert_eq!(response["count"], 1, "{response}");
-        accepted_ids.push(response["deliveries"][0]["payload"]["id"].as_i64().unwrap());
+        assert_eq!(
+            response["target_outcomes"].as_array().unwrap().len(),
+            1,
+            "{response}"
+        );
+        accepted_ids.push(response["message_id"].as_i64().unwrap());
         health = server.request("health_check", json!({}));
         assert_eq!(
             health["queues"]["archive_lag"]["backlog_ephemeral_total"], 1,
@@ -4172,8 +4247,8 @@ fn agent_token_lifecycle_offline_preserves_identity_and_rejects_revoked_credenti
     assert_eq!(private["sender_token"], "");
     assert_eq!(private["agent_name"], "token-worker");
 
-    // The default profile permits tokenless sends; explicitly presenting the
-    // revoked bearer must still fail and must not insert another message.
+    // Explicitly presenting the revoked bearer must fail and must not insert
+    // another message, even when no saved credential remains available.
     let mut stale_send = send_args.to_vec();
     stale_send.extend(["--sender-token-file", replacement_file.to_str().unwrap()]);
     let refused = run(&stale_send);
@@ -4204,14 +4279,14 @@ fn agent_token_lifecycle_offline_preserves_identity_and_rejects_revoked_credenti
     );
     let unverified = run(&send_args);
     assert!(
-        unverified.status.success(),
+        !unverified.status.success(),
         "{}",
         String::from_utf8_lossy(&unverified.stderr)
     );
-    let receipt: Value = serde_json::from_slice(&unverified.stdout).unwrap();
-    assert_eq!(
-        receipt["verified_sender"], false,
-        "trusted-local tokenless behavior stays available"
+    assert!(unverified.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&unverified.stderr).contains("sender_token is required"),
+        "secure defaults refuse tokenless sends after revocation"
     );
 }
 
@@ -4485,15 +4560,48 @@ fn agent_registration_reports_private_token_save_failure_without_echoing_the_sec
             b"preserve this obstruction"
         );
 
-        // Repair the fixture without removing the obstruction, then follow the
-        // command's recovery guidance. Re-registration replaces the stranded
-        // credential with a new one and persists it privately.
+        // Repairing the path alone cannot authorize reclaiming the stranded
+        // identity. Preserve the obstruction and prove that refusal first.
         std::fs::rename(
             &identity_path,
             env.storage_root.join("identity-obstruction.saved"),
         )
         .unwrap();
         args[1] = "register";
+        let unproven = run_am_hermetic(&env.isolated_env(), Some(env.hostile_repo()), &args);
+        assert!(!unproven.status.success());
+        assert!(unproven.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&unproven.stderr).contains(&token));
+        assert_eq!(stored_registration_token(&env, "private-worker"), token);
+
+        // This trusted operator fixture deliberately reads the original
+        // canonical DB proof as recovery material; an ordinary fresh client
+        // cannot do this. Use the real token API to save a replacement;
+        // subsequent registration must load that private credential normally.
+        let proof_file = env.tmp.path().join("retained-registration-proof");
+        std::fs::write(&proof_file, &token).unwrap();
+        let restored = run_am_hermetic(
+            &env.isolated_env(),
+            Some(env.hostile_repo()),
+            &[
+                "agents",
+                "rotate-token",
+                "--project",
+                project,
+                "--agent",
+                "private-worker",
+                "--sender-token-file",
+                proof_file.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert!(
+            restored.status.success(),
+            "{}",
+            String::from_utf8_lossy(&restored.stderr)
+        );
+        assert!(!String::from_utf8_lossy(&restored.stdout).contains(&token));
+        assert!(!String::from_utf8_lossy(&restored.stderr).contains(&token));
         let retried = run_am_hermetic(&env.isolated_env(), Some(env.hostile_repo()), &args);
         assert!(
             retried.status.success(),
@@ -9616,7 +9724,7 @@ fn clear_and_reset_stops_a_running_server_holding_the_mailbox() {
     let log = std::fs::File::create(&log_path).expect("create server log");
     let mut server = Command::new(am_bin())
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("AM_ATC_ENABLED", "false")
         .env("HTTP_PORT", port.to_string())
         .current_dir(env.tmp.path())
@@ -9650,7 +9758,7 @@ fn clear_and_reset_stops_a_running_server_holding_the_mailbox() {
 
     let out = Command::new(am_bin())
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("HTTP_PORT", port.to_string())
         .current_dir(env.tmp.path())
         .args(["clear-and-reset-everything", "--force", "--no-archive"])
@@ -10596,7 +10704,7 @@ mod startup_mailbox_locks {
             // need not also exist in the test process's runtime environment.
             let child = Command::new(env!("CARGO_BIN_EXE_am"))
                 .env_clear()
-                .envs(env.isolated_env())
+                .envs(env.authenticated_http_env())
                 .env("AM_ATC_ENABLED", "false")
                 .env("INTEGRITY_CHECK_ON_STARTUP", integrity_check.to_string())
                 .env("HTTP_PORT", port.to_string())
@@ -10606,7 +10714,6 @@ mod startup_mailbox_locks {
                 .args([
                     "serve-http",
                     "--no-tui",
-                    "--no-auth",
                     "--host",
                     "127.0.0.1",
                     "--port",
@@ -10872,17 +10979,11 @@ fn robot_metrics_reads_live_server_calls_and_labels_offline_fallback() {
     let log = std::fs::File::create(&log_path).unwrap();
     let mut server = Command::new(am_bin())
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("AM_ATC_ENABLED", "false")
         .env("HTTP_PORT", port.to_string())
         .current_dir(env.hostile_repo())
-        .args([
-            "serve-http",
-            "--no-tui",
-            "--no-auth",
-            "--port",
-            &port.to_string(),
-        ])
+        .args(["serve-http", "--no-tui", "--port", &port.to_string()])
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
         .stderr(log)
@@ -10905,7 +11006,7 @@ fn robot_metrics_reads_live_server_calls_and_labels_offline_fallback() {
         let metrics = || {
             let output = Command::new(am_bin())
                 .env_clear()
-                .envs(env.isolated_env())
+                .envs(env.authenticated_http_env())
                 .env("HTTP_PORT", port.to_string())
                 .current_dir(env.hostile_repo())
                 .args(["robot", "metrics", "--json"])
@@ -10931,7 +11032,7 @@ fn robot_metrics_reads_live_server_calls_and_labels_offline_fallback() {
             socket
                 .set_write_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            write!(socket, "POST /mcp/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            write!(socket, "POST /mcp/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", env.http_token, body.len()).unwrap();
             let mut response = String::new();
             socket.read_to_string(&mut response).unwrap();
             assert!(response.starts_with("HTTP/1.1 200"), "{response}");
@@ -11016,7 +11117,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
     let mut server = OwnedServer(
         Command::new(am_bin())
             .env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env("AM_ATC_ENABLED", "false")
             .env("HTTP_PORT", port.to_string())
             // Exercise the real serving process's RSS sampler without putting
@@ -11032,13 +11133,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
                     .flatten(),
             )
             .current_dir(env.hostile_repo())
-            .args([
-                "serve-http",
-                "--no-tui",
-                "--no-auth",
-                "--port",
-                &port.to_string(),
-            ])
+            .args(["serve-http", "--no-tui", "--port", &port.to_string()])
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -11062,6 +11157,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
         // index. Establish both through the real MCP tools before expecting
         // the CLI's broader health assessment to be completely green.
         let project_key = env.hostile_repo().display().to_string();
+        let mut healthy_sender_token: Option<String> = None;
         for (id, tool, arguments) in [
             (41, "ensure_project", json!({"human_key": &project_key})),
             (
@@ -11081,13 +11177,33 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
                 json!({"project_key": &project_key, "query": "healthydaemoncontrolfixture"}),
             ),
         ] {
-            let (status, response) =
-                reservation_read_http_rpc(port, None, &tool_call(id, tool, arguments));
+            let mut arguments = arguments;
+            if tool == "send_message" {
+                arguments["sender_token"] = Value::String(
+                    healthy_sender_token
+                        .as_ref()
+                        .expect("prior real registration proof")
+                        .clone(),
+                );
+            }
+            let (status, response) = reservation_read_http_rpc(
+                port,
+                Some(&env.http_token),
+                &tool_call(id, tool, arguments),
+            );
             assert_eq!(status, 200, "{tool}: {response}");
             assert!(response.get("error").is_none(), "{tool}: {response}");
             assert_ne!(response["result"]["isError"], true, "{tool}: {response}");
             let text = response["result"]["content"][0]["text"].as_str().unwrap();
-            let _: Value = serde_json::from_str(text).expect("real tool JSON payload");
+            let payload: Value = serde_json::from_str(text).expect("real tool JSON payload");
+            if tool == "register_agent" {
+                healthy_sender_token = Some(
+                    payload["registration_token"]
+                        .as_str()
+                        .expect("retain actual private registration proof")
+                        .to_string(),
+                );
+            }
             assert!(
                 Instant::now() < deadline,
                 "healthy fixture startup exceeded its deadline"
@@ -11097,7 +11213,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
     let health = loop {
         let output = Command::new(am_bin())
             .env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env("HTTP_PORT", port.to_string())
             .env("AGENT_MAIL_URL", format!("http://127.0.0.1:{port}/mcp/"))
             .current_dir(env.hostile_repo())
@@ -11182,7 +11298,7 @@ fn check_robot_and_doctor_live_daemon_health(memory_pressure: bool) {
     let doctor = || {
         Command::new(am_bin())
             .env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env("HTTP_PORT", port.to_string())
             .env("AGENT_MAIL_URL", format!("http://127.0.0.1:{port}/mcp/"))
             .current_dir(env.hostile_repo())
@@ -11304,7 +11420,7 @@ fn check_serve_http_client_config_setup(setup: bool) {
     let mut command = Command::new(am_bin());
     command
         .env_clear()
-        .envs(env.isolated_env())
+        .envs(env.authenticated_http_env())
         .env("AM_ATC_ENABLED", "false")
         .env("HTTP_PORT", port.to_string())
         .current_dir(project)
@@ -11475,7 +11591,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         assert!(Instant::now() < deadline, "asset daemon did not bind");
         thread::sleep(Duration::from_millis(50));
     }
-    let request = |method: &str, path: &str| {
+    let request = |method: &str, path: &str, bearer: Option<&str>| {
         let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -11483,7 +11599,10 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         stream
             .set_write_timeout(Some(Duration::from_secs(15)))
             .unwrap();
-        write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: mcp_agent_mail_rust-agent\r\nConnection: close\r\n\r\n").unwrap();
+        let authorization = bearer.map_or_else(String::new, |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: mcp_agent_mail_rust-agent\r\n{authorization}Connection: close\r\n\r\n").unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
         let split = response
@@ -11496,7 +11615,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         )
     };
     let path = "/mail/static/tailwind-3.4.17.min.js";
-    let (headers, script) = request("GET", path);
+    let (headers, script) = request("GET", path, None);
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
     assert!(
         headers
@@ -11512,9 +11631,14 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
         integrity,
         "sha256-F26JRmGqnNyaXLpscgBEy797i9gNHJoUKnwksbbFDRU="
     );
-    let (headers, _) = request("GET", "/mail");
+    let (headers, _) = request("GET", "/mail", None);
     assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
-    let (headers, html) = request("GET", &format!("/mail?token={token}"));
+    let (headers, _) = request("GET", &format!("/mail?token={token}"), None);
+    assert!(
+        headers.starts_with("HTTP/1.1 401"),
+        "query tokens cannot authenticate mailbox pages"
+    );
+    let (headers, html) = request("GET", "/mail", Some(&token));
     assert!(
         headers.starts_with("HTTP/1.1 200"),
         "{headers}\n{}",
@@ -11524,7 +11648,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
     assert!(html.contains(&format!("src=\"{path}\"")));
     assert!(html.contains(&format!("integrity=\"{integrity}\"")));
     assert!(!html.contains("https://cdn.tailwindcss.com"));
-    let (headers, body) = request("HEAD", path);
+    let (headers, body) = request("HEAD", path, None);
     assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
     assert!(
         headers
@@ -11532,7 +11656,7 @@ fn cli_serves_integrity_checked_tailwind_without_exposing_mailbox_pages() {
             .contains("content-length: 407279")
     );
     assert!(body.is_empty());
-    let (headers, _) = request("GET", "/mail/static/vendor_manifest.json");
+    let (headers, _) = request("GET", "/mail/static/vendor_manifest.json", None);
     assert!(headers.starts_with("HTTP/1.1 401"), "{headers}");
 }
 
@@ -11558,7 +11682,7 @@ fn cli_discovers_nondefault_mailbox_daemon_port() {
     let command = || {
         let mut cmd = Command::new(am_bin());
         cmd.env_clear()
-            .envs(env.isolated_env())
+            .envs(env.authenticated_http_env())
             .env_remove("HTTP_HOST")
             .env_remove("HTTP_PORT")
             .env("TMPDIR", env.tmp.path())
@@ -11575,7 +11699,6 @@ fn cli_discovers_nondefault_mailbox_daemon_port() {
             "--port",
             &port.to_string(),
             "--no-tui",
-            "--no-auth",
         ])
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
@@ -11745,7 +11868,7 @@ fn cli_refuses_a_mailbox_server_it_cannot_confirm() {
             .env_remove("HTTP_HOST")
             .env_remove("HTTP_PORT")
             .env("TMPDIR", tmpdir)
-            .env("HTTP_BEARER_TOKEN", "unconfirmed-server-token")
+            .env("HTTP_BEARER_TOKEN", &env.http_token)
             .env("AM_ATC_ENABLED", "false")
             .current_dir(&env.hostile_repo);
         cmd
@@ -11759,7 +11882,6 @@ fn cli_refuses_a_mailbox_server_it_cannot_confirm() {
             "--port",
             &port.to_string(),
             "--no-tui",
-            "--no-auth",
         ])
         .stdin(Stdio::null())
         .stdout(log.try_clone().unwrap())
@@ -11867,6 +11989,9 @@ fn doctor_repair_dry_run_exits_zero() {
 #[test]
 fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
     let env = TestEnv::new();
+    // The install process overrides this reviewed user setting. The rendered
+    // manager must retain that effective choice rather than re-enable JWT.
+    env.write_user_config_env("HTTP_JWT_ENABLED=true\n");
     let fake_bin = env.tmp.path().join("fake-bin");
     std::fs::create_dir_all(&fake_bin).expect("create fake bin dir");
     let systemctl_log = env.tmp.path().join("systemctl.log");
@@ -11900,13 +12025,15 @@ fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
             format!("unix:path={}/bus", runtime_dir.display()),
         ),
         ("AM_INTERFACE_MODE".to_string(), "cli".to_string()),
+        ("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()),
+        ("HTTP_JWT_ENABLED".to_string(), "0".to_string()),
     ]);
     let unit_path = env.home_dir.join(".config/systemd/user/agent-mail.service");
     let install = || {
         let out = run_am_hermetic(
             &service_env,
             Some(env.tmp.path()),
-            &["service", "install", "--port", "18999", "--no-auth"],
+            &["service", "install", "--port", "18999"],
         );
         assert!(
             out.status.success(),
@@ -11918,6 +12045,9 @@ fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
     };
 
     let fresh = install();
+    assert!(fresh.contains("Environment=HTTP_JWT_ENABLED=0\n"));
+    assert!(fresh.contains("Environment=HTTP_RBAC_ENABLED=1\n"));
+    assert!(fresh.contains("Environment=HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0\n"));
     assert_eq!(
         fresh.matches("\nLimitNOFILE=65536\n").count(),
         1,
@@ -12050,6 +12180,11 @@ fn service_install_keeps_tokens_private_and_repairs_legacy_permissions() {
         );
         let unit = std::fs::read_to_string(&unit_path).expect("read installed unit");
         assert!(!unit.contains(token), "unit disclosed bearer");
+        assert!(unit.contains(&format!("XDG_CONFIG_HOME={}", xdg.display())));
+        assert!(unit.contains(&format!(
+            "PROJECT_ALLOWED_ROOTS={}",
+            env.tmp.path().canonicalize().unwrap().display()
+        )));
         assert!(
             !unit.contains("HTTP_BEARER_TOKEN="),
             "unit embeds direct bearer environment"
@@ -12112,27 +12247,128 @@ fn service_install_keeps_tokens_private_and_repairs_legacy_permissions() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn service_install_without_auth_does_not_persist_or_reference_a_token() {
-    for configured_token in [None, Some("unused-service-secret")] {
+fn service_install_rejects_unreproducible_auth_before_side_effects() {
+    for case in ["jwt-only", "jwt-with-bearer", "operator", "empty-operator"] {
         let env = TestEnv::new();
-        let (mut service_env, _) = private_service_test_environment(&env);
+        let (mut vars, calls_path) = private_service_test_environment(&env);
+        if case != "jwt-only" {
+            vars.push(("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()));
+        }
+        let expected = if case.starts_with("jwt") {
+            vars.extend([
+                ("HTTP_JWT_ENABLED".to_string(), "1".to_string()),
+                (
+                    "HTTP_JWT_ISSUER".to_string(),
+                    "private-test-issuer".to_string(),
+                ),
+                (
+                    "HTTP_JWT_AUDIENCE".to_string(),
+                    "private-test-audience".to_string(),
+                ),
+                ("HTTP_JWT_SECRET".to_string(), env.http_token.clone()),
+            ]);
+            "managed service installation does not support JWT authentication"
+        } else {
+            vars.push((
+                "HTTP_OPERATOR_BEARER_TOKEN".to_string(),
+                if case == "empty-operator" {
+                    String::new()
+                } else {
+                    mcp_agent_mail_core::setup::generate_token().unwrap()
+                },
+            ));
+            "managed service installation does not support operator bearer credentials"
+        };
+        let before_home = snapshot_tree(&env.home_dir);
+        let before_storage = snapshot_tree(&env.storage_root);
+        let output = run_am_hermetic(&vars, Some(env.tmp.path()), &["service", "install"]);
+        assert!(!output.status.success(), "{case} unexpectedly installed");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        for (key, secret) in &vars {
+            if !secret.is_empty()
+                && matches!(
+                    key.as_str(),
+                    "HTTP_BEARER_TOKEN" | "HTTP_OPERATOR_BEARER_TOKEN" | "HTTP_JWT_SECRET"
+                )
+            {
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+                assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+            }
+        }
+        assert!(!calls_path.exists());
+        assert!(!env.home_dir.join(".config/systemd/user").exists());
+        assert_eq!(snapshot_tree(&env.home_dir), before_home);
+        assert_eq!(snapshot_tree(&env.storage_root), before_storage);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_rejects_unrepresentable_canonical_roots_without_side_effects() {
+    use std::os::unix::{ffi::OsStringExt as _, fs::symlink};
+    for case in ["comma", "control", "trailing-space", "non-utf8"] {
+        let env = TestEnv::new();
+        let (mut vars, calls_path) = private_service_test_environment(&env);
+        let target = env.tmp.path().join(match case {
+            "comma" => std::ffi::OsString::from("root,with-comma"),
+            "control" => std::ffi::OsString::from("root\nwith-control"),
+            "trailing-space" => std::ffi::OsString::from("root-with-space "),
+            _ => std::ffi::OsString::from_vec(b"root-\xff".to_vec()),
+        });
+        std::fs::create_dir(&target).unwrap();
+        let alias = env.tmp.path().join("approved-root-alias");
+        symlink(&target, &alias).unwrap();
+        vars.extend([
+            ("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()),
+            (
+                "PROJECT_ALLOWED_ROOTS".to_string(),
+                alias.display().to_string(),
+            ),
+        ]);
+        let before_home = snapshot_tree(&env.home_dir);
+        let before_storage = snapshot_tree(&env.storage_root);
+        let output = run_am_hermetic(&vars, Some(env.tmp.path()), &["service", "install"]);
+        assert!(!output.status.success(), "{case} unexpectedly installed");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(
+            "managed service project roots must be UTF-8 without commas, control characters, or surrounding whitespace"
+        ));
+        assert!(!calls_path.exists());
+        assert!(!env.home_dir.join(".config/systemd/user").exists());
+        assert_eq!(snapshot_tree(&env.home_dir), before_home);
+        assert_eq!(snapshot_tree(&env.storage_root), before_storage);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_without_auth_does_not_persist_or_reference_a_token() {
+    for configured_token in [false, true] {
+        let env = TestEnv::new();
+        let (mut service_env, calls_path) = private_service_test_environment(&env);
         let mut args = vec!["service", "install", "--port", "18999"];
-        if let Some(token) = configured_token {
-            service_env.push(("HTTP_BEARER_TOKEN".to_string(), token.to_string()));
+        if configured_token {
+            service_env.push(("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()));
             args.push("--no-auth");
         }
         let out = run_am_hermetic(&service_env, Some(env.tmp.path()), &args);
         assert!(
-            out.status.success(),
+            !out.status.success(),
             "token-free install: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let unit =
-            std::fs::read_to_string(env.home_dir.join(".config/systemd/user/agent-mail.service"))
-                .expect("installed token-free unit");
         assert!(
-            !unit.contains("HTTP_BEARER_TOKEN"),
-            "token-free unit has a credential setting"
+            !env.home_dir
+                .join(".config/systemd/user/agent-mail.service")
+                .exists(),
+            "rejected token-free install must not create a unit"
+        );
+        assert!(
+            !env.home_dir.join(".config/systemd/user").exists(),
+            "rejected token-free install must not create the unit directory"
+        );
+        assert!(
+            !calls_path.exists(),
+            "rejected install must not call the service manager"
         );
         assert!(
             !env.xdg_config_home
@@ -12140,8 +12376,17 @@ fn service_install_without_auth_does_not_persist_or_reference_a_token() {
                 .exists(),
             "token-free install must not create a credential file"
         );
-        assert!(!String::from_utf8_lossy(&out.stdout).contains("unused-service-secret"));
-        assert!(!String::from_utf8_lossy(&out.stderr).contains("unused-service-secret"));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(&env.http_token));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&env.http_token));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            error.contains(if configured_token {
+                "unauthenticated HTTP services are unsupported"
+            } else {
+                "HTTP requires HTTP_BEARER_TOKEN or JWT authentication"
+            }),
+            "{error}"
+        );
     }
 }
 
@@ -12154,7 +12399,7 @@ fn service_install_preserves_legacy_and_file_only_credentials_on_reinstall() {
     let (service_env, calls_path) = private_service_test_environment(&env);
     let unit_path = env.home_dir.join(".config/systemd/user/agent-mail.service");
     let token_path = env.xdg_config_home.join("mcp-agent-mail/service-token");
-    let token = "legacy-only-service-secret";
+    let token = env.http_token.as_str();
     std::fs::create_dir_all(unit_path.parent().expect("unit directory"))
         .expect("create unit directory");
     std::fs::write(
@@ -12241,10 +12486,7 @@ fn service_install_rejects_linked_credential_targets_before_manager_calls() {
     for linked_directory in [false, true] {
         let env = TestEnv::new();
         let (mut service_env, calls_path) = private_service_test_environment(&env);
-        service_env.push((
-            "HTTP_BEARER_TOKEN".to_string(),
-            "must-stay-private".to_string(),
-        ));
+        service_env.push(("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()));
         let config_dir = env.xdg_config_home.join("mcp-agent-mail");
         let outside = env.tmp.path().join("outside-credentials");
         std::fs::create_dir_all(&outside).expect("outside directory");
@@ -12359,7 +12601,7 @@ fn service_install_fails_closed_for_missing_or_unsafe_token_file() {
             ),
             (
                 "HTTP_BEARER_TOKEN".to_string(),
-                "must-not-fallback".to_string(),
+                "must-not-fallback-credential-with-valid-length".to_string(),
             ),
         ]);
         let out = run_am_hermetic(
@@ -12419,6 +12661,10 @@ fn user_env_guard_env(root: &Path, port: u16) -> Vec<(String, String)> {
         ),
         ("XDG_CACHE_HOME", home.join(".cache").display().to_string()),
         ("STORAGE_ROOT", storage.display().to_string()),
+        (
+            "PROJECT_ALLOWED_ROOTS",
+            root.join("project").display().to_string(),
+        ),
         (
             "DATABASE_URL",
             format!("sqlite:///{}/storage.sqlite3", storage.display()),

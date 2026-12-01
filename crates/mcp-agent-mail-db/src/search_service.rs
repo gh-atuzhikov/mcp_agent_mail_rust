@@ -8227,7 +8227,12 @@ mod tests {
         reset_lexical_bootstrap_tracking();
         let root = tempfile::tempdir().expect("foreign mailbox fixture");
         let owner_pool = temp_file_pool(root.path(), "owner.sqlite3");
-        let foreign_pool = temp_file_pool(root.path(), "foreign.sqlite3");
+        // Separate mailboxes must not share durable recovery-state evidence.
+        let foreign_root = tempfile::tempdir().expect("independent foreign mailbox fixture");
+        let foreign_path = foreign_root.path().canonicalize().unwrap();
+        let foreign_pool = temp_file_pool(&foreign_path, "foreign.sqlite3");
+        assert_ne!(owner_pool.sqlite_path(), foreign_pool.sqlite_path());
+        assert_ne!(owner_pool.storage_root(), foreign_pool.storage_root());
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("search runtime");
@@ -11874,7 +11879,13 @@ mod tests {
                     let response = execute_search(&cx, &pool, &query, &SearchOptions::default())
                         .await
                         .into_result()
-                        .unwrap();
+                        .unwrap_or_else(|error| {
+                            let plan = plan_search(&query);
+                            panic!(
+                                "scope search failed: doc_kind={doc_kind:?} allowed={allowed} scope={:?} sql={:?} params={:?} error={error:?}",
+                                query.scope, plan.sql, plan.params,
+                            );
+                        });
                     assert_eq!(!response.results.is_empty(), allowed, "{doc_kind:?}");
                     assert_eq!(response.sql_row_count > 0, allowed, "{doc_kind:?}");
                 }
@@ -11892,6 +11903,7 @@ mod tests {
             let (_root, pool, _) = query_hint_mailbox(&cx).await;
             let options = SearchOptions::default();
             let unscoped = SearchQuery {
+                text: "commonmail".to_string(),
                 ranking: RankingMode::Recency,
                 ..Default::default()
             };
@@ -11905,7 +11917,7 @@ mod tests {
                 &cx,
                 &pool,
                 &SearchQuery {
-                    text: "project:no-such-hint-project".to_string(),
+                    text: "project:no-such-hint-project commonmail".to_string(),
                     ..unscoped
                 },
                 &options,
@@ -13010,7 +13022,12 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let pool = semantic_history_pool(root.path(), "execute-history.sqlite3", 3);
-        let foreign = semantic_history_pool(root.path(), "execute-foreign.sqlite3", 1);
+        // A different mailbox must not reuse the owner's recovery checkpoint.
+        let foreign_root = tempfile::tempdir().unwrap();
+        let foreign_path = foreign_root.path().canonicalize().unwrap();
+        let foreign = semantic_history_pool(&foreign_path, "execute-foreign.sqlite3", 1);
+        assert_ne!(pool.sqlite_path(), foreign.sqlite_path());
+        assert_ne!(pool.storage_root(), foreign.storage_root());
         let bridge = Arc::new(manual_semantic_history_bridge(Arc::new(
             FixedSemanticTestEmbedder::new(4),
         )));
@@ -13313,7 +13330,12 @@ mod tests {
     fn semantic_history_rejects_foreign_mailbox_and_private_snapshot_authority() {
         let root = tempfile::tempdir().unwrap();
         let owner = semantic_history_pool(root.path(), "owner-history.sqlite3", 2);
-        let foreign = semantic_history_pool(root.path(), "foreign-history.sqlite3", 2);
+        // Same numeric rows in a foreign mailbox need independent archive authority.
+        let foreign_root = tempfile::tempdir().unwrap();
+        let foreign_path = foreign_root.path().canonicalize().unwrap();
+        let foreign = semantic_history_pool(&foreign_path, "foreign-history.sqlite3", 2);
+        assert_ne!(owner.sqlite_path(), foreign.sqlite_path());
+        assert_ne!(owner.storage_root(), foreign.storage_root());
         let bridge = manual_semantic_history_bridge(Arc::new(FixedSemanticTestEmbedder::new(4)));
         assert!(bridge.source.bind_pool(&owner));
         assert_eq!(bridge.refresh_worker.run_cycle(), 2);

@@ -30,7 +30,7 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static WORKER: LazyLock<Mutex<Option<std::thread::JoinHandle<()>>>> =
     LazyLock::new(|| Mutex::new(None));
 
-pub(super) fn start(config: &Config) {
+pub(super) fn start(config: &Config, runtime: &asupersync::runtime::Runtime) {
     if !mcp_agent_mail_storage::recovery::reservation_reconcile::enabled(config) {
         return;
     }
@@ -48,12 +48,15 @@ pub(super) fn start(config: &Config) {
         return;
     }
     let config = config.clone();
+    let runtime = runtime.clone();
     SHUTDOWN.store(false, Ordering::Release);
     match std::thread::Builder::new()
         .name("active-lease-repair".into())
         .stack_size(mcp_agent_mail_core::worker_stack_size())
-        .spawn(move || supervise(&config, &SHUTDOWN))
-    {
+        .spawn(move || {
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            fastmcp_core::runtime::with_caller_context(&cx, || supervise(&config, &SHUTDOWN));
+        }) {
         Ok(handle) => *worker = Some(handle),
         Err(error) => tracing::warn!(%error, "could not start active lease repair worker"),
     }
@@ -218,7 +221,7 @@ fn run_with(
         }
         let mut delay = POLL_INTERVAL;
         if let Some(live) = pool.as_ref() {
-            let cx = fastmcp_core::block_on(async { Cx::current() });
+            let cx = Cx::current();
             let result = cx.map_or_else(
                 || Err("active lease repair has no runtime context".to_string()),
                 |cx| {
@@ -584,18 +587,24 @@ mod tests {
             let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let worker_attempts = attempts.clone();
             let thread = std::thread::spawn(move || {
-                supervise_with(
-                    &worker_stop,
-                    || {
-                        let attempt = worker_attempts.fetch_add(1, Ordering::AcqRel);
-                        assert!(
-                            !(fail_first && attempt == 0),
-                            "injected failure before active reservation repair"
-                        );
-                        run(&config, &worker_stop);
-                    },
-                    |delay| pause(delay, &worker_stop),
-                );
+                let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                    .build()
+                    .expect("owned active repair test runtime");
+                let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+                fastmcp_core::runtime::with_caller_context(&cx, || {
+                    supervise_with(
+                        &worker_stop,
+                        || {
+                            let attempt = worker_attempts.fetch_add(1, Ordering::AcqRel);
+                            assert!(
+                                !(fail_first && attempt == 0),
+                                "injected failure before active reservation repair"
+                            );
+                            run(&config, &worker_stop);
+                        },
+                        |delay| pause(delay, &worker_stop),
+                    );
+                });
             });
             Self {
                 stop,

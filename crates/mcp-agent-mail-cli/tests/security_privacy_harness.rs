@@ -17,8 +17,6 @@ use chrono::Utc;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-const PROJECT_ALPHA: &str = "/tmp/e2e_sec_alpha";
-const PROJECT_BETA: &str = "/tmp/e2e_sec_beta";
 const STDIO_SESSION_TIMEOUT_SECS: u64 = 120;
 
 fn am_bin() -> PathBuf {
@@ -37,7 +35,7 @@ fn artifacts_dir() -> PathBuf {
     if let Ok(override_root) = std::env::var("AM_SECURITY_PRIVACY_ARTIFACT_DIR") {
         return PathBuf::from(override_root).join("security_privacy");
     }
-    repo_root().join("tests/artifacts/cli/security_privacy")
+    repo_root().join(".slop/security/cli-privacy")
 }
 
 #[derive(Debug)]
@@ -93,7 +91,8 @@ fn run_stdio_session(db_path: &Path, requests: &[Value]) -> SessionRun {
     // attempts already ran ... retry the suggested calls"). Matching the
     // self-described retry instruction keeps this aligned with the product's
     // error contract instead of chasing individual phrasings.
-    let mut run = run_stdio_session_once(db_path, requests);
+    let mut requests = requests.to_vec();
+    let mut run = run_stdio_session_once(db_path, &requests);
     for _ in 0..3 {
         let transient = run.responses.iter().any(|resp| {
             let text = response_text(resp);
@@ -104,8 +103,31 @@ fn run_stdio_session(db_path: &Path, requests: &[Value]) -> SessionRun {
         if !transient {
             break;
         }
+        // A completed registration rotates its credential even when another
+        // request in this session fails transiently. Retain only real replies.
+        for request in &mut requests {
+            if request["params"]["name"] != "register_agent" {
+                continue;
+            }
+            let Some(id) = request["id"].as_i64() else {
+                continue;
+            };
+            let Some(response) = response_by_id(&run.responses, id) else {
+                continue;
+            };
+            if response_is_error(response) {
+                continue;
+            }
+            let registration = parse_text_json(response);
+            if let Some(token) = registration["registration_token"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+            {
+                request["params"]["arguments"]["registration_token"] = json!(token);
+            }
+        }
         thread::sleep(Duration::from_secs(2));
-        run = run_stdio_session_once(db_path, requests);
+        run = run_stdio_session_once(db_path, &requests);
     }
     run
 }
@@ -121,6 +143,10 @@ fn run_stdio_session_once(db_path: &Path, requests: &[Value]) -> SessionRun {
     cmd.arg("serve-stdio")
         .env("DATABASE_URL", format!("sqlite:///{}", db_path.display()))
         .env("STORAGE_ROOT", storage_root.display().to_string())
+        .env("PROJECT_ALLOWED_ROOTS", db_path.parent().unwrap())
+        .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
+        .env("MESSAGING_SESSION_IDENTITY", "true")
+        .env("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true")
         .env("RUST_LOG", "error")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -159,17 +185,36 @@ fn run_stdio_session_once(db_path: &Path, requests: &[Value]) -> SessionRun {
         .iter()
         .filter(|request| request.get("id").is_some())
         .count();
+    let timeout = Duration::from_secs(STDIO_SESSION_TIMEOUT_SECS);
+    let started = Instant::now();
     for req in send {
         serde_json::to_writer(&mut stdin, &req).expect("serialize request");
         stdin.write_all(b"\n").expect("write request delimiter");
+        stdin.flush().expect("flush child stdin");
+        if let Some(id) = req.get("id") {
+            // Registration must finish before an owned operation is sent.
+            // Pipelining dependent requests only tests a scheduling accident.
+            while !stdout_lines
+                .lock()
+                .expect("stdout lines lock")
+                .iter()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .any(|response| response.get("id") == Some(id))
+            {
+                assert!(
+                    started.elapsed() < timeout
+                        && child.try_wait().expect("check stdio child").is_none(),
+                    "security fixture request {id} did not complete"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
     }
     stdin.flush().expect("flush child stdin");
 
     // Keep stdin open until every expected response has been written: the
     // stdio transport tears the session down on EOF without draining
     // still-pending requests, so an eager close races the responses away.
-    let timeout = Duration::from_secs(STDIO_SESSION_TIMEOUT_SECS);
-    let started = Instant::now();
     while started.elapsed() < timeout {
         if stdout_lines.lock().expect("stdout lines lock").len() >= expected_responses {
             break;
@@ -315,32 +360,38 @@ fn native_security_privacy_gate() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let db_path = temp.path().join("security.sqlite3");
+    let alpha_dir = temp.path().join("alpha-project");
+    let beta_dir = temp.path().join("beta-project");
+    fs::create_dir(&alpha_dir).unwrap();
+    fs::create_dir(&beta_dir).unwrap();
+    let project_alpha = alpha_dir.to_str().unwrap();
+    let project_beta = beta_dir.to_str().unwrap();
 
     // Setup: projects + agents
     let setup = run_stdio_session(
         &db_path,
         &[
-            tool_call(10, "ensure_project", json!({ "human_key": PROJECT_ALPHA })),
-            tool_call(11, "ensure_project", json!({ "human_key": PROJECT_BETA })),
+            tool_call(10, "ensure_project", json!({ "human_key": project_alpha })),
+            tool_call(11, "ensure_project", json!({ "human_key": project_beta })),
             tool_call(
                 12,
                 "register_agent",
-                json!({ "project_key": PROJECT_ALPHA, "program": "test", "model": "test", "name": "RedFox" }),
+                json!({ "project_key": project_alpha, "program": "test", "model": "test", "name": "RedFox", "return_registration_token": true }),
             ),
             tool_call(
                 13,
                 "register_agent",
-                json!({ "project_key": PROJECT_ALPHA, "program": "test", "model": "test", "name": "BlueLake" }),
+                json!({ "project_key": project_alpha, "program": "test", "model": "test", "name": "BlueLake", "return_registration_token": true }),
             ),
             tool_call(
                 14,
                 "register_agent",
-                json!({ "project_key": PROJECT_ALPHA, "program": "test", "model": "test", "name": "GoldPeak" }),
+                json!({ "project_key": project_alpha, "program": "test", "model": "test", "name": "GoldPeak", "return_registration_token": true }),
             ),
             tool_call(
                 15,
                 "register_agent",
-                json!({ "project_key": PROJECT_BETA, "program": "test", "model": "test", "name": "SilverCove" }),
+                json!({ "project_key": project_beta, "program": "test", "model": "test", "name": "SilverCove", "return_registration_token": true }),
             ),
         ],
     );
@@ -348,6 +399,50 @@ fn native_security_privacy_gate() {
     for id in [10, 11, 12, 13, 14, 15] {
         let _ = assert_tool_ok(&setup.responses, id, "setup");
     }
+
+    // This harness tests privacy and persistence across subprocess sessions.
+    // Reconnect each fixture owner using the real credential returned by its
+    // registration, rather than treating a reused name as ownership proof.
+    let mut owners: Vec<_> = [12, 13, 14, 15]
+        .into_iter()
+        .map(|id| parse_text_json(assert_tool_ok(&setup.responses, id, "owner proof")))
+        .collect();
+    let mut run_stdio_session = |db_path: &Path, requests: &[Value]| {
+        let mut authenticated = Vec::with_capacity(requests.len() + owners.len());
+        for (index, owner) in owners.iter().enumerate() {
+            let name = owner["name"].as_str().expect("registered name");
+            let project = if name == "SilverCove" {
+                project_beta
+            } else {
+                project_alpha
+            };
+            authenticated.push(tool_call(
+                10_000 + i64::try_from(index).unwrap(),
+                "register_agent",
+                json!({"project_key": project, "program": "test", "model": "test",
+                       "name": name, "registration_token": owner["registration_token"],
+                       "return_registration_token": true}),
+            ));
+        }
+        authenticated.extend_from_slice(requests);
+        let run = run_stdio_session(db_path, &authenticated);
+        for (index, owner) in owners.iter_mut().enumerate() {
+            let response = assert_tool_ok(
+                &run.responses,
+                10_000 + i64::try_from(index).unwrap(),
+                "reconnect owner",
+            );
+            let registration = parse_text_json(response);
+            assert!(
+                registration["registration_token"]
+                    .as_str()
+                    .is_some_and(|token| !token.is_empty()),
+                "reconnection must retain its current registration credential"
+            );
+            *owner = registration;
+        }
+        run
+    };
 
     // Seed messages across projects.
     let seed = run_stdio_session(
@@ -357,7 +452,7 @@ fn native_security_privacy_gate() {
                 20,
                 "send_message",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "sender_name": "RedFox",
                     "to": ["BlueLake"],
                     "subject": "Alpha secret plan",
@@ -368,7 +463,7 @@ fn native_security_privacy_gate() {
                 21,
                 "send_message",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "sender_name": "RedFox",
                     "to": ["BlueLake"],
                     "bcc": ["GoldPeak"],
@@ -380,7 +475,7 @@ fn native_security_privacy_gate() {
                 22,
                 "send_message",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "sender_name": "BlueLake",
                     "to": ["GoldPeak"],
                     "subject": "Private to GoldPeak",
@@ -391,7 +486,7 @@ fn native_security_privacy_gate() {
                 23,
                 "send_message",
                 json!({
-                    "project_key": PROJECT_BETA,
+                    "project_key": project_beta,
                     "sender_name": "SilverCove",
                     "to": ["SilverCove"],
                     "subject": "Beta internal note",
@@ -402,7 +497,7 @@ fn native_security_privacy_gate() {
                 24,
                 "send_message",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "sender_name": "RedFox",
                     "to": ["BlueLake"],
                     "subject": "Hostile markdown test",
@@ -423,17 +518,17 @@ fn native_security_privacy_gate() {
             tool_call(
                 100,
                 "search_messages",
-                json!({ "project_key": PROJECT_ALPHA, "query": "secret" }),
+                json!({ "project_key": project_alpha, "query": "secret" }),
             ),
             tool_call(
                 101,
                 "search_messages",
-                json!({ "project_key": PROJECT_BETA, "query": "secret" }),
+                json!({ "project_key": project_beta, "query": "secret" }),
             ),
             tool_call(
                 102,
                 "search_messages",
-                json!({ "project_key": PROJECT_ALPHA, "query": "Beta internal" }),
+                json!({ "project_key": project_alpha, "query": "Beta internal" }),
             ),
         ],
     );
@@ -466,17 +561,17 @@ fn native_security_privacy_gate() {
             tool_call(
                 200,
                 "fetch_inbox",
-                json!({ "project_key": PROJECT_ALPHA, "agent_name": "BlueLake", "include_bodies": true }),
+                json!({ "project_key": project_alpha, "agent_name": "BlueLake", "include_bodies": true }),
             ),
             tool_call(
                 201,
                 "fetch_inbox",
-                json!({ "project_key": PROJECT_ALPHA, "agent_name": "RedFox", "include_bodies": true }),
+                json!({ "project_key": project_alpha, "agent_name": "RedFox", "include_bodies": true }),
             ),
             tool_call(
                 202,
                 "fetch_inbox",
-                json!({ "project_key": PROJECT_ALPHA, "agent_name": "GoldPeak", "include_bodies": true }),
+                json!({ "project_key": project_alpha, "agent_name": "GoldPeak", "include_bodies": true }),
             ),
         ],
     );
@@ -522,32 +617,32 @@ fn native_security_privacy_gate() {
             tool_call(
                 400,
                 "set_contact_policy",
-                json!({ "project_key": PROJECT_ALPHA, "agent_name": "GoldPeak", "policy": "block_all" }),
+                json!({ "project_key": project_alpha, "agent_name": "GoldPeak", "policy": "block_all" }),
             ),
             tool_call(
                 401,
                 "request_contact",
-                json!({ "project_key": PROJECT_ALPHA, "from_agent": "RedFox", "to_agent": "GoldPeak", "reason": "Trying to reach GoldPeak" }),
+                json!({ "project_key": project_alpha, "from_agent": "RedFox", "to_agent": "GoldPeak", "reason": "Trying to reach GoldPeak" }),
             ),
             tool_call(
                 500,
                 "set_contact_policy",
-                json!({ "project_key": PROJECT_ALPHA, "agent_name": "BlueLake", "policy": "contacts_only" }),
+                json!({ "project_key": project_alpha, "agent_name": "BlueLake", "policy": "contacts_only" }),
             ),
             tool_call(
                 501,
                 "request_contact",
-                json!({ "project_key": PROJECT_ALPHA, "from_agent": "GoldPeak", "to_agent": "BlueLake", "reason": "Need access" }),
+                json!({ "project_key": project_alpha, "from_agent": "GoldPeak", "to_agent": "BlueLake", "reason": "Need access" }),
             ),
             tool_call(
                 502,
                 "respond_contact",
-                json!({ "project_key": PROJECT_ALPHA, "to_agent": "BlueLake", "from_agent": "GoldPeak", "accept": true }),
+                json!({ "project_key": project_alpha, "to_agent": "BlueLake", "from_agent": "GoldPeak", "accept": true }),
             ),
             tool_call(
                 503,
                 "list_contacts",
-                json!({ "project_key": PROJECT_ALPHA, "agent_name": "BlueLake" }),
+                json!({ "project_key": project_alpha, "agent_name": "BlueLake" }),
             ),
         ],
     );
@@ -572,7 +667,7 @@ fn native_security_privacy_gate() {
         &[tool_call(
             600,
             "search_messages",
-            json!({ "project_key": PROJECT_ALPHA, "query": "Hostile markdown" }),
+            json!({ "project_key": project_alpha, "query": "Hostile markdown" }),
         )],
     );
     write_case_artifact(&run_root, "06_hostile_markdown", &hostile);
@@ -604,12 +699,12 @@ fn native_security_privacy_gate() {
             tool_call(
                 700,
                 "summarize_thread",
-                json!({ "project_key": PROJECT_ALPHA, "thread_id": "../../etc/passwd", "llm_mode": false }),
+                json!({ "project_key": project_alpha, "thread_id": "../../etc/passwd", "llm_mode": false }),
             ),
             tool_call(
                 701,
                 "summarize_thread",
-                json!({ "project_key": PROJECT_ALPHA, "thread_id": "..\\\\..\\\\windows\\\\system32", "llm_mode": false }),
+                json!({ "project_key": project_alpha, "thread_id": "..\\\\..\\\\windows\\\\system32", "llm_mode": false }),
             ),
         ],
     );
@@ -637,7 +732,7 @@ fn native_security_privacy_gate() {
         &[tool_call(
             800,
             "search_messages",
-            json!({ "project_key": PROJECT_ALPHA, "query": big_query }),
+            json!({ "project_key": project_alpha, "query": big_query }),
         )],
     );
     write_case_artifact(&run_root, "08_oversized_query", &oversized);
@@ -652,7 +747,7 @@ fn native_security_privacy_gate() {
         &[tool_call(
             900,
             "fetch_inbox",
-            json!({ "project_key": PROJECT_ALPHA, "agent_name": "BlueLake", "include_bodies": true }),
+            json!({ "project_key": project_alpha, "agent_name": "BlueLake", "include_bodies": true }),
         )],
     );
     write_case_artifact(&run_root, "09_secret_body", &secrets);
@@ -679,7 +774,7 @@ fn native_security_privacy_gate() {
                 1000,
                 "file_reservation_paths",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "agent_name": "RedFox",
                     "paths": ["src/critical.rs"],
                     "ttl_seconds": 3600,
@@ -691,7 +786,7 @@ fn native_security_privacy_gate() {
                 1001,
                 "file_reservation_paths",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "agent_name": "BlueLake",
                     "paths": ["src/critical.rs"],
                     "ttl_seconds": 3600,
@@ -725,7 +820,7 @@ fn native_security_privacy_gate() {
                 1100,
                 "release_file_reservations",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "agent_name": "RedFox",
                     "paths": ["src/critical.rs"]
                 }),
@@ -734,7 +829,7 @@ fn native_security_privacy_gate() {
                 1101,
                 "file_reservation_paths",
                 json!({
-                    "project_key": PROJECT_ALPHA,
+                    "project_key": project_alpha,
                     "agent_name": "BlueLake",
                     "paths": ["src/critical.rs"],
                     "ttl_seconds": 3600,
@@ -771,7 +866,7 @@ fn native_security_privacy_gate() {
         &[tool_call(
             1200,
             "fetch_inbox",
-            json!({ "project_key": PROJECT_ALPHA, "agent_name": "NoSuchAgent" }),
+            json!({ "project_key": project_alpha, "agent_name": "NoSuchAgent" }),
         )],
     );
     write_case_artifact(&run_root, "12_nonexistent_agent", &nonexistent);

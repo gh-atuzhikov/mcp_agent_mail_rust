@@ -23,24 +23,37 @@ source "${SCRIPT_DIR}/../../scripts/e2e_lib.sh"
 e2e_init_artifacts
 e2e_banner "Mail UI E2E Test Suite"
 
-if ! command -v curl >/dev/null 2>&1; then
-    e2e_log "curl not found; skipping suite"
-    e2e_skip "curl required"
-    e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
-    e2e_summary
-    exit 0
-fi
+for cmd in curl python3; do
+    if ! command -v "${cmd}" >/dev/null 2>&1; then
+        e2e_fail "${cmd} required"
+        e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
+        e2e_summary
+        exit 1
+    fi
+done
 
 WORK="$(e2e_mktemp "e2e_mail_ui")"
 DB_PATH="${WORK}/db.sqlite3"
 STORAGE_ROOT="${WORK}/storage_root"
-TOKEN="e2e-token"
+PROJECT_DIR="$(e2e_mktemp "e2e_mail_ui_project")"
+PROJECT_DIR="$(cd "${PROJECT_DIR}" && pwd -P)"
+TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+OPERATOR_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+if [ "${OPERATOR_TOKEN}" = "${TOKEN}" ]; then
+    e2e_fail "fixture operator and agent credentials must differ"
+    exit 1
+fi
+unset HTTP_BEARER_TOKEN_FILE
 
 if ! e2e_start_server_with_logs "${DB_PATH}" "${STORAGE_ROOT}" "mail_ui" \
     "HTTP_PATH=/api" \
     "HTTP_BEARER_TOKEN=${TOKEN}" \
+    "HTTP_OPERATOR_BEARER_TOKEN=${OPERATOR_TOKEN}" \
+    "HTTP_JWT_ENABLED=0" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_DIR}" \
+    "AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1" \
     "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0" \
-    "HTTP_RBAC_ENABLED=0" \
+    "HTTP_RBAC_ENABLED=1" \
     "HTTP_RATE_LIMIT_ENABLED=0"; then
     e2e_fail "server failed to start (port not open)"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
@@ -117,6 +130,8 @@ PY
 }
 
 write_policy_trace() {
+    HTTP_BEARER_TOKEN="${TOKEN}" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
+    HTTP_RBAC_ENABLED=1 HTTP_RATE_LIMIT_ENABLED=0 \
     python3 - "${POLICY_TRACE_FILE}" \
         "${E2E_ARTIFACT_DIR}/mail_index_status.txt" \
         "${E2E_ARTIFACT_DIR}/mail_no_auth_status.txt" \
@@ -146,7 +161,7 @@ payload = {
     "suite": "mail_ui",
     "policy_inputs": {
         "http_allow_localhost_unauthenticated": os.getenv("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
-        "http_rbac_enabled": os.getenv("HTTP_RBAC_ENABLED", "0"),
+        "http_rbac_enabled": os.getenv("HTTP_RBAC_ENABLED", "1"),
         "http_rate_limit_enabled": os.getenv("HTTP_RATE_LIMIT_ENABLED", "0"),
         "http_bearer_token_configured": bool(os.getenv("HTTP_BEARER_TOKEN")),
     },
@@ -174,7 +189,8 @@ rpc_call() {
     local curl_stderr_file="${E2E_ARTIFACT_DIR}/seed_${case_id}_curl_stderr.txt"
 
     e2e_mark_case_start "${helper_case}"
-    if ! e2e_rpc_call "${helper_case}" "${API_URL}" "${tool_name}" "${args_json}" "authorization: Bearer ${TOKEN}"; then
+    if ! e2e_rpc_call "${helper_case}" "${API_URL}" "${tool_name}" "${args_json}" \
+        "authorization: Bearer ${TOKEN}" "Mcp-Session-Id: ${MCP_SESSION_ID}"; then
         :
     fi
 
@@ -199,6 +215,18 @@ rpc_call() {
 
     if [ "${status}" != "200" ]; then
         e2e_fail "seed_${case_id}: unexpected HTTP status ${status}"
+        return 1
+    fi
+    if ! python3 - "${body_file}" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as response:
+    payload = json.load(response)
+result = payload.get("result")
+raise SystemExit(0 if "error" not in payload and isinstance(result, dict)
+                 and not result.get("isError", False) else 1)
+PY
+    then
+        e2e_fail "seed_${case_id}: tool result failed"
         return 1
     fi
     return 0
@@ -283,17 +311,17 @@ http_get_capture() {
         args+=(-H "${auth_header}")
     fi
 
-    printf "curl %s\n" "$(printf "%q " "${args[@]}")" > "${case_curl_args_file}"
+    printf "curl -X GET %q [auth_mode=%s]\n" "${url}" "${auth_mode}" > "${case_curl_args_file}"
 
-    local start_ns end_ns elapsed_ms
-    start_ns="$(date +%s%N)"
+    local start_ms end_ms elapsed_ms
+    start_ms="$(_e2e_now_ms)"
     set +e
     local status
     status="$(curl "${args[@]}" 2>"${case_curl_stderr_file}")"
     local rc=$?
     set -e
-    end_ns="$(date +%s%N)"
-    elapsed_ms=$(( (end_ns - start_ns) / 1000000 ))
+    end_ms="$(_e2e_now_ms)"
+    elapsed_ms=$(( end_ms - start_ms ))
 
     echo "${status}" > "${case_status_file}"
     echo "${elapsed_ms}" > "${case_timing_file}"
@@ -325,7 +353,29 @@ http_get_capture() {
 
 e2e_case_banner "Seed: ensure_project + register_agent + send_message"
 
-PROJECT_DIR="$(e2e_mktemp "e2e_mail_ui_project")"
+e2e_rpc_call_raw "seed_initialize" "${API_URL}" \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mail-ui-fixture","version":"1"}}}' \
+    "authorization: Bearer ${TOKEN}"
+e2e_assert_eq "seed initialize HTTP 200" "200" "$(e2e_rpc_read_status "seed_initialize")"
+MCP_SESSION_ID="$(python3 - "${E2E_ARTIFACT_DIR}/seed_initialize/headers.txt" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8") as headers:
+    for line in headers:
+        key, _, value = line.partition(":")
+        if key.lower() == "mcp-session-id":
+            print(value.strip())
+            break
+PY
+)"
+if [ -z "${MCP_SESSION_ID}" ]; then
+    e2e_fail "initialize did not establish an owned HTTP session"
+    e2e_summary
+    exit 1
+fi
+e2e_rpc_call_raw "seed_initialized" "${API_URL}" \
+    '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+    "authorization: Bearer ${TOKEN}" "Mcp-Session-Id: ${MCP_SESSION_ID}"
+e2e_assert_eq "seed initialized notification HTTP 202" "202" "$(e2e_rpc_read_status "seed_initialized")"
 
 rpc_call "ensure_project" "ensure_project" "{\"human_key\": \"${PROJECT_DIR}\"}" || true
 PROJECT_JSON="$(extract_tool_json "${E2E_ARTIFACT_DIR}/seed_ensure_project_body.json")"
@@ -338,7 +388,7 @@ rpc_call "register_agent_recipient" "register_agent" "{\"project_key\": \"${PROJ
 rpc_call "set_policy_sender_open" "set_contact_policy" "{\"project_key\": \"${PROJECT_DIR}\", \"agent_name\": \"RedFox\", \"policy\": \"open\"}" || true
 rpc_call "set_policy_recipient_open" "set_contact_policy" "{\"project_key\": \"${PROJECT_DIR}\", \"agent_name\": \"BlueBear\", \"policy\": \"open\"}" || true
 
-XSS_MD=$'Hello <script>alert(1)</script>\\n\\n[click](javascript:alert(2))\\n\\n<img src=\"x\" onerror=\"alert(3)\">\\n'
+XSS_MD=$'Hello <script>alert(1)</script>\n\n<script>alert("MAIL_UI_ACTIVE_SCRIPT_ONLY")</script>\n\nSafe literal code: `alert(1)`.\n\n[click](javascript:alert(2))\n\n<img src="x" onerror="alert(3)">\n'
 rpc_call "send_message" "send_message" "$(python3 -c "import json,sys; print(json.dumps({\"project_key\": sys.argv[1], \"sender_name\": \"RedFox\", \"to\": [\"BlueBear\"], \"subject\": \"[br-123] XSS probe\", \"body_md\": sys.argv[2], \"thread_id\": \"br-123\"}))" "${PROJECT_DIR}" "${XSS_MD}")" || true
 
 e2e_pass "seeded project=${PROJECT_SLUG}"
@@ -379,7 +429,8 @@ e2e_assert_contains "thread contains sender" "${MAIL_THREAD_BODY}" "RedFox"
 e2e_assert_contains "thread has markdown text" "${MAIL_THREAD_BODY}" "click"
 e2e_assert_contains "thread has img tag" "${MAIL_THREAD_BODY}" "<img"
 e2e_assert_not_contains "thread strips script tag" "${MAIL_THREAD_BODY}" "<script>alert(1)"
-e2e_assert_contains "thread preserves script text as plain text" "${MAIL_THREAD_BODY}" "alert(1)"
+e2e_assert_not_contains "thread drops active script content entirely" "${MAIL_THREAD_BODY}" "MAIL_UI_ACTIVE_SCRIPT_ONLY"
+e2e_assert_contains "thread preserves safe literal code as plain text" "${MAIL_THREAD_BODY}" "<code>alert(1)</code>"
 e2e_assert_contains "thread neutralizes javascript url" "${MAIL_THREAD_BODY}" "click"
 e2e_assert_contains "thread strips onerror attr" "${MAIL_THREAD_BODY}" "img"
 e2e_assert_not_contains "thread neutralizes javascript href (double quotes)" "${MAIL_THREAD_BODY}" "href=\"javascript:"

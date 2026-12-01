@@ -770,7 +770,9 @@ fi
 WORK="$(e2e_mktemp "e2e_share")"
 DB_PATH="${WORK}/storage.sqlite3"
 STORAGE_ROOT="${WORK}/storage_root"
-mkdir -p "${STORAGE_ROOT}"
+PROJECT_DIR="${WORK}/project"
+mkdir -p "${STORAGE_ROOT}" "${PROJECT_DIR}"
+PROJECT_DIR="$(cd "${PROJECT_DIR}" && pwd -P)"
 
 e2e_log "Workspace: ${WORK}"
 e2e_log "DB: ${DB_PATH}"
@@ -894,13 +896,21 @@ http_get_capture() {
 
 e2e_case_banner "Seed mailbox via HTTP server"
 
-TOKEN="e2e-share-token"
+TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+unset HTTP_BEARER_TOKEN_FILE HTTP_OPERATOR_BEARER_TOKEN
 
 if ! e2e_start_server_with_logs "${DB_PATH}" "${STORAGE_ROOT}" "share" \
     "HTTP_PATH=/api" \
     "HTTP_BEARER_TOKEN=${TOKEN}" \
     "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0" \
-    "HTTP_RBAC_ENABLED=0" \
+    "HTTP_RBAC_ENABLED=1" \
+    "HTTP_JWT_ENABLED=0" \
+    "HTTP_CORS_ENABLED=0" \
+    "HTTP_CORS_ORIGINS=" \
+    "PROJECT_ALLOWED_ROOTS=${PROJECT_DIR}" \
+    "AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1" \
+    "MESSAGING_SESSION_IDENTITY=true" \
+    "MESSAGING_FAIL_CLOSED_SEND_PROFILE=true" \
     "HTTP_RATE_LIMIT_ENABLED=0" \
     "NOTIFICATIONS_ENABLED=0"; then
     e2e_fatal "server failed to start (port not open)"
@@ -908,6 +918,31 @@ fi
 trap 'e2e_stop_server || true' EXIT
 
 API_URL="${E2E_SERVER_URL%/mcp/}/api/"
+
+# Keep the actual initialized session private. Registrations below bind their
+# owners to this session; an HTTP writer credential alone is not actor proof.
+SESSION_ID="$(HTTP_BEARER_TOKEN="${TOKEN}" python3 - "${API_URL}" <<'PY'
+import json, os, sys, urllib.request
+url = sys.argv[1]
+headers = {"Content-Type": "application/json",
+           "Authorization": "Bearer " + os.environ["HTTP_BEARER_TOKEN"]}
+payload = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+    "protocolVersion": "2024-11-05", "capabilities": {},
+    "clientInfo": {"name": "share-fixture", "version": "1"}}}
+request = urllib.request.Request(url, json.dumps(payload).encode(), headers)
+with urllib.request.urlopen(request, timeout=30) as response:
+    result = json.load(response)
+    assert response.status == 200 and "result" in result and "error" not in result
+    session = response.headers.get("Mcp-Session-Id")
+    assert session, "initialize must return a real MCP session"
+headers["Mcp-Session-Id"] = session
+notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+request = urllib.request.Request(url, json.dumps(notification).encode(), headers)
+with urllib.request.urlopen(request, timeout=30) as response:
+    assert response.status == 202, "initialized notification must be accepted"
+print(session)
+PY
+)" || e2e_fatal "could not initialize the share fixture's real MCP session"
 
 rpc_call() {
     local case_id="$1"
@@ -918,9 +953,55 @@ rpc_call() {
     local body_file="${E2E_ARTIFACT_DIR}/${case_id}_body.json"
 
     e2e_mark_case_start "${case_id}"
-    if ! e2e_rpc_call "${case_id}" "${API_URL}" "${tool_name}" "${args_json}" "authorization: Bearer ${TOKEN}"; then
+    if ! e2e_rpc_call "${case_id}" "${API_URL}" "${tool_name}" "${args_json}" \
+        "authorization: Bearer ${TOKEN}" "Mcp-Session-Id: ${SESSION_ID}"; then
         :
     fi
+
+    # Retain actual registration credentials only in the private workspace.
+    # Exported evidence carries redacted replies, never session capabilities.
+    python3 - "${case_dir}" "${WORK}" "${tool_name}" <<'PY'
+import json, os, pathlib, sys
+case, workspace, tool = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+if tool == "register_agent":
+    response = json.loads((case / "response.json").read_text())
+    result = response.get("result", {})
+    assert "error" not in response and not result.get("isError"), "registration must succeed"
+    registration = json.loads(result["content"][0]["text"])
+    assert registration.get("name") in {"RedFox", "BlueBear"}
+    assert isinstance(registration.get("registration_token"), str) and registration["registration_token"]
+    proof = workspace / (registration["name"] + "-registration.json")
+    with os.fdopen(os.open(proof, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as output:
+        json.dump(registration, output)
+    def redact(value):
+        if isinstance(value, dict):
+            return {key: "<redacted>" if key in {"registration_token", "sender_token"}
+                    else redact(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [redact(item) for item in value]
+        if isinstance(value, str):
+            try:
+                nested = json.loads(value)
+            except (ValueError, TypeError):
+                return value
+            return json.dumps(redact(nested)) if isinstance(nested, (dict, list)) else value
+        return value
+    (case / "response.json").write_text(json.dumps(redact(response)) + "\n")
+if tool == "send_message":
+    response = json.loads((case / "response.json").read_text())
+    result = response.get("result", {})
+    assert "error" not in response and not result.get("isError"), "send must succeed"
+    receipt = json.loads(result["content"][0]["text"])
+    assert isinstance(receipt.get("message_id"), int) and receipt["message_id"] > 0
+    assert receipt.get("verified_sender") is True
+    assert receipt.get("sender_verification") == "session"
+for name in ("headers.txt", "diagnostics.txt"):
+    path = case / name
+    if path.exists():
+        lines = path.read_text().splitlines()
+        path.write_text("\n".join("Mcp-Session-Id: <redacted>" if
+            line.lower().startswith("mcp-session-id:") else line for line in lines) + "\n")
+PY
 
     cp "${case_dir}/response.json" "${body_file}" 2>/dev/null || true
 
@@ -945,8 +1026,6 @@ sys.exit(1)
 PY
 }
 
-PROJECT_DIR="$(e2e_mktemp "e2e_share_project")"
-
 # Ensure project
 rpc_call "ensure_project" "ensure_project" "{\"human_key\": \"${PROJECT_DIR}\"}"
 if rpc_has_error "${E2E_ARTIFACT_DIR}/ensure_project_body.json"; then
@@ -956,12 +1035,12 @@ fi
 # Register agents
 rpc_call "reg_alice" "register_agent" "$(python3 -c "
 import json,sys
-print(json.dumps({'project_key': sys.argv[1], 'program': 'e2e', 'model': 'test', 'name': 'RedFox', 'task_description': 'e2e share test'}))
+print(json.dumps({'project_key': sys.argv[1], 'program': 'e2e', 'model': 'test', 'name': 'RedFox', 'task_description': 'e2e share test', 'return_registration_token': True}))
 " "${PROJECT_DIR}")"
 
 rpc_call "reg_bob" "register_agent" "$(python3 -c "
 import json,sys
-print(json.dumps({'project_key': sys.argv[1], 'program': 'e2e', 'model': 'test', 'name': 'BlueBear', 'task_description': 'e2e share test'}))
+print(json.dumps({'project_key': sys.argv[1], 'program': 'e2e', 'model': 'test', 'name': 'BlueBear', 'task_description': 'e2e share test', 'return_registration_token': True}))
 " "${PROJECT_DIR}")"
 
 # Open contact policy to keep share-flow assertions focused on export behavior.
@@ -1099,6 +1178,8 @@ e2e_case_banner "exported DB integrity and FTS"
 INTEGRITY="$(sqlite3 "${BUNDLE1}/mailbox.sqlite3" "PRAGMA integrity_check;" 2>&1)"
 e2e_save_artifact "pragma_integrity.txt" "${INTEGRITY}"
 e2e_assert_eq "DB integrity_check = ok" "ok" "${INTEGRITY}"
+EXPORTED_TOKENS="$(sqlite3 "${BUNDLE1}/mailbox.sqlite3" "SELECT count(*) FROM agents WHERE registration_token IS NOT NULL;")"
+e2e_assert_eq "real registration credentials are absent from the shared DB" "0" "${EXPORTED_TOKENS}"
 
 # Check that FTS table exists and can be queried
 FTS_COUNT="$(sqlite3 "${BUNDLE1}/mailbox.sqlite3" "SELECT count(*) FROM fts_messages WHERE fts_messages MATCH 'test';" 2>&1)" || FTS_COUNT="error"

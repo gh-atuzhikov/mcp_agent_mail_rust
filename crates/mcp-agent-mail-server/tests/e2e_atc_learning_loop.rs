@@ -36,6 +36,7 @@ use serde_json::{Value, json};
 const SERVER_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const SWEEP_TIMEOUT: Duration = Duration::from_secs(75);
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const HTTP_TEST_TOKEN: &str = "atc-learning-loop-test-authentication-secret";
 const ACK_OVERDUE_URGENT_AGE_MICROS: i64 = 31 * 60 * 1_000_000;
 const MICROS_PER_DAY: i64 = 86_400_000_000;
 
@@ -125,6 +126,7 @@ fn http_request(
 
     let mut request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let _ = write!(request, "Authorization: Bearer {HTTP_TEST_TOKEN}\r\n");
     if !body.is_empty() {
         request.push_str("Content-Type: application/json\r\n");
     }
@@ -492,10 +494,13 @@ fn e2e_message_learning_loop_covers_ack_and_ack_overdue_branches() {
             ("HTTP_HOST", "127.0.0.1"),
             ("HTTP_PORT", port_str.as_str()),
             ("HTTP_PATH", "/mcp/"),
+            ("HTTP_BEARER_TOKEN", HTTP_TEST_TOKEN),
+            ("HTTP_JWT_ENABLED", "false"),
+            ("HTTP_CORS_ORIGINS", ""),
             ("TUI_ENABLED", "false"),
             ("HTTP_RATE_LIMIT_ENABLED", "false"),
-            ("HTTP_RBAC_ENABLED", "false"),
-            ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "true"),
+            ("HTTP_RBAC_ENABLED", "true"),
+            ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "false"),
             // This scenario requires both observation writes and activity
             // tracking, even when the operator's saved preferences disable ATC.
             ("AM_ATC_ENABLED", "true"),
@@ -821,7 +826,7 @@ fn e2e_message_learning_loop_covers_ack_and_ack_overdue_branches() {
             // unit tests. Drive the same sweep directly here so this E2E stays
             // deterministic while still validating the end-to-end learning
             // pipeline from tool call to resolved ATC snapshot.
-            run_atc_resolution_sweep_for_integration_test(&db_pool, now_micros(), 600_000_000);
+            run_atc_resolution_sweep_for_integration_test(&cx, &db_pool, now_micros(), 600_000_000);
 
             let overdue_row =
                 wait_for_message_outcome(&runtime, &cx, &db_pool, message_two_id, "ack_overdue");
@@ -941,11 +946,13 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
             ("HTTP_HOST", "127.0.0.1"),
             ("HTTP_PORT", port_str.as_str()),
             ("HTTP_PATH", "/mcp/"),
-            ("HTTP_BEARER_TOKEN", ""),
+            ("HTTP_BEARER_TOKEN", HTTP_TEST_TOKEN),
+            ("HTTP_JWT_ENABLED", "false"),
+            ("HTTP_CORS_ORIGINS", ""),
             ("TUI_ENABLED", "false"),
             ("HTTP_RATE_LIMIT_ENABLED", "false"),
-            ("HTTP_RBAC_ENABLED", "false"),
-            ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "true"),
+            ("HTTP_RBAC_ENABLED", "true"),
+            ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "false"),
             ("AM_ATC_ENABLED", "true"),
             ("AM_ATC_WRITE_MODE", "live"),
             ("AM_ATC_EXECUTOR_MODE", "canary"),

@@ -1398,7 +1398,7 @@ fn collect_entries_ctx(
 
     let base = base.canonicalize()?;
     let root = current.canonicalize()?;
-    let mut stack = vec![(current.to_path_buf(), vec![root])];
+    let mut stack = vec![(root.clone(), vec![root])];
 
     while let Some((current_dir, ancestry)) = stack.pop() {
         for entry in std::fs::read_dir(current_dir)? {
@@ -3317,6 +3317,25 @@ mod tests {
         assert!(sri.contains_key("vendor/test.wasm"));
         assert!(sri["vendor/test.js"].starts_with("sha256-"));
         assert!(sri["vendor/test.wasm"].starts_with("sha256-"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn viewer_entries_keep_relative_names_through_an_aliased_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let vendor = real.join("bundle/viewer/vendor");
+        std::fs::create_dir_all(&vendor).unwrap();
+        std::fs::write(vendor.join("test.js"), b"console.log('hello')").unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let output = alias.join("bundle");
+        let mut entries = Vec::new();
+        collect_entries(&output, &output, &mut entries).unwrap();
+        assert_eq!(entries, ["viewer/vendor/test.js"]);
+        let sri = compute_viewer_sri(&output);
+        assert_eq!(sri.len(), 1);
+        assert!(sri["vendor/test.js"].starts_with("sha256-"));
     }
 
     #[test]

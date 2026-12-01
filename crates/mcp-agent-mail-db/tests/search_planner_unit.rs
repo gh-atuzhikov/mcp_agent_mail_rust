@@ -55,6 +55,113 @@ fn make_result(id: i64, project_id: i64) -> SearchResult {
     }
 }
 
+fn with_canonical_search_rows(test: impl FnOnce(&mcp_agent_mail_db::DbConn)) {
+    crate::common::block_on(|_cx| async move {
+        let conn = mcp_agent_mail_db::DbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        let columns = conn.query_sync("PRAGMA table_info(messages)", &[]).unwrap();
+        let created = columns
+            .iter()
+            .find(|row| row.get_named::<String>("name").unwrap() == "created_ts")
+            .unwrap();
+        assert_eq!(
+            created.get_as::<i64>(3).unwrap(),
+            1,
+            "the current canonical timestamp is NOT NULL"
+        );
+        conn.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'one','/one',0),(2,'two','/two',0); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES(1,1,'BlueLake','test','test',0,0),(2,2,'RedFox','test','test',0,0); \
+             INSERT INTO products(id,product_uid,name,created_at) VALUES(7,'search-scope','Search scope',0); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(7,1,0); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) VALUES \
+                 (1,1,1,'needle','',-10),(2,1,1,'needle','',0), \
+                 (3,1,1,'needle','',10),(4,1,1,'needle','',10),(5,2,2,'needle','',100);",
+        ).unwrap();
+        test(&conn);
+    });
+}
+
+fn planned_ids(conn: &mcp_agent_mail_db::DbConn, sql: &str, params: &[PlanParam]) -> Vec<i64> {
+    let params: Vec<_> = params
+        .iter()
+        .map(|param| match param {
+            PlanParam::Int(value) => sqlmodel_core::Value::BigInt(*value),
+            PlanParam::Text(value) => sqlmodel_core::Value::Text(value.clone()),
+            PlanParam::Float(value) => sqlmodel_core::Value::Double(*value),
+        })
+        .collect();
+    conn.query_sync(sql, &params)
+        .unwrap()
+        .iter()
+        .map(|row| row.get_named::<i64>("id").unwrap())
+        .collect()
+}
+
+#[test]
+fn canonical_recency_order_matches_coalesced_order_without_cross_project_rows() {
+    with_canonical_search_rows(|conn| {
+        for text in ["", "needle"] {
+            let mut query = msg_query(text, 1);
+            query.ranking = RankingMode::Recency;
+            let plan = plan_search(&query);
+            assert!(plan.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"));
+            let legacy_order = plan.sql.replace(
+                "ORDER BY m.created_ts DESC, m.id ASC",
+                "ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC",
+            );
+            let actual = planned_ids(conn, &plan.sql, &plan.params);
+            assert_eq!(
+                actual,
+                [3, 4, 2, 1],
+                "positive, tied, zero and negative timestamps"
+            );
+            assert_eq!(actual, planned_ids(conn, &legacy_order, &plan.params));
+        }
+    });
+}
+
+#[test]
+fn executed_project_product_intersection_and_empty_scopes_deny_foreign_rows() {
+    with_canonical_search_rows(|conn| {
+        let mut query = msg_query("needle", 1);
+        query.product_id = Some(7);
+        query.ranking = RankingMode::Recency;
+        let plan = plan_search(&query);
+        assert_eq!(planned_ids(conn, &plan.sql, &plan.params), [3, 4, 2, 1]);
+        conn.execute_raw("DELETE FROM product_project_links WHERE product_id=7; INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(7,2,0);").unwrap();
+        let plan = plan_search(&query);
+        assert_eq!(
+            planned_ids(conn, &plan.sql, &plan.params),
+            Vec::<i64>::new(),
+            "an explicit project cannot escape current product membership"
+        );
+        for mut query in [
+            msg_query("needle", 1),
+            SearchQuery::agents("Blue", 1),
+            SearchQuery::projects("one"),
+        ] {
+            let baseline = plan_search(&query);
+            assert_ne!(
+                planned_ids(conn, &baseline.sql, &baseline.params),
+                Vec::<i64>::new()
+            );
+            query.scope = ScopePolicy::ProjectSet {
+                allowed_project_ids: vec![],
+            };
+            let plan = plan_search(&query);
+            assert!(plan.scope_enforced);
+            assert_eq!(
+                planned_ids(conn, &plan.sql, &plan.params),
+                Vec::<i64>::new(),
+                "empty scope must return no rows for {:?}",
+                query.doc_kind
+            );
+        }
+    });
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // 1. METHOD SELECTION — exhaustive paths
 // ════════════════════════════════════════════════════════════════════════════
@@ -522,14 +629,19 @@ fn facet_product_id_uses_subquery() {
 }
 
 #[test]
-fn facet_project_id_takes_priority_over_product_id() {
-    // When both are set, project_id should be used (it's checked first)
+fn facet_project_id_intersects_product_membership() {
+    // Explicit projects narrow live product membership; they cannot replace it.
     let mut q = msg_query("test", 1);
     q.product_id = Some(99);
     let plan = plan_search(&q);
     assert!(plan.sql.contains("m.project_id = ?"));
-    // product_id clause should NOT appear when project_id is set
-    assert!(!plan.sql.contains("product_project_links"));
+    assert!(
+        plan.sql
+            .contains("JOIN product_project_links ppl ON ppl.project_id = m.project_id")
+    );
+    assert!(plan.sql.contains("ppl.product_id = ?"));
+    assert!(plan.facets_applied.contains(&"project_id".to_string()));
+    assert!(plan.facets_applied.contains(&"product_id".to_string()));
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -559,7 +671,7 @@ fn ranking_like_orders_by_recency() {
     let plan = plan_search(&q);
     assert_eq!(plan.method, PlanMethod::FilterOnly);
     assert!(
-        plan.sql.contains("ORDER BY COALESCE(m.created_ts, 0) DESC"),
+        plan.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"),
         "FilterOnly should order by recency: {}",
         plan.sql
     );
@@ -583,11 +695,7 @@ fn ranking_filter_only_both_modes_use_recency() {
     let plan1 = plan_search(&q1);
     let plan2 = plan_search(&q2);
     assert!(plan1.sql.contains("ORDER BY score ASC, m.id ASC"));
-    assert!(
-        plan2
-            .sql
-            .contains("ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC")
-    );
+    assert!(plan2.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"));
 }
 
 #[test]
@@ -1127,13 +1235,18 @@ fn scope_project_set_enforced_in_project_sql() {
 }
 
 #[test]
-fn scope_empty_project_set_not_enforced() {
+fn scope_empty_project_set_denies_all() {
     let mut q = msg_query("test", 1);
     q.scope = ScopePolicy::ProjectSet {
         allowed_project_ids: vec![],
     };
     let plan = plan_search(&q);
-    assert!(!plan.scope_enforced);
+    assert!(plan.scope_enforced);
+    assert!(plan.sql.contains(" AND 0 "));
+    assert!(
+        plan.facets_applied
+            .contains(&"scope_project_set".to_string())
+    );
 }
 
 #[test]
@@ -1572,8 +1685,7 @@ fn like_respects_recency_ranking_mode() {
     assert_eq!(plan.method, PlanMethod::Like);
     // Search V3 fallback SQL respects the requested ranking mode.
     assert!(
-        plan.sql
-            .contains("ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC"),
+        plan.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"),
         "LIKE fallback should order by recency: {}",
         plan.sql
     );

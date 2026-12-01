@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use asupersync::Cx;
-use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::config::Config;
 use mcp_agent_mail_db::pool::DbPool;
 use mcp_agent_mail_db::{DbPoolConfig, get_or_create_pool, queries};
@@ -77,7 +77,7 @@ pub struct ExportManifest {
 /// Run the full static export pipeline.
 ///
 /// Returns the export manifest on success.
-pub fn export_static_site(config: &ExportConfig) -> Result<ExportManifest, String> {
+pub fn export_static_site(cx: &Cx, config: &ExportConfig) -> Result<ExportManifest, String> {
     ensure_export_features_supported(config)?;
     ensure_output_dir_empty(&config.output_dir)?;
     ensure_real_directory(&config.output_dir)
@@ -100,39 +100,42 @@ pub fn export_static_site(config: &ExportConfig) -> Result<ExportManifest, Strin
         },
         crate::ObservabilityDbPool::pool,
     );
-    // Use infinite budget — static export is a batch CLI operation, not a
-    // request-scoped handler. Individual DB queries have their own timeouts
-    // via pool acquire. A runtime-minted context (not for_testing) gives proper
-    // production Cx lineage for tracing/observability.
-    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE);
+    // The batch consumer retains the runtime and supplies its own cancellation
+    // context through every query and rendered route.
     let mut files = BTreeMap::new();
 
     // ── 1. Enumerate projects ───────────────────────────────────────
-    let all_projects = bo(&cx, queries::list_projects(&cx, &pool))?;
+    let all_projects = bo(cx, queries::list_projects(cx, &pool))?;
     let existing_slugs: Vec<String> = all_projects.iter().map(|p| p.slug.clone()).collect();
     let project_slugs = resolve_requested_project_slugs(&existing_slugs, &config.projects)?;
 
     // ── 2. Top-level routes ─────────────────────────────────────────
-    emit_html_route("/mail", "__static_export=1", staged_output_dir, &mut files)?;
-    emit_html_route("/mail/projects", "", staged_output_dir, &mut files)?;
+    emit_html_route(
+        cx,
+        "/mail",
+        "__static_export=1",
+        staged_output_dir,
+        &mut files,
+    )?;
+    emit_html_route(cx, "/mail/projects", "", staged_output_dir, &mut files)?;
 
     // ── 3. Per-project routes ───────────────────────────────────────
     for slug in &project_slugs {
-        emit_project_routes(slug, &cx, &pool, staged_output_dir, &mut files)?;
+        emit_project_routes(slug, cx, &pool, staged_output_dir, &mut files)?;
     }
 
     // ── 4. Archive routes ───────────────────────────────────────────
     if config.include_archive {
-        emit_archive_routes(staged_output_dir, &mut files)?;
+        emit_archive_routes(cx, staged_output_dir, &mut files)?;
     }
 
     // ── 5. Search index ─────────────────────────────────────────────
     if config.include_search_index {
-        emit_search_index(&project_slugs, &cx, &pool, staged_output_dir, &mut files)?;
+        emit_search_index(&project_slugs, cx, &pool, staged_output_dir, &mut files)?;
     }
 
     // ── 6. Navigation manifest ──────────────────────────────────────
-    emit_navigation(&project_slugs, &cx, &pool, staged_output_dir, &mut files)?;
+    emit_navigation(&project_slugs, cx, &pool, staged_output_dir, &mut files)?;
 
     // ── 7. Hosting files ────────────────────────────────────────────
     emit_hosting_files(staged_output_dir, &mut files)?;
@@ -429,10 +432,10 @@ fn open_static_export_read_pool() -> Result<Option<crate::ObservabilityDbPool>, 
 
 /// Block on an async outcome, converting errors to String.
 fn bo<T, E: std::fmt::Display>(
-    _cx: &Cx,
+    cx: &Cx,
     f: impl std::future::Future<Output = asupersync::Outcome<T, E>>,
 ) -> Result<T, String> {
-    match block_on(f) {
+    match poll_on_cx(cx, f) {
         asupersync::Outcome::Ok(v) => Ok(v),
         asupersync::Outcome::Err(e) => Err(format!("DB error: {e}")),
         asupersync::Outcome::Cancelled(_) => Err("Cancelled".to_string()),
@@ -482,6 +485,7 @@ pub(crate) fn export_thread_route(project_slug: &str, thread_id: &str) -> String
 }
 
 fn emit_thread_route(
+    cx: &Cx,
     project_slug: &str,
     thread_id: &str,
     output_dir: &Path,
@@ -496,7 +500,7 @@ fn emit_thread_route(
     };
     let static_url = export_thread_route(project_slug, thread_id);
     let file_path = route_html_output_path(&static_url);
-    emit_route(path, &query, &file_path, output_dir, files)?;
+    emit_route(cx, path, &query, &file_path, output_dir, files)?;
     if let Some(entry) = files.get_mut(&file_path) {
         entry.route = static_url;
     }
@@ -540,24 +544,26 @@ fn fetch_export_inbox_rows(
 /// Render a single HTML route via the web UI dispatcher and write to its
 /// static path mirror.
 fn emit_html_route(
+    cx: &Cx,
     path: &str,
     query: &str,
     output_dir: &Path,
     files: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), String> {
     let file_path = route_html_output_path(path);
-    emit_route(path, query, &file_path, output_dir, files)
+    emit_route(cx, path, query, &file_path, output_dir, files)
 }
 
 /// Render a single route via the web UI dispatcher and write to a file.
 fn emit_route(
+    cx: &Cx,
     path: &str,
     query: &str,
     file_path: &str,
     output_dir: &Path,
     files: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), String> {
-    match crate::mail_ui::dispatch(path, query, "GET", "") {
+    match crate::mail_ui::dispatch_with_cx(path, query, "GET", "", cx) {
         Ok(Some(html)) => {
             let dest = output_dir.join(file_path);
             write_html(&dest, &html).map_err(|err| {
@@ -603,10 +609,11 @@ fn emit_project_routes(
     let prefix = format!("/mail/{slug}");
 
     // Project overview
-    emit_html_route(&prefix, "__static_export=1", output_dir, files)?;
+    emit_html_route(cx, &prefix, "__static_export=1", output_dir, files)?;
 
     // Search (empty query → shows interface)
     emit_html_route(
+        cx,
         &format!("{prefix}/search"),
         "__static_export=1",
         output_dir,
@@ -615,6 +622,7 @@ fn emit_project_routes(
 
     // File reservations
     emit_html_route(
+        cx,
         &format!("{prefix}/file_reservations"),
         "",
         output_dir,
@@ -622,7 +630,7 @@ fn emit_project_routes(
     )?;
 
     // Attachments
-    emit_html_route(&format!("{prefix}/attachments"), "", output_dir, files)?;
+    emit_html_route(cx, &format!("{prefix}/attachments"), "", output_dir, files)?;
 
     // Get project ID for agent/message queries.
     let project = bo(cx, queries::get_project_by_slug(cx, pool, slug))?;
@@ -633,6 +641,7 @@ fn emit_project_routes(
     for agent in &agents {
         let name = &agent.name;
         emit_html_route(
+            cx,
             &format!("{prefix}/inbox/{name}"),
             "__static_export=1",
             output_dir,
@@ -691,12 +700,13 @@ fn emit_project_routes(
 
     // Render thread pages.
     for tid in &seen_threads {
-        emit_thread_route(slug, tid, output_dir, files)?;
+        emit_thread_route(cx, slug, tid, output_dir, files)?;
     }
 
     // Render message detail pages.
     for mid in &seen_messages {
         emit_html_route(
+            cx,
             &format!("{prefix}/message/{mid}"),
             "__static_export=1",
             output_dir,
@@ -709,6 +719,7 @@ fn emit_project_routes(
 
 /// Emit archive visualization routes.
 fn emit_archive_routes(
+    cx: &Cx,
     output_dir: &Path,
     files: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), String> {
@@ -721,7 +732,7 @@ fn emit_archive_routes(
         "time-travel",
     ];
     for route in &routes {
-        emit_html_route(&format!("/mail/archive/{route}"), "", output_dir, files)?;
+        emit_html_route(cx, &format!("/mail/archive/{route}"), "", output_dir, files)?;
     }
     Ok(())
 }
@@ -1118,6 +1129,15 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    fn export_with_test_owner(config: &ExportConfig) -> Result<ExportManifest, String> {
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .worker_threads(2)
+            .build()
+            .expect("owned static export runtime");
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        export_static_site(&cx, config)
+    }
+
     fn write_archive_ahead_fixture(base: &Path) -> (PathBuf, PathBuf) {
         let storage_root = base.join("storage");
         let db_path = base.join("static-export-stale.sqlite3");
@@ -1252,7 +1272,12 @@ first body
             ],
             || {
                 let mut files = BTreeMap::new();
-                let err = emit_route("/nonexistent/route", "", "test.html", &dir, &mut files)
+                let runtime = asupersync::runtime::RuntimeBuilder::new()
+                    .worker_threads(2)
+                    .build()
+                    .expect("owned static route runtime");
+                let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+                let err = emit_route(&cx, "/nonexistent/route", "", "test.html", &dir, &mut files)
                     .expect_err("missing dispatch route should fail export");
                 assert!(err.contains("not handled by mail UI dispatcher"), "{err}");
                 assert!(files.is_empty());
@@ -1427,7 +1452,7 @@ first body
             include_search_index: true,
         };
 
-        let err = export_static_site(&config)
+        let err = export_with_test_owner(&config)
             .expect_err("symlinked parent path should be rejected before any DB work");
         assert!(err.contains("symlinked export directory"));
     }
@@ -1467,7 +1492,7 @@ first body
         };
 
         let manifest = with_static_export_env(&storage_root, &db_path, &[], || {
-            export_static_site(&config).expect("static export should succeed")
+            export_with_test_owner(&config).expect("static export should succeed")
         });
 
         assert!(
@@ -1558,7 +1583,7 @@ first body
         seed_export_conversation_fixture(&database_path);
         let output_dir = dir.path().join("export");
         let manifest = with_static_export_env(&storage_root, &database_path, &[], || {
-            export_static_site(&ExportConfig {
+            export_with_test_owner(&ExportConfig {
                 output_dir: output_dir.clone(),
                 projects: vec!["export-demo".to_string()],
                 include_archive: false,
@@ -1648,7 +1673,7 @@ first body
             &storage_root,
             &db_path,
             &[("TMPDIR", tmpdir.as_str())],
-            || export_static_site(&config),
+            || export_with_test_owner(&config),
         )
         .expect_err("static export should fail closed when snapshot setup fails");
 

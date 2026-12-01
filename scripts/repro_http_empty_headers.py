@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """Black-box reproduction/regression probe for Agent Mail GH332.
 
-Run against a disposable, local, no-auth server built from the revision under
+Run against a disposable, local, authenticated server built from the revision under
 investigation (this script does not start, stop, or reconfigure that server):
 
-    am serve-http --no-tui --host 127.0.0.1 --port 8765 --path /mcp/ --no-auth
-    python3 scripts/repro_http_empty_headers.py --expect-bug
-    python3 scripts/repro_http_empty_headers.py  # require the fixed behavior
+    # Configure a private random HTTP_BEARER_TOKEN of at least 32 bytes first.
+    am serve-http --no-tui --host 127.0.0.1 --port 8765 --path /mcp/
+    python3 scripts/repro_http_empty_headers.py --token "$HTTP_BEARER_TOKEN" --expect-bug
+    python3 scripts/repro_http_empty_headers.py --token "$HTTP_BEARER_TOKEN"
 
 Uses raw HTTP/1.1 so empty and whitespace-only headers really reach the server;
 client-side header validation must not turn a negative server test into a pass.
-No Tailscale installation, third-party Python packages, or credentials needed.
+No Tailscale installation or third-party Python packages are needed.
 A successful run is evidence only for the server actually listening at --url.
 """
 
@@ -38,7 +39,8 @@ BODY = json.dumps({
 MAX_RESPONSE_BYTES = 262144
 
 
-def request_bytes(host: bytes, path: bytes, additions: list[tuple[bytes, bytes]]) -> bytes:
+def request_bytes(host: bytes, path: bytes, additions: list[tuple[bytes, bytes]],
+                  token: str | None = None) -> bytes:
     """Replace same-named defaults without normalizing the supplied field bytes."""
     defaults = [
         (b"Host", host),
@@ -47,6 +49,11 @@ def request_bytes(host: bytes, path: bytes, additions: list[tuple[bytes, bytes]]
         (b"Content-Length", str(len(BODY)).encode("ascii")),
         (b"Connection", b"close"),
     ]
+    if token is not None:
+        credential = token.encode("ascii")
+        if not credential or any(byte <= 32 or byte >= 127 for byte in credential):
+            raise ValueError("--token must contain only visible ASCII characters")
+        defaults.append((b"Authorization", b"Bearer " + credential))
     replaced = {name.lower() for name, _ in additions}
     # Isolate empty Transfer-Encoding itself, not the independently forbidden
     # combination of Content-Length and Transfer-Encoding.
@@ -59,7 +66,8 @@ def request_bytes(host: bytes, path: bytes, additions: list[tuple[bytes, bytes]]
     return head + b"\r\n" + BODY
 
 
-def exchange(url: str, timeout: float, additions: list[tuple[bytes, bytes]]) -> tuple[int, bytes]:
+def exchange(url: str, timeout: float, additions: list[tuple[bytes, bytes]],
+             token: str | None = None) -> tuple[int, bytes]:
     target = urlsplit(url)
     if (target.scheme not in ("http", "https") or not target.hostname
             or target.username is not None or target.password is not None
@@ -76,7 +84,7 @@ def exchange(url: str, timeout: float, additions: list[tuple[bytes, bytes]]) -> 
                 connection, server_hostname=target.hostname,
             )
         with connection:
-            connection.sendall(request_bytes(host, path, additions))
+            connection.sendall(request_bytes(host, path, additions, token))
             with http.client.HTTPResponse(connection) as response:
                 response.begin()
                 body = response.read(MAX_RESPONSE_BYTES + 1)
@@ -104,15 +112,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", default="http://127.0.0.1:8765/mcp/")
     parser.add_argument("--timeout", type=float, default=5.0)
+    parser.add_argument("--token", help="bearer credential for authenticated initialize requests")
     parser.add_argument("--expect-bug", action="store_true", help="require baseline success and HTTP 400 for empty extension headers")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
     try:
-        status, body = exchange(args.url, args.timeout, [])
+        status, body = exchange(args.url, args.timeout, [], args.token)
         baseline = initialized(status, body)
         if baseline is None:
-            print(f"FAIL baseline: HTTP {status}, no initialize result; use a disposable no-auth server", file=sys.stderr)
+            print(f"FAIL baseline: HTTP {status}, no initialize result; check the endpoint and --token", file=sys.stderr)
             return 1
         print("PASS baseline:", json.dumps({"serverInfo": baseline["serverInfo"], "protocolVersion": baseline["protocolVersion"]}, sort_keys=True))
         cases = [
@@ -135,7 +144,7 @@ def main() -> int:
         failures = 0
         for label, headers, expected in cases:
             try:
-                status, body = exchange(args.url, args.timeout, headers)
+                status, body = exchange(args.url, args.timeout, headers, args.token)
                 if expected == "reject":
                     passed = 400 <= status < 500
                 elif expected == "extension" and args.expect_bug:

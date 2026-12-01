@@ -772,6 +772,15 @@ pub fn registry() -> Vec<FixerSpec> {
             source_module: "doctor::fixers::duplicate_canonical_message_ids",
         },
         FixerSpec {
+            id: world_readable_storage_db::ARCHIVE_FM_ID,
+            severity: "P1",
+            subsystem: "archive_state_files",
+            op_pattern: "Op::Chmod",
+            auto_fixable: true,
+            one_line_description: "Archive content or Git history permits group/other access; regular files support reversible chmod, directories require supervised manual permission review",
+            source_module: "doctor::fixers::world_readable_storage_db",
+        },
+        FixerSpec {
             id: archive_loose_object_bloat::FM_ID,
             severity: "P3",
             subsystem: "archive_state_files",
@@ -2004,6 +2013,16 @@ pub fn dispatch_only(
             outcome.actions_taken += result.actions_taken;
             outcome.actions_skipped += result.actions_skipped;
         }
+    } else if fm_id == world_readable_storage_db::ARCHIVE_FM_ID {
+        let findings =
+            world_readable_storage_db::detect_archive_permissions(inputs.storage_root.as_deref());
+        outcome.findings_count = findings.len();
+        for finding in &findings {
+            outcome.findings.push(finding.to_finding());
+            let result = world_readable_storage_db::fix_archive_permissions(ctx, finding)?;
+            outcome.actions_taken += result.actions_taken;
+            outcome.actions_skipped += result.actions_skipped;
+        }
     } else if fm_id == sqlite_sidecar_symlink::FM_ID {
         // Expand each db candidate into its sidecar paths so the
         // detector lstats `storage.sqlite3`, `storage.sqlite3-wal`,
@@ -2719,6 +2738,11 @@ fn detect_only_with_db_reads(
         world_readable_storage_db::detect(&inputs.db_file_candidates)
             .iter()
             .map(|f| f.to_finding())
+            .collect()
+    } else if fm_id == world_readable_storage_db::ARCHIVE_FM_ID {
+        world_readable_storage_db::detect_archive_permissions(inputs.storage_root.as_deref())
+            .iter()
+            .map(|finding| finding.to_finding())
             .collect()
     } else if fm_id == sqlite_sidecar_symlink::FM_ID {
         let paths = expand_db_candidates_with_sidecars(&inputs.db_file_candidates);

@@ -1,5 +1,229 @@
 # Verification Coverage Ledger
 
+## Fork security migration
+
+The 2026-11-30 audit findings S01 through S11 track the fork hardening stack.
+The dispositions below describe implemented source changes awaiting integration
+and native evidence. None is closed by this table. Read the final integrated
+revision and its checks before deployment; an individual branch need not contain
+every control listed here.
+
+| Finding | Source disposition | Evidence still required |
+|---|---|---|
+| S01 cross-origin mailbox reads | Implemented: Origin rejection before routing, explicit CORS origins, no wildcard authority | Real HTTP/browser origin matrix, preflight and denied-route coverage |
+| S02 identity takeover | Implemented: session identity and fail-closed defaults, existing-agent ownership checks; operator web actions require a separate credential | Native HTTP/stdio session, takeover, token lifecycle and cross-surface mutation-denial acceptance; existing held proofs require session termination during compromise recovery |
+| S03 caller-chosen attachment root | Implemented: explicit operator `PROJECT_ALLOWED_ROOTS`, canonical tool/resource resolution and filtered project catalogs; operator-only absolute attachment opt-in remains capped by approved roots for explicit files and Markdown images | Native project/resource/attachment symlink, dotenv and denied-admission matrix; canonical-check races still assume private filesystem ancestry; this is not per-project mailbox access control |
+| S04 resource/browser role bypass | Implemented: configured reader/writer membership for resources and `/mail` reads; web mutations require separate operator authority that ordinary agent credentials and JWT writer roles cannot grant | Native role/operator matrix with real mailbox state and evidence that denied requests do not mutate or admit the mailbox |
+| S05 unbounded JWT | Implemented: required matching issuer/audience, issue/expiry claims and maximum one-hour lifetime | Native signed-token tests for missing/malformed/wrong claims, algorithms, expiry and future issue time |
+| S06 plaintext JWKS | Implemented: remote HTTPS required, redirects refused, cached signing-key trust capped at five minutes after a successful fetch; explicit development loopback HTTP exception | Native TLS/certificate and key-rotation validation; actual-client redirect-refusal and bounded-outage signed-token regressions must pass |
+| S07 URL bearer disclosure | Implemented: clean generated URLs, query auth removed, `/mail` cookie login/logout with separate MCP authority | Real browser/proxy session flow, cookie attributes, Origin/TLS refusal, logout/restart/expiry; trusted-local cross-port and bounded JWKS-revocation assumptions remain |
+| S08 archive permissions | Implemented on Unix creation paths and existing-file doctor diagnostics/repair | Native isolated umask `022`, Git/content/tempfile and symlink tests; existing directories detect-only; Windows ACL isolation unclosed |
+| S09 vulnerable dependency inventory | Dependency/runtime-family remediation implemented in the dependency stack; qualification pending | Native locked production and test feature graphs, cargo audit/deny, target crypto-backend containment, DB recovery/import and release-platform regression coverage |
+| S10 upstream installation/update trust | Implemented: reviewed tag plus full source commit required, unpinned local helper, binary installation and self-update refused | Installer/update refusal and pinned-build acceptance on supported platforms; internal signing/release authority remains unestablished |
+| S11 audit not gated on PRs | Implemented: every-PR qualification with explicit prerequisite failure; main requires both native checks and the qualification check, with administrator enforcement and GitHub Actions app provenance verified by API readback | Successful eligible PR checks on the final head; the integrated candidate remains a draft while qualification is pending |
+
+Source owners are
+[`server/src/lib.rs`](../crates/mcp-agent-mail-server/src/lib.rs)
+(`validate_http_security`, request authentication/Origin/role gates),
+[`http_sessions.rs`](../crates/mcp-agent-mail-server/src/http_sessions.rs),
+[`core/src/config.rs`](../crates/mcp-agent-mail-core/src/config.rs),
+[`tools`](../crates/mcp-agent-mail-tools/src),
+[`CLI`](../crates/mcp-agent-mail-cli/src/lib.rs)
+(`OwnedAgentHttpSession`, local actor proof and managed-service preflight),
+[`storage/src/lib.rs`](../crates/mcp-agent-mail-storage/src/lib.rs),
+the [archive permission doctor](../crates/mcp-agent-mail-cli/src/doctor/fixers/world_readable_storage_db.rs),
+[`Cargo.toml`](../Cargo.toml), [`Cargo.lock`](../Cargo.lock),
+[`install.sh`](../install.sh), and the
+[supply-chain workflow](../.github/workflows/supply-chain-audit.yml).
+Tests added or migrated alongside these controls are acceptance targets, not
+proof they have run.
+
+Main-branch protection was configured and read back on 2026-11-30: strict
+freshness, both native platform checks and the qualified advisory check are
+required, including for administrators. Force pushes and branch deletion are
+disabled. This verifies configuration, not successful execution of those
+checks. PR #10 targets main with the complete candidate; drafts #1 through #9
+remain focused review slices. Qualification applies to the complete candidate
+head, not an intermediate review slice.
+
+Native evidence update, 2026-12-01: at `ebaea3e7`, both Linux and macOS passed
+locked production, portable and all-target compilation, strict clippy,
+formatting, installer-boundary acceptance and the isolated real-process
+stdio/HTTP security probe. The probe covers real registration/self-send,
+takeover denial, retained ownership proof, startup refusal before mailbox
+admission, separate operator authority, reader/writer roles, browser-cookie
+isolation, Origin/query-credential rejection and logout. These are synthetic
+private mailboxes over actual binaries, not browser-engine or TLS-proxy proof.
+Run `46589878464` repeated those gates successfully on both platforms at
+`87c9605e`; neither revision qualifies subsequent source changes.
+
+The Linux full-suite job in run `46581023970` received a runner shutdown signal
+after 3,656 of 22,154 tests: 3,606 passed, 49 failed and one timed out; 18,498
+were not run because of the signal. This is neither a full pass nor an
+infrastructure explanation for the preceding test failures. Corrections cover
+real CLI ownership proof, pre-write service authentication, health-error
+privacy, Windows checkpoint replacement, guarded diagnostic fallback and
+unique recovery counts, alongside fixtures migrated to the actual security
+contract. Their full native validation remains pending. The original per-test
+watchdogs and performance thresholds remain enforced.
+
+Two pre-existing test-oracle corrections are deliberately narrow. The doctor
+round-trip permits exactly one mandatory retained original inode, checking its
+device/inode, bytes, full mode and link count before and after undo; unrelated
+additions and original-path drift still fail. The CLI JSON snapshot permits
+only zsh/bash label variation after exact successful private-binary resolution;
+wrong paths, failure statuses and unknown shells remain failures. Neither
+correction changes production authority or regenerates a golden corpus.
+
+Separate checkpoint testing in run `46589886129` passed 192 selected Linux
+tests. Windows passed 185 of 193, with eight real replacement failures that
+motivated the source fix and require rerunning on NTFS. Filesystem batch-p95
+gates failed on tmpfs, XFS and both ext4 modes; Btrfs passed. No matched baseline
+establishes attribution. APFS stopped during compilation without a verdict.
+These results remain visible and do not establish durability/performance
+closure or Windows ACL isolation. The follow-up run `46605717436` at `6aeac38e`
+passed all 193 selected Windows tests and all 192 selected Linux tests. Windows
+covered real file identity, checkpoint prefixes, message/agent reconciliation,
+active pointers and terminal checkpoints. Btrfs and ext4 ordered passed their
+batch-p95 gates; tmpfs, XFS and ext4 journal failed, and APFS was cancelled
+without a verdict. This qualifies the selected checkpoint paths at that source
+revision, not the full application or later changes.
+
+The follow-up live CLI client uses the actual caller context and native HTTP
+codec with one overall deadline, no redirect/cookie/replay policy, validated
+session headers and fresh canonical profiles. All required actor proofs and
+privately retained rotations precede the requested mutation; auto-accepted
+contact handshakes require both actors. Missing-row credentials cannot create
+an identity. Real-daemon regression cases are added but still await execution.
+Sender identity saves now add Unix no-follow directory syncs after file sync
+and atomic rename, including newly created links through their existing anchor;
+barrier errors propagate before the following requested mutation. Focused real
+filesystem tests await native execution and do not establish power-loss
+recovery. Non-Unix directory-entry retention remains unqualified. Explicit
+credentials retain precedence over the private cache and become stale after a
+live bootstrap rotates them; the cookbook documents one-use environment proofs
+and independent proofs for two-actor auto-accept.
+Managed service definitions retain their admitted roots and XDG config scope;
+they support a primary bearer file and reject JWT/operator modes before writes.
+Renderer and mock-manager checks do not establish real systemd/launchd rollout.
+
+Resource read-view fixtures retain real database queries. Where registration
+would disturb a capacity, outage or historical-epoch oracle, narrowly labeled
+R1 fixtures bind the actual seeded current row as an already-owned reader.
+They do not test proof issuance. The real stdio/HTTP acceptance probe and new
+CLI daemon cases provide that separate authorization path; the latter remain
+pending. No pool limit, body-decoding failure, receipt or negative-context
+assertion is removed.
+
+The original `ebaea3e7` macOS run subsequently completed with 22,000 tests run:
+20,639 passed (eight slow, three flaky), 1,360 failed, one timed out and
+54 were skipped. This is a completed failing run. Grouping its actual failures
+identified `/var` versus `/private/var` temporary-directory aliases rejected by
+the unchanged private-ancestry checks, intentional temporary projects lacking
+their isolated fixture opt-in, and independent authentication, runtime and
+recovery defects. macOS CI now resolves its existing temporary directory before
+any fixture runs; explicit malicious-symlink tests and production rejection
+remain unchanged. Temporary-project opt-in is confined to harnesses with their
+own database, archive and approved root; explicit denial overrides still win.
+
+Further production corrections preserve exact owned receipt triggers across
+the legacy v15 message-table rebuild, verify actual generation artifact spelling
+on case-insensitive filesystems, retain relative export entries through parent
+aliases and stage the TOML creation heredoc privately on Apple Bash. Targeted
+checks on the local Mac exercised the actual artifact-finder source, the
+verbatim Bash 3.2 writer over eight umask/mode combinations, and real Git
+admission fixtures. These do not replace the pinned-toolchain workspace run.
+The subsequent `115b4c4a` Linux run passed production, portable and all-target
+compilation but failed strict clippy on one documentation paragraph; its blank
+paragraph separator is corrected without a lint allowance. Later changes still
+require native compilation, strict linting and execution.
+At `b4ff519d`, Linux production, portable and all-target compilation passed;
+strict clippy rejected one missing semicolon in the new cost-cancellation
+assertion. That punctuation is corrected without changing the assertion or
+allowing the lint. Neither run qualifies the subsequent fixture changes.
+
+The fixture corrections retain precise rejection evidence: malformed tool
+arguments require typed root-validation errors, real registration precedes
+owned build-slot mutations, empty search scope returns no rows, and product
+membership still intersects an explicit project. Current-schema NOT NULL
+timestamps have an actual query-order equivalence witness. Historical corrupt
+receipt/contact rows are staged only in private test databases, with the exact
+live trigger restored and new invalid writes rejected before privacy readers
+run. A damaged upgraded mailbox is no longer mislabeled as a successful legacy
+write: its DB-first receipt commit must report publication failure and leave
+the recovery revision unsealed. No recovery error is suppressed. Cookie-era
+navigation and deny-by-default CORS assertions replace obsolete token-carrier
+and wildcard expectations; no browser engine execution is claimed.
+
+The product-search budget fixture previously requested zero native cost while
+expecting successful SQL. The corrected negative phase retains zero cost and
+requires exact cost-budget cancellation before acquisition, with every actual
+pool connection held and unchanged primary/WAL bytes. The positive phase uses
+25 fresh owned contexts at the existing critical-tier ceiling of 120, requiring
+positive remaining cost after each successful search. Corpus, page/facet
+assertions and the one-second p95 gate are unchanged. This admits successful
+bounded critical requests and rejects exhausted requests; it is an oracle
+correction, not a performance win. Its native execution remains pending.
+
+Foreign semantic and lexical mailbox fixtures now retain independent archive
+roots instead of asking a new database to adopt another mailbox's recovery
+checkpoint. A live-reader fixture materializes its private archive before
+retaining the filesystem-authority cache key. Foreign-source rejection,
+lexical syntax, privacy, freshness and exact engine-identity assertions remain.
+The pinned engine's PASSIVE checkpoint can report zero busy while publishing
+zero frames; its fixture now requires that precise incomplete result and still
+checks drain latency, backoff, held rows and no reset before commit. Production
+reset gates are unchanged. The unresolved writer-storm timeout retains its
+240-second watchdog; CI enables its existing phase trace to distinguish slow
+contention from a blocked phase, without changing the workload or retry policy.
+
+Legacy optional console/TUI, archive and API-parity shell adapters still contain
+startup fixtures that the hardened server rejects. Their non-strict adapter
+results or missing terminal-tool skips cannot qualify those live surfaces.
+The required HTTP and share lanes need their actual authenticated fixtures to
+pass; unrelated legacy adapters remain a disclosed migration gap rather than
+evidence of an authentication bypass or successful UI execution.
+
+The Linux native job for `c87cd21c` passed locked production, portable and
+all-target compilation, strict clippy, formatting, real binary builds and the
+required installer boundary suite. Its real-process stdio acceptance passed
+approved-root rejection, registration, self-send, takeover denial and retained
+ownership proof. HTTP startup refused missing authentication and invalid operator
+credentials before mailbox admission. HTTP readiness then timed out; the other
+HTTP assertions and full nextest suite did not execute. This is partial evidence,
+not closure. The subsequent `7b20da40` all-target check exposed a missed native
+listener fixture argument after the readiness-context change; that call is now
+updated. The corrected candidate still requires native execution. Local stock
+Bash 3.2 acceptance after the empty-array fixture correction passed 408 boundary
+cases, ten source-policy cases and six local-helper refusal cases; unavailable
+timeout and native-kernel adapters remain coverage limits.
+
+At the local documentation pass, the required Rust 1.100 nightly toolchain and
+pinned dependencies were unavailable; the installed compiler was 1.96.1.
+Offline Cargo checking stopped during dependency resolution before compilation.
+Targeted changed-file Rust formatting, diff checks, source inspection and
+isolated low-dependency checks cannot substitute for native transport,
+persistence, installer or crypto validation. CI results, when available, must
+identify the exact integrated commit, command, platform and production/test
+feature graph. The Asupersync/FastMCP/SQLModel family migration is a release
+qualification requirement even if the dependency advisory inventory improves.
+
+The security contract retains these explicit limits: private-instance operation,
+trusted filesystem ancestry, plaintext mailbox/Git history at rest, Windows ACL
+qualification outstanding, loopback cookies vulnerable to same-host cross-port
+delivery, and issuer-side key revocation bounded by the original JWT expiry for
+existing browser sessions. See [SECURITY.md](../SECURITY.md) for operator actions.
+
+The migrated installer regression passed locally on macOS with stock Bash 3.2:
+408 exit/lock/identity/kernel/capture/config/native cases, ten source-policy
+refusal cases and six file/stdin local-helper refusals. The unavailable
+bounded-timeout runner remains an explicit coverage limit. The lock probes
+retain real destination contention and cleanup assertions; synthetic retrieval
+never qualifies a successful source installation. The suite no longer installs
+upstream release binaries: successful reviewed-tag source build, exact revision,
+lockfile and binary receipts, configuration completion and final exit zero still
+require separate supported-platform acceptance.
+
 Canonical inventory for [br-aazao.1](br-aazao.1) / `br-aazao.1.1` / `br-aazao.1.2` / `br-aazao.1.3` / `br-aazao.2.1`.
 
 ## Scope

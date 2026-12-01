@@ -45,9 +45,16 @@ where
     let db_path = format!("/tmp/messaging-error-parity-{env_suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/messaging-error-storage-{env_suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
     let mut env: Vec<(&str, &str)> = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", projects_root.to_str().unwrap()),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
     ];
     env.extend_from_slice(extra_env);
     with_process_env_overrides_for_test(&env, || {
@@ -84,6 +91,7 @@ async fn setup_project_and_agent(ctx: &McpContext, project_key: &str, agent: &st
         "gpt-5".to_string(),
         Some(agent.to_string()),
         Some("messaging parity test".to_string()),
+        None,
         None,
         None,
         None,
@@ -182,8 +190,8 @@ fn test_recipient_not_found_error_format() {
 #[test]
 fn test_send_message_empty_to_error() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/msg_empty_to-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("msg_empty_to-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = send_message(
@@ -232,8 +240,8 @@ fn test_send_message_empty_to_error() {
 #[test]
 fn test_invalid_importance_error() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/msg_imp-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("msg_imp-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
         setup_project_and_agent(&ctx, &project_key, "RedPeak").await;
 
@@ -283,8 +291,8 @@ fn test_invalid_importance_error() {
 #[test]
 fn test_reply_message_not_found() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/msg_reply_nf-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("msg_reply_nf-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = reply_message(
@@ -345,9 +353,9 @@ fn test_reply_message_cross_project_reports_owning_project() {
         // UNIQUE, `ensure_project` on the second key simply returns the first
         // project's row — so a punctuation-variant pair is one project, not
         // two, and never exercises this gate at all.
-        let owning_key = format!("/tmp/msg-reply-owner-{suffix}");
-        let other_key = format!("/tmp/msg-reply-other-{suffix}");
-        let ctx = McpContext::new(cx.clone(), 1);
+        let owning_key = crate::project_fixture(&format!("msg-reply-owner-{suffix}"));
+        let other_key = crate::project_fixture(&format!("msg-reply-other-{suffix}"));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
 
         setup_project_and_agent(&ctx, &owning_key, "BlueLake").await;
         setup_project_and_agent(&ctx, &owning_key, "RedPeak").await;
@@ -454,8 +462,8 @@ fn test_reply_message_cross_project_reports_owning_project() {
 #[test]
 fn test_reply_message_subject_prefix() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/msg_reply_pfx-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("msg_reply_pfx-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
         setup_project_and_agent(&ctx, &project_key, "RedPeak").await;
 
@@ -561,8 +569,8 @@ fn test_reply_message_subject_prefix() {
 #[test]
 fn test_broadcast_with_explicit_to_error() {
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/msg_bcast-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("msg_bcast-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
         let err = send_message(
@@ -706,6 +714,7 @@ async fn register_agent_with_token(ctx: &McpContext, project_key: &str, agent: &
         None,
         None,
         None,
+        None,
     )
     .await
     .expect("register_agent");
@@ -732,8 +741,8 @@ fn fail_closed_profile_gates_reply_message_sender_verification() {
     run_serial_async_with_env(
         &[("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "1")],
         |cx| async move {
-            let project_key = format!("/tmp/msg_reply_fc-{}", unique_suffix());
-            let ctx = McpContext::new(cx.clone(), 1);
+            let project_key = crate::project_fixture(&format!("msg_reply_fc-{}", unique_suffix()));
+            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
             ensure_project(&ctx, project_key.clone(), None)
                 .await
                 .expect("ensure_project");
@@ -770,8 +779,9 @@ fn fail_closed_profile_gates_reply_message_sender_verification() {
                 .expect("message id in send response");
 
             // Token-free reply must be refused BEFORE any write.
+            let unbound = McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
             let err = reply_message(
-                &ctx,
+                &unbound,
                 project_key.clone(),
                 message_id,
                 "RedPeak".to_string(),
@@ -854,8 +864,8 @@ fn reply_message_without_profile_returns_full_payload() {
     // GH#237 control: without the fail-closed profile the reply response is
     // the unchanged full shape (subject/body/deliveries present).
     run_serial_async(|cx| async move {
-        let project_key = format!("/tmp/msg_reply_full-{}", unique_suffix());
-        let ctx = McpContext::new(cx.clone(), 1);
+        let project_key = crate::project_fixture(&format!("msg_reply_full-{}", unique_suffix()));
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -938,18 +948,20 @@ fn fail_closed_profile_handshake_welcome_requires_and_accepts_sender_token() {
     run_serial_async_with_env(
         &[("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "1")],
         |cx| async move {
-            let project_key = format!("/tmp/msg_handshake_fc-{}", unique_suffix());
-            let ctx = McpContext::new(cx.clone(), 1);
+            let project_key =
+                crate::project_fixture(&format!("msg_handshake_fc-{}", unique_suffix()));
+            let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
             ensure_project(&ctx, project_key.clone(), None)
                 .await
                 .expect("ensure_project");
             let blue_token = register_agent_with_token(&ctx, &project_key, "BlueLake").await;
             register_agent_with_token(&ctx, &project_key, "RedPeak").await;
 
-            // Token-free handshake with a welcome message fails closed with
-            // the same error class as send_message.
+            // An unbound caller is refused by actor preflight before the
+            // handshake or welcome can write anything.
+            let unbound = McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
             let err = mcp_agent_mail_tools::macro_contact_handshake(
-                &ctx,
+                &unbound,
                 project_key.clone(),
                 Some("BlueLake".to_string()),
                 Some("RedPeak".to_string()),
@@ -973,8 +985,8 @@ fn fail_closed_profile_handshake_welcome_requires_and_accepts_sender_token() {
             let payload = error_object(&err);
             assert_eq!(
                 payload.get("type").and_then(Value::as_str),
-                Some("SENDER_TOKEN_REQUIRED"),
-                "handshake welcome must fail closed exactly like send_message: {payload:?}"
+                Some("SESSION_IDENTITY_MISMATCH"),
+                "handshake must authorize both actors before writing: {payload:?}"
             );
 
             // With a valid requester token the handshake (including the

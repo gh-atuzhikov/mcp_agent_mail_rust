@@ -31,6 +31,7 @@ fn run_am(tempdir: &std::path::Path, args: &[&str]) -> (i32, String, String) {
         .env("AM_INTERFACE_MODE", "cli")
         .env("STORAGE_ROOT", tempdir)
         .env("DATABASE_URL", db_url)
+        .env("PROJECT_ALLOWED_ROOTS", tempdir)
         // Registrations below intentionally use test paths inside this private
         // mailbox; the production guard still rejects them by default.
         .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")

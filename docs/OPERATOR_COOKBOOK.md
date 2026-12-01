@@ -115,6 +115,14 @@ use `DB_MAINTENANCE_ENABLED=false`; checks and backups still run. These settings
 take effect when the server starts. Existing service overrides remain an
 operator decision; inspect them before changing a deployment.
 
+Managed service installation supports a primary bearer credential, retained in
+the private `service-token` file. JWT-enabled and operator-bearer configurations
+must use foreground `am serve-http`; installation refuses those modes before
+writing service files. Installed definitions retain the selected absolute
+`XDG_CONFIG_HOME` and canonical `PROJECT_ALLOWED_ROOTS`, and explicitly keep JWT
+disabled, RBAC enabled, and unauthenticated loopback access disabled. Empty roots
+grant no project authority. Reinstall after changing the admitted project roots.
+
 ### Inspect a managed service from scripts [read-only]
 
 Use the native service manager for a status report that does not open the
@@ -683,6 +691,33 @@ AGENT_MAIL_SENDER_TOKEN="$(cat ~/.config/mcp-agent-mail/sender.token)" \
 
 Resolution precedence: `--sender-token` (discouraged — visible in the process
 list) > `--sender-token-file` > `AGENT_MAIL_SENDER_TOKEN` > persisted identity.
+
+### Live lease and contact proof rotation
+
+Live lease and contact commands bootstrap an owned MCP session by proving the
+selected actor's identity. This rotates the supplied proof and saves its
+replacement privately before the requested mutation. A fixed environment value
+or external token file still contains the old proof; supplying it again fails
+closed and is never silently overridden by the private cache.
+
+After a successful bootstrap, unset a one-use `AGENT_MAIL_SENDER_TOKEN` to use
+the saved replacement, or explicitly refresh the supplied proof through trusted
+private handling. External token files are not automatically updated. If
+rotation succeeds but saving fails, the mutation is refused; credential recovery
+is not guaranteed by this path.
+
+For contact auto-accept, retain independent proofs for both actors and leave
+`AGENT_MAIL_SENDER_TOKEN` unset. A single requester environment token cannot
+represent the target. `AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN` may refuse cache
+reuse, so deployments enforcing it need explicit private proof handling.
+
+On Unix, sender credential saves sync the file before atomic replacement, then
+sync the identity directory and newly created ancestor links through their
+existing directory anchor. A directory-sync error is reported even if the new
+record is already visible; a following requested mutation must not proceed as
+though credential retention succeeded. Other platforms retain file sync and
+atomic replacement, but directory-entry retention is unqualified. These source
+barriers and filesystem tests do not establish power-loss recovery on any OS.
 
 **Troubleshooting:** If the recipient is unknown, confirm the exact agent name
 with `am agents list --project "$PROJECT"`. Do not look for a broadcast flag;

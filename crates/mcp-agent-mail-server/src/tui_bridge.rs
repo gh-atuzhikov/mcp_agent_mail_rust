@@ -142,11 +142,7 @@ impl ConfigSnapshot {
             config.http_port,
             config.http_path
         );
-        let web_ui_url = crate::build_web_ui_url(
-            &config.http_host,
-            config.http_port,
-            config.http_bearer_token.as_deref(),
-        );
+        let web_ui_url = crate::build_web_ui_url(&config.http_host, config.http_port);
         let database_url = console::sanitize_known_value("database_url", &config.database_url)
             .unwrap_or_else(|| config.database_url.clone());
 
@@ -702,8 +698,17 @@ struct DbStatsState {
     generation: u64,
 }
 
+struct TuiRuntimeOwner(asupersync::runtime::Runtime);
+
+impl std::fmt::Debug for TuiRuntimeOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TuiRuntimeOwner").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct TuiSharedState {
+    runtime: Mutex<Option<TuiRuntimeOwner>>,
     events: EventRingBuffer,
     requests_total: AtomicU64,
     requests_2xx: AtomicU64,
@@ -759,6 +764,21 @@ pub struct TuiSharedState {
 }
 
 impl TuiSharedState {
+    pub(crate) fn set_runtime(&self, runtime: asupersync::runtime::Runtime) {
+        *self
+            .runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TuiRuntimeOwner(runtime));
+    }
+
+    pub(crate) fn runtime(&self) -> Option<asupersync::runtime::Runtime> {
+        self.runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|owner| owner.0.clone())
+    }
+
     #[must_use]
     pub fn new(config: &Config) -> Arc<Self> {
         Self::with_event_capacity(config, crate::tui_events::DEFAULT_EVENT_RING_CAPACITY)
@@ -767,6 +787,7 @@ impl TuiSharedState {
     #[must_use]
     pub fn with_event_capacity(config: &Config, event_capacity: usize) -> Arc<Self> {
         Arc::new(Self {
+            runtime: Mutex::new(None),
             events: EventRingBuffer::with_capacity(event_capacity),
             requests_total: AtomicU64::new(0),
             requests_2xx: AtomicU64::new(0),

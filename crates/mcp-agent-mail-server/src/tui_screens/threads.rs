@@ -42,7 +42,7 @@ use crate::tui_screens::{
     operator_result, operator_task, operator_tool_context,
 };
 use crate::tui_widgets::{MermaidThreadMessage, generate_thread_flow_mermaid};
-use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 
 // ──────────────────────────────────────────────────────────────────────
 // Constants
@@ -1601,15 +1601,19 @@ impl ThreadExplorerScreen {
         let request_id = self.summary_request_id;
         let thread_id = thread_id.to_string();
         operator_task(MailScreenId::Threads, "summarize", move || {
-            let raw = block_on(mcp_agent_mail_tools::summarize_thread(
-                &operator_tool_context(),
-                project_slug.clone(),
-                thread_id.clone(),
-                Some(false),
-                Some(false),
-                None,
-                None,
-            ))
+            let ctx = operator_tool_context()?;
+            let raw = poll_on_cx(
+                ctx.cx(),
+                mcp_agent_mail_tools::summarize_thread(
+                    &ctx,
+                    project_slug.clone(),
+                    thread_id.clone(),
+                    Some(false),
+                    Some(false),
+                    None,
+                    None,
+                ),
+            )
             .map_err(|err| err.to_string())?;
             let response: mcp_agent_mail_tools::SingleThreadResponse =
                 serde_json::from_str(&raw).map_err(|err| format!("unexpected summary: {err}"))?;
@@ -4644,6 +4648,7 @@ fn fit_panel_title(title: &str, panel_width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastmcp_core::block_on;
     use ftui_harness::buffer_to_text;
 
     fn write_archive_message(
@@ -5993,13 +5998,15 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn summarize_action_shows_key_points_and_actions_for_the_selected_thread() {
         use crate::tui_screens::{
-            complete_operator_task, expect_operator_result, seed_operator_test_project,
+            complete_operator_task, expect_operator_result, operator_tool_context_for,
+            seed_operator_test_project,
         };
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
             let slug = seed_operator_test_project(project_key, &["GreenCastle", "BlueLake"]);
             for body in ["- ship the parser first", "- [ ] write the migration"] {
                 block_on(mcp_agent_mail_tools::send_message(
-                    &operator_tool_context(),
+                    &operator_tool_context_for(project_key, "GreenCastle")
+                        .expect("selected operator actor"),
                     project_key.to_string(),
                     "GreenCastle".to_string(),
                     vec!["BlueLake".to_string()],

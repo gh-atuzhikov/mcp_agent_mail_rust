@@ -118,7 +118,13 @@ fn isolated_command(am_bin: &Path, work: &Path) -> std::io::Result<Command> {
     Ok(command)
 }
 
-fn spawn_server(am_bin: &Path, work: &Path, port: u16, token: &str) -> std::io::Result<Child> {
+fn spawn_server(
+    am_bin: &Path,
+    work: &Path,
+    port: u16,
+    token: &str,
+    project_root: &Path,
+) -> std::io::Result<Child> {
     let db_path = work.join("storage.sqlite3");
     let storage_root = work.join("archive");
     std::fs::create_dir_all(&storage_root)?;
@@ -129,6 +135,7 @@ fn spawn_server(am_bin: &Path, work: &Path, port: u16, token: &str) -> std::io::
         // Authenticate the test requests so GET /mail reaches the blocking UI
         // dispatch under test instead of passing through a fast 401 guard.
         .env("HTTP_BEARER_TOKEN", token)
+        .env("PROJECT_ALLOWED_ROOTS", project_root)
         .env_remove("HTTP_JWT_ENABLED")
         .env("DATABASE_URL", format!("sqlite:///{}", db_path.display()))
         .env("STORAGE_ROOT", &storage_root)
@@ -155,12 +162,13 @@ fn spawn_database_ready_server(
     am_bin: &Path,
     work: &Path,
     token: &str,
+    project_root: &Path,
 ) -> Result<(ChildGuard, u16), String> {
     let mut failures = Vec::new();
     for _attempt in 0..3 {
         let port = pick_free_port();
         let mut guard = ChildGuard(
-            spawn_server(am_bin, work, port, token)
+            spawn_server(am_bin, work, port, token, project_root)
                 .map_err(|error| format!("spawn private server: {error}"))?,
         );
         let deadline = Instant::now() + Duration::from_secs(45);
@@ -196,7 +204,8 @@ fn non_mcp_requests_do_not_wedge_the_mcp_surface() {
     let mut spawned = None;
     for _attempt in 0..3 {
         let port = pick_free_port();
-        let child = spawn_server(am_bin, dir.path(), port, &token).expect("spawn am serve-http");
+        let child = spawn_server(am_bin, dir.path(), port, &token, dir.path())
+            .expect("spawn am serve-http");
         let mut guard = ChildGuard(child);
 
         // Wait for the listener (bind fast path answers /healthz early).
@@ -296,10 +305,14 @@ fn seeded_bench_uses_its_private_database_with_an_inherited_server_endpoint() {
     let am_bin = Path::new(env!("CARGO_BIN_EXE_am"));
     let served = tempfile::tempdir().expect("served mailbox");
     let benchmark = tempfile::tempdir().expect("benchmark workspace");
-    let token = mcp_agent_mail_core::setup::generate_token().expect("private bearer token");
-    let (_server, port) = spawn_database_ready_server(am_bin, served.path(), &token)
-        .expect("private server must become ready");
     let fixture = benchmark.path().join("fixture");
+    let project_root = fixture.join("project");
+    std::fs::create_dir_all(&project_root).expect("private benchmark project");
+    let project_root = project_root.canonicalize().expect("canonical project root");
+    let project_key = project_root.to_str().expect("UTF-8 private project path");
+    let token = mcp_agent_mail_core::setup::generate_token().expect("private bearer token");
+    let (_server, port) = spawn_database_ready_server(am_bin, served.path(), &token, &project_root)
+        .expect("private server must become ready");
     let endpoint = format!("http://127.0.0.1:{port}/mcp/");
     let command = || {
         let mut command = isolated_command(am_bin, benchmark.path()).unwrap();
@@ -316,6 +329,7 @@ fn seeded_bench_uses_its_private_database_with_an_inherited_server_endpoint() {
             .env("HTTP_PORT", port.to_string())
             .env("HTTP_PATH", "/mcp/")
             .env("HTTP_BEARER_TOKEN", &token)
+            .env("PROJECT_ALLOWED_ROOTS", &project_root)
             .env("AGENT_MAIL_URL", &endpoint)
             .env("AM_BENCH_WORKSPACE", &fixture);
         command
@@ -324,7 +338,7 @@ fn seeded_bench_uses_its_private_database_with_an_inherited_server_endpoint() {
     // Both inherited settings belong to the other daemon. Parent seeding must
     // avoid its archive owner lock; children must avoid its project lookup.
     let other_mailbox = command()
-        .args(["agents", "list", "--project", "/tmp/bench", "--json"])
+        .args(["agents", "list", "--project", project_key, "--json"])
         .output()
         .unwrap();
     let other_error = String::from_utf8_lossy(&other_mailbox.stderr);
@@ -376,7 +390,7 @@ fn seeded_bench_uses_its_private_database_with_an_inherited_server_endpoint() {
             format!("sqlite:///{}", fixture.join("bench.sqlite3").display()),
         )
         .env("STORAGE_ROOT", fixture.join("archive"))
-        .args(["agents", "list", "--project", "/tmp/bench", "--json"])
+        .args(["agents", "list", "--project", project_key, "--json"])
         .output()
         .unwrap();
     assert!(
@@ -402,7 +416,7 @@ fn seeded_bench_uses_its_private_database_with_an_inherited_server_endpoint() {
             format!("sqlite:///{}", fixture.join("bench.sqlite3").display()),
         )
         .env("STORAGE_ROOT", fixture.join("archive"))
-        .args(["mail", "count", "--project", "/tmp/bench", "--json"])
+        .args(["mail", "count", "--project", project_key, "--json"])
         .output()
         .unwrap();
     assert!(

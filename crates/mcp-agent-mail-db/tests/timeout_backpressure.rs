@@ -791,11 +791,8 @@ fn search_with_cost_quota_budget() {
             )
             .await
             {
-                Outcome::Err(mcp_agent_mail_db::DbError::Sqlite(message)) => {
-                    assert!(
-                        message.contains("acquire timeout: budget deadline reached"),
-                        "expected deadline admission failure, got: {message}"
-                    );
+                Outcome::Cancelled(reason) => {
+                    assert_eq!(reason.kind, asupersync::CancelKind::Deadline);
                 }
                 other => panic!("expired deadline search must be refused: {other:?}"),
             }
@@ -885,14 +882,77 @@ fn product_search_budget_many_project_p95_and_diagnostics() {
         "seeded product corpus should have at least {requested_limit} searchable rows, got {seed_probe_count}"
     );
 
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .expect("owned product-search test runtime");
+    // Native zero cost cannot authorize successful SQL. Preserve that input
+    // as a refusal witness; the positive phase below changes only the request
+    // model to a nonexhausted critical budget, not any latency/page oracle.
+    runtime.block_on(async {
+        let owner = Cx::current().expect("live connection owner context");
+        let mut held = Vec::with_capacity(4);
+        for _ in 0..4 {
+            held.push(
+                pool.acquire(&owner)
+                    .await
+                    .into_result()
+                    .expect("hold every real connection"),
+            );
+        }
+        assert_eq!(pool.pool_stats().active_connections, 4);
+        let family_bytes = || {
+            let primary = std::fs::read(pool.sqlite_path()).unwrap();
+            let wal = match std::fs::read(format!("{}-wal", pool.sqlite_path())) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("read actual fixture WAL: {error}"),
+            };
+            (primary, wal)
+        };
+        let before = family_bytes();
+        let acquires = pool.pool_stats().acquires;
+        // The pinned runtime supports nested current-thread owner scopes.
+        // Keep the connection guards inside their live outer owner while the
+        // same runtime admits this fresh, strictly zero-cost request.
+        runtime.block_on_with_budget(Budget::new().with_cost_quota(0), async {
+            let cx = Cx::current().expect("actual zero-cost request context");
+            assert_eq!(cx.budget().remaining_cost(), Some(0));
+            let query = SearchQuery {
+                limit: Some(requested_limit),
+                explain: true,
+                ..SearchQuery::product_messages("budget", product_id)
+            };
+            let options = SearchOptions {
+                track_telemetry: false,
+                ..Default::default()
+            };
+            match execute_search(&cx, &pool, &query, &options).await {
+                Outcome::Cancelled(reason) => {
+                    assert_eq!(reason.kind, asupersync::CancelKind::CostBudget);
+                }
+                other => panic!("zero native cost must cancel before querying: {other:?}"),
+            }
+            assert_eq!(cx.budget().remaining_cost(), Some(0));
+        });
+        assert_eq!(pool.pool_stats().acquires, acquires);
+        assert!(
+            family_bytes() == before,
+            "zero-cost refusal changed durable primary/WAL bytes"
+        );
+        drop(held);
+    });
+
     let iterations = 25usize;
     let mut latencies_us = Vec::with_capacity(iterations);
     let mut last_effective_limit = None;
 
-    for _ in 0..iterations {
+    for iteration in 0..iterations {
         let pool_c = pool.clone();
         let started = Instant::now();
-        let resp = block_on_with_budget(Budget::new().with_cost_quota(0), move |cx| async move {
+        let resp = runtime.block_on_with_budget(Budget::new().with_cost_quota(120), async move {
+            let cx = Cx::current().expect("actual critical-budget request context");
+            let before = cx.budget().remaining_cost();
+            assert_eq!(before, Some(120));
             let query = SearchQuery {
                 limit: Some(requested_limit),
                 explain: true,
@@ -902,10 +962,15 @@ fn product_search_budget_many_project_p95_and_diagnostics() {
                 track_telemetry: false,
                 ..Default::default()
             };
-            match execute_search(&cx, &pool_c, &query, &opts).await {
+            let outcome = execute_search(&cx, &pool_c, &query, &opts).await;
+            let after = cx.budget().remaining_cost();
+            eprintln!("product critical budget iteration={iteration} remaining_before={before:?} remaining_after={after:?}");
+            let response = match outcome {
                 Outcome::Ok(response) => response,
-                other => panic!("product budget search failed: {other:?}"),
-            }
+                other => panic!("product budget search failed without raising quota120: {other:?}"),
+            };
+            assert!(after.is_some_and(|remaining| remaining > 0), "successful search must retain positive native cost authority");
+            response
         });
         latencies_us.push(started.elapsed().as_micros());
 

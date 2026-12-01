@@ -1150,21 +1150,22 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn set_contact_policy_preserves_inactive_profiles_despite_stale_cache() {
-        use mcp_agent_mail_core::{Config, config::with_process_env_overrides_for_test};
+        use mcp_agent_mail_core::Config;
         use mcp_agent_mail_db::queries;
 
         let dir = tempfile::tempdir().expect("private mailbox");
-        let database_url = format!("sqlite:///{}", dir.path().join("mail.sqlite3").display());
-        let storage_root = dir.path().join("archive").display().to_string();
-        let project_key = dir.path().join("project").display().to_string();
-        with_process_env_overrides_for_test(
+        let project_dir = dir.path().join("project");
+        std::fs::create_dir(&project_dir).expect("private project directory");
+        let project_key = project_dir.canonicalize().unwrap().display().to_string();
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "contact policy lifecycle",
             &[
-                ("DATABASE_URL", database_url.as_str()),
-                ("STORAGE_ROOT", storage_root.as_str()),
+                ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
                 ("MESSAGING_SESSION_IDENTITY", "true"),
-                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
             ],
-            || {
+            |_| {
                 Config::reset_cached();
                 let rt = asupersync::runtime::RuntimeBuilder::current_thread()
                     .build()
@@ -1172,29 +1173,31 @@ mod tests {
                 rt.block_on(async {
                     let cx = asupersync::Cx::current().expect("runtime context");
                     let pool = crate::tool_util::get_db_pool().expect("private pool");
-                    let project = queries::ensure_project(&cx, &pool, &project_key)
-                        .await
-                        .into_result()
-                        .expect("project");
-                    let project_id = project.id.unwrap();
-                    let agent = queries::register_agent(
-                        &cx,
-                        &pool,
-                        project_id,
-                        "BlueLake",
-                        "test",
-                        "test",
-                        Some("preserve task"),
-                        Some("inline"),
-                        Some(true),
-                    )
-                    .await
-                    .into_result()
-                    .expect("agent");
-                    let agent_id = agent.id.unwrap();
                     let ctx =
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(&ctx, &agent);
+                    let registered = crate::register_agent(
+                        &ctx,
+                        project_key.clone(),
+                        "test".into(),
+                        "test".into(),
+                        Some("BlueLake".into()),
+                        Some("preserve task".into()),
+                        Some("inline".into()),
+                        Some(true),
+                        None,
+                        None,
+                        None,
+                        Some(false),
+                        None,
+                    )
+                    .await
+                    .expect("owned public registration");
+                    let registered: serde_json::Value = serde_json::from_str(&registered).unwrap();
+                    let agent_id = registered["id"].as_i64().unwrap();
+                    let agent = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                        .await
+                        .into_result()
+                        .expect("registered profile");
                     set_contact_policy(
                         &ctx,
                         project_key.clone(),

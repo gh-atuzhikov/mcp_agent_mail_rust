@@ -202,6 +202,112 @@ impl HttpSessionRegistry {
     }
 }
 
+const BROWSER_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const BROWSER_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserIdentity {
+    pub roles: Vec<String>,
+    pub operator: bool,
+}
+
+struct BrowserSession {
+    identity: BrowserIdentity,
+    authority: [u8; 32],
+    created_at: Instant,
+    last_seen: Instant,
+    expires_unix: u64,
+}
+
+/// Browser credentials are independent from MCP sessions and never authorize
+/// MCP calls. Only hashes of random cookie values are retained in memory.
+#[derive(Default)]
+pub struct BrowserSessionRegistry {
+    sessions: asupersync::sync::Mutex<HashMap<[u8; 32], BrowserSession>>,
+}
+
+impl BrowserSessionRegistry {
+    pub(crate) async fn create(
+        &self,
+        cx: &asupersync::Cx,
+        identity: BrowserIdentity,
+        authority: [u8; 32],
+        jwt_expiry: Option<u64>,
+        now: Instant,
+        now_unix: u64,
+    ) -> Result<Option<String>, asupersync::sync::LockError> {
+        let expires_unix = jwt_expiry
+            .unwrap_or(u64::MAX)
+            .min(now_unix.saturating_add(BROWSER_ABSOLUTE_TTL.as_secs()));
+        if expires_unix <= now_unix || identity.roles.is_empty() {
+            return Ok(None);
+        }
+        let Ok(token) = mcp_agent_mail_core::setup::generate_token() else {
+            return Ok(None);
+        };
+        let mut sessions = self.sessions.lock(cx).await?;
+        sessions.retain(|_, session| {
+            now.saturating_duration_since(session.last_seen) < BROWSER_IDLE_TTL
+                && now.saturating_duration_since(session.created_at) < BROWSER_ABSOLUTE_TTL
+                && now_unix < session.expires_unix
+        });
+        if sessions.len() >= MAX_SESSIONS {
+            return Ok(None);
+        }
+        sessions.insert(
+            principal_digest(Some(&token)),
+            BrowserSession {
+                identity,
+                authority,
+                created_at: now,
+                last_seen: now,
+                expires_unix,
+            },
+        );
+        Ok(Some(token))
+    }
+
+    pub(crate) async fn lookup(
+        &self,
+        cx: &asupersync::Cx,
+        token: &str,
+        authority: [u8; 32],
+        now: Instant,
+        now_unix: u64,
+    ) -> Result<Option<BrowserIdentity>, asupersync::sync::LockError> {
+        if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Ok(None);
+        }
+        let key = principal_digest(Some(token));
+        let mut sessions = self.sessions.lock(cx).await?;
+        let Some(session) = sessions.get_mut(&key) else {
+            return Ok(None);
+        };
+        if session.authority != authority
+            || now.saturating_duration_since(session.last_seen) >= BROWSER_IDLE_TTL
+            || now.saturating_duration_since(session.created_at) >= BROWSER_ABSOLUTE_TTL
+            || now_unix >= session.expires_unix
+        {
+            sessions.remove(&key);
+            return Ok(None);
+        }
+        session.last_seen = now;
+        Ok(Some(session.identity.clone()))
+    }
+
+    pub(crate) async fn terminate(
+        &self,
+        cx: &asupersync::Cx,
+        token: &str,
+    ) -> Result<(), asupersync::sync::LockError> {
+        self.sessions
+            .lock(cx)
+            .await?
+            .remove(&principal_digest(Some(token)));
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +346,146 @@ mod tests {
         assert!(bounded.lookup(&first, principal).is_none(), "LRU evicted");
         assert!(bounded.lookup(&second, principal).is_some());
         assert!(bounded.lookup(&third, principal).is_some());
+    }
+
+    #[test]
+    fn browser_sessions_expire_revoke_and_bind_to_authority() {
+        fastmcp_core::block_on(async {
+            let cx = asupersync::Cx::for_testing();
+            let registry = BrowserSessionRegistry::default();
+            let now = Instant::now();
+            let authority = principal_digest(Some("configuration A"));
+            let create = |expiry| {
+                registry.create(
+                    &cx,
+                    BrowserIdentity {
+                        roles: vec!["reader".into()],
+                        operator: false,
+                    },
+                    authority,
+                    expiry,
+                    now,
+                    1000,
+                )
+            };
+            let cookie = create(None).await.unwrap().unwrap();
+            assert_eq!(
+                registry
+                    .lookup(&cx, &cookie, authority, now, 1000)
+                    .await
+                    .unwrap(),
+                Some(BrowserIdentity {
+                    roles: vec!["reader".into()],
+                    operator: false
+                })
+            );
+            assert!(
+                registry
+                    .lookup(&cx, &cookie, authority, now + BROWSER_IDLE_TTL, 1001)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let cookie = create(Some(1001)).await.unwrap().unwrap();
+            assert!(
+                registry
+                    .lookup(&cx, &cookie, authority, now, 1001)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let cookie = create(None).await.unwrap().unwrap();
+            assert!(
+                registry
+                    .lookup(
+                        &cx,
+                        &cookie,
+                        principal_digest(Some("configuration B")),
+                        now,
+                        1000
+                    )
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let cookie = create(None).await.unwrap().unwrap();
+            registry.terminate(&cx, &cookie).await.unwrap();
+            assert!(
+                registry
+                    .lookup(&cx, &cookie, authority, now, 1000)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let cookie = create(None).await.unwrap().unwrap();
+            assert!(
+                registry
+                    .lookup(&cx, &cookie, authority, now + BROWSER_ABSOLUTE_TTL, 1001)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(create(Some(999)).await.unwrap().is_none());
+        });
+    }
+
+    #[test]
+    fn security_browser_session_cancellation_does_not_mutate_authority() {
+        fastmcp_core::block_on(async {
+            let cx = asupersync::Cx::for_testing();
+            let registry = BrowserSessionRegistry::default();
+            let authority = principal_digest(Some("configuration"));
+            let now = Instant::now();
+            let cookie = registry
+                .create(
+                    &cx,
+                    BrowserIdentity {
+                        roles: vec!["reader".into()],
+                        operator: false,
+                    },
+                    authority,
+                    None,
+                    now,
+                    1000,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            cx.set_cancel_requested(true);
+            assert!(
+                registry
+                    .create(
+                        &cx,
+                        BrowserIdentity {
+                            roles: vec!["writer".into()],
+                            operator: true
+                        },
+                        authority,
+                        None,
+                        now,
+                        1000
+                    )
+                    .await
+                    .is_err()
+            );
+            assert!(
+                registry
+                    .lookup(&cx, &cookie, authority, now, 1000)
+                    .await
+                    .is_err()
+            );
+            assert!(registry.terminate(&cx, &cookie).await.is_err());
+            let active_cx = asupersync::Cx::for_testing();
+            assert_eq!(
+                registry
+                    .lookup(&active_cx, &cookie, authority, now, 1000)
+                    .await
+                    .unwrap(),
+                Some(BrowserIdentity {
+                    roles: vec!["reader".into()],
+                    operator: false
+                })
+            );
+        });
     }
 }

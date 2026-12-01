@@ -322,6 +322,11 @@ fn database_population_940_uses_bounded_hydration_and_noop_steady_state_refreshe
             let storage = reset_engine(false, 1_000);
             let activity = mcp_agent_mail_core::timestamps::now_micros();
             let (pool, path) = population_database(storage.path(), 940, activity);
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+            let _caller = asupersync::Cx::set_current(Some(cx));
             let tracker = std::sync::Arc::new(mcp_agent_mail_db::QueryTracker::new());
             tracker.enable(None);
             let _query_guard = mcp_agent_mail_db::tracking::set_active_tracker(tracker.clone());
@@ -419,6 +424,11 @@ fn disabled_population_sync_is_read_free_and_small_enabled_snapshot_remains_imme
     let storage = reset_engine(false, 1_000);
     let activity = mcp_agent_mail_core::timestamps::now_micros();
     let (pool, _) = population_database(storage.path(), 1, activity);
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let _caller = asupersync::Cx::set_current(Some(cx));
     let mut config = Config {
         atc_enabled: false,
         storage_root: storage.path().to_path_buf(),
