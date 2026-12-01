@@ -202,6 +202,35 @@ recovery roots and copy the actual owner's index into the other private root,
 requiring both original and copied marker/metadata bytes to remain unchanged.
 Native validation of these corrections is pending.
 
+Registration now resolves the current canonical project/name row before the
+existing fresh-ID, token, incarnation and CAS checks, avoiding a stale cached
+numeric ID without permitting name-only reissue. Notification-directory
+creation retains the private symlink checks outside the archive publication
+fence; archive mutations keep their fence. Private Git indexes preserve
+`core.filemode=false` and `core.symlinks=false` using libgit2's exact mode-merge
+precedence, without reading the shared index or following a materialized link's
+target. Real-Git regression cases cover three publication routes, ignored
+executable bits and non-import of an outside file. Native execution is pending.
+
+Further fixture migrations retain actual current actor rows, canonical private
+project roots, explicit failed-write drain outcomes and secure receipt redaction
+with actual DB payload witnesses. The ACK receipt-outage test holds the real
+read connection throughout, exhausting the writer only after canonical actor
+authorization; unresolved-actor denial remains separately asserted. Cleanup
+recovery uses a healthy independent source's real checkpoint and cursor witness,
+with matching archived identities and timestamps. No state-loss override is used.
+Startup fixtures now retain the runtime their workers require; synchronous
+dispatch fixtures retain an independent driver and probe real blocking-worker
+progress. Production HTTP dispatch instead yields while dedicated native
+dispatch threads run; this source distinction is not native concurrency proof.
+All original deadlines, lease barriers and performance assertions remain.
+
+The partial journal-scan test still expects completion in exactly two bounded
+polls. The scanner source is unchanged from the fork baseline; source inspection
+finds multiple scan phases before admission. That unresolved oracle remains
+unchanged, without claiming a matched baseline execution. The ATC grant and
+calibration failures also remain open without baseline attribution.
+
 The fixture corrections retain precise rejection evidence: malformed tool
 arguments require typed root-validation errors, real registration precedes
 owned build-slot mutations, empty search scope returns no rows, and product
