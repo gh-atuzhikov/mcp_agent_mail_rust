@@ -29149,6 +29149,7 @@ first body
 
     #[test]
     fn atc_server_content_rejection_preserves_sidecar_before_state_promotion() {
+        let _caller = atc_test_caller();
         const CANARY: &str = "ghp_ATC_SYNTHETIC_SERVER_CANARY_20261027";
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
@@ -41095,15 +41096,34 @@ first body
         );
     }
 
-    fn atc_message_test_pool() -> mcp_agent_mail_db::DbPool {
-        create_pool(&DbPoolConfig {
+    struct AtcTestCaller {
+        _context: asupersync::cx::cx::CurrentCxGuard,
+        _runtime: Runtime,
+    }
+
+    fn atc_test_caller() -> AtcTestCaller {
+        let runtime = RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("ATC fixture runtime");
+        let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        AtcTestCaller {
+            _context: Cx::set_current(Some(cx)),
+            _runtime: runtime,
+        }
+    }
+
+    fn atc_message_test_pool() -> (AtcTestCaller, mcp_agent_mail_db::DbPool) {
+        let caller = atc_test_caller();
+        let pool = create_pool(&DbPoolConfig {
             database_url: "sqlite:///:memory:".to_string(),
             min_connections: 0,
             max_connections: 1,
             warmup_connections: 0,
             ..Default::default()
         })
-        .expect("create ATC message test pool")
+        .expect("create ATC message test pool");
+        (caller, pool)
     }
 
     #[test]
@@ -41118,7 +41138,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live"), ("WORKTREES_ENABLED", "true")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
 
                 let acquire_args = serde_json::json!({
@@ -41243,7 +41263,7 @@ first body
             ],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let acquire_args = serde_json::json!({
                     "project_key": "/tmp/alpha",
@@ -41301,7 +41321,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live"), ("WORKTREES_ENABLED", "true")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
 
                 let acquire_args = serde_json::json!({
@@ -41374,7 +41394,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let payload = serde_json::json!({
                     "deliveries": [{
@@ -41457,6 +41477,7 @@ first body
 
     #[test]
     fn send_message_atc_observation_appends_once_from_tool_contents() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -41543,6 +41564,7 @@ first body
 
     #[test]
     fn send_message_atc_observation_appends_once_from_tool_payload_via_env_pool() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -41627,6 +41649,7 @@ first body
 
     #[test]
     fn send_message_atc_observation_appends_once_with_explicit_env_pool_and_call_args() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -41728,7 +41751,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let call_args = serde_json::json!({
                     "project_key": "/tmp/alpha",
@@ -41827,7 +41850,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let raw_project = "/tmp/alpha";
                 let normalized_project = normalize_project_value(raw_project.to_string());
@@ -41892,7 +41915,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42001,7 +42024,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42102,6 +42125,7 @@ first body
 
     #[test]
     fn message_feedback_interleavings_keep_ack_and_count_one_resolution() {
+        let _caller = atc_test_caller();
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -42298,6 +42322,7 @@ first body
 
     #[test]
     fn message_feedback_rejects_metadata_before_missing_terminal_or_shadow_logs() {
+        let _caller = atc_test_caller();
         const CANARY: &str = "ghp_ATC_SYNTHETIC_FEEDBACK_LOG_CANARY_20261027";
         let _guard = atc::GLOBAL_ATC_TEST_LOCK
             .lock()
@@ -42444,7 +42469,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42515,7 +42540,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42583,7 +42608,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "shadow")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42652,7 +42677,7 @@ first body
             &[("AM_ATC_WRITE_MODE", "live")],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
-                let pool = atc_message_test_pool();
+                let (_caller, pool) = atc_message_test_pool();
                 let cx = Cx::for_testing();
                 let send_payload = serde_json::json!({
                     "deliveries": [{
@@ -42962,6 +42987,7 @@ first body
 
     #[test]
     fn atc_denied_reservations_reach_deadlock_detection_and_scoped_resolution() {
+        let _caller = atc_test_caller();
         const CHILD: &str = "AM_TEST_ATC_RESERVATION_FEEDBACK_CHILD";
         if std::env::var_os(CHILD).is_none() {
             // ATC write mode is a process-lifetime choice. Keep the real tool,
