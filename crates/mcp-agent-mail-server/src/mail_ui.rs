@@ -1585,23 +1585,18 @@ first body
             html_contains_url(&html, &mail_thread_href(&project.slug, &root_thread_ref)),
             "{html}"
         );
-        assert!(
-            html.contains("window.agentMailAppendAuth(`/mail/"),
-            "{html}"
-        );
-        assert!(
-            html.contains("window.agentMailAppendAuth(item.thread_url)"),
-            "{html}"
-        );
+        assert!(html.contains(":href=\"`/mail/"), "{html}");
+        assert!(html.contains(":href=\"item.thread_url\""), "{html}");
+        assert!(!html.contains("agentMailAppendAuth"), "{html}");
         assert!(
             html.contains(
-                "window.agentMailAppendAuth(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-read`)"
+                "fetch(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-read`,"
             ),
             "{html}"
         );
         assert!(
             html.contains(
-                "window.agentMailAppendAuth(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-all-read`)"
+                "fetch(`/mail/${projectSlug}/inbox/${encodeURIComponent(agentName)}/mark-all-read`,"
             ),
             "{html}"
         );
@@ -1773,46 +1768,38 @@ first body
     }
 
     #[test]
-    fn render_unified_inbox_uses_auth_helper_for_client_actions() {
+    fn render_unified_inbox_uses_cookie_authenticated_urls_without_token_carriers() {
         let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
-        let pool = make_test_pool("unified-auth-helper");
+        let pool = make_test_pool("unified-cookie-auth");
         let html = render_unified_inbox(&cx, &pool, 10, None, false)
             .expect("unified inbox render should succeed")
             .expect("unified inbox should return html");
         assert!(
-            html.contains(
-                "window.agentMailAppendAuth(`/mail/api/unified-inbox?${params.toString()}`)"
-            ),
+            html.contains("fetch(`/mail/api/unified-inbox?${params.toString()}`,"),
             "{html}"
         );
         assert!(
-            html.contains("window.agentMailAppendAuth(`/mail/${selectedMessage.project_slug}`)"),
-            "{html}"
-        );
-        assert!(
-            html.contains(
-                "window.agentMailAppendAuth(`/mail/${selectedMessage.project_slug}/message/${selectedMessage.id}`)"
-            ),
-            "{html}"
-        );
-        assert!(
-            html.contains("window.agentMailAppendAuth(selectedMessage.thread_url)"),
+            html.contains(":href=\"`/mail/${selectedMessage.project_slug}`\""),
             "{html}"
         );
         assert!(
             html.contains(
-                "window.agentMailAppendAuth(`/mail/${request.projectSlug}/inbox/${encodeURIComponent(request.agentName)}/mark-read`)"
+                ":href=\"`/mail/${selectedMessage.project_slug}/message/${selectedMessage.id}`\""
             ),
             "{html}"
         );
-        // Regression for #129: the helpers must be DEFINED (in base.html), not merely
-        // referenced. The previous tests only asserted call sites, which passed even
-        // though `window.agentMailAppendAuth`/`agentMailNavigate` were undefined,
-        // leaving every `:href` binding inert.
         assert!(
-            html.contains("window.agentMailAppendAuth = function"),
-            "base.html must DEFINE window.agentMailAppendAuth, not just reference it: {html}"
+            html.contains(":href=\"selectedMessage.thread_url\""),
+            "{html}"
         );
+        assert!(
+            html.contains(
+                "`/mail/${request.projectSlug}/inbox/${encodeURIComponent(request.agentName)}/mark-read`,"
+            ),
+            "{html}"
+        );
+        // Navigation and copy-link helpers must remain defined while cookies
+        // authenticate ordinary links and fetches without URL credential hooks.
         assert!(
             html.contains("window.agentMailNavigate = function"),
             "base.html must DEFINE window.agentMailNavigate, not just reference it: {html}"
@@ -1823,15 +1810,19 @@ first body
             html.contains("window.agentMailAbsoluteUrl = function"),
             "base.html must DEFINE window.agentMailAbsoluteUrl: {html}"
         );
-        // Server-rendered links, GET forms and fetch() calls carry the token
-        // through these hooks; without them every plain href 401s.
+        // No browser path may reintroduce the old bearer-token carriers.
         for hook in [
-            "window.agentMailWithToken = function",
-            "document.addEventListener('click', carryOnLink, true)",
-            "document.addEventListener('submit', function (event)",
-            "window.fetch = function (input, init)",
+            "agentMailAppendAuth",
+            "agentMailWithToken",
+            "carryOnLink",
+            "window.fetch = function",
+            "searchParams.set('token'",
+            "URLSearchParams(window.location.search).get('token')",
         ] {
-            assert!(html.contains(hook), "base.html must install {hook}: {html}");
+            assert!(
+                !html.contains(hook),
+                "base.html must not install {hook}: {html}"
+            );
         }
     }
 }
