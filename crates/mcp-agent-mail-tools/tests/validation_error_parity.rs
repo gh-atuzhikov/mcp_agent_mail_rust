@@ -583,9 +583,17 @@ fn test_subject_truncation_at_200() {
         .expect("long subject should succeed with truncation");
 
         let parsed: Value = serde_json::from_str(&result).expect("parse result");
-        let stored_subject = parsed["deliveries"][0]["payload"]["subject"]
-            .as_str()
-            .expect("result should contain deliveries[0].payload.subject");
+        assert!(parsed.get("deliveries").is_none(), "receipt stays redacted");
+        let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("mailbox pool");
+        let stored = mcp_agent_mail_db::queries::get_message(
+            &cx,
+            &pool,
+            parsed["message_id"].as_i64().expect("receipt message id"),
+        )
+        .await
+        .into_result()
+        .expect("actual stored message");
+        let stored_subject = stored.subject;
         assert_eq!(
             stored_subject.len(),
             200,
@@ -633,11 +641,19 @@ fn test_subject_exactly_200_not_truncated() {
         .expect("200-char subject should succeed without truncation");
 
         let parsed: Value = serde_json::from_str(&result).expect("parse result");
-        let stored_subject = parsed["deliveries"][0]["payload"]["subject"]
-            .as_str()
-            .expect("result should contain deliveries[0].payload.subject");
+        assert!(parsed.get("deliveries").is_none(), "receipt stays redacted");
+        let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("mailbox pool");
+        let stored = mcp_agent_mail_db::queries::get_message(
+            &cx,
+            &pool,
+            parsed["message_id"].as_i64().expect("receipt message id"),
+        )
+        .await
+        .into_result()
+        .expect("actual stored message");
+        let stored_subject = stored.subject;
         assert_eq!(
-            stored_subject, &subject,
+            stored_subject, subject,
             "200-char subject should not be truncated"
         );
     });

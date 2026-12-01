@@ -52,7 +52,7 @@ struct PausedHandshake {
 }
 
 impl PausedHandshake {
-    fn start(source: String, target: String) -> Self {
+    fn start(source: String, target: String, state: fastmcp_core::SessionState) -> Self {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let mut owner = Self {
@@ -80,7 +80,8 @@ impl PausedHandshake {
                 .build()
                 .expect("handshake runtime");
             runtime.block_on(async {
-                let ctx = McpContext::new(Cx::current().expect("handshake context"), 2);
+                let ctx =
+                    McpContext::with_state(Cx::current().expect("handshake context"), 2, state);
                 handshake(&ctx, &source, &target).await
             })
         }));
@@ -248,6 +249,10 @@ fn archive_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 fn recipient_block_between_request_and_auto_approval_is_preserved() {
     for cross_project in [false, true] {
         let dir = tempfile::tempdir().expect("isolated mailbox");
+        let root = dir
+            .path()
+            .canonicalize()
+            .expect("canonical private mailbox");
         let database_url = format!("sqlite://{}", dir.path().join("mail.sqlite3").display());
         let storage_root = dir.path().join("archive");
         let source = dir.path().join("source");
@@ -262,6 +267,7 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
             &[
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", root.to_str().unwrap()),
                 ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "0"),
                 ("CONTACT_ENFORCEMENT_ENABLED", "1"),
                 ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
@@ -272,7 +278,12 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
                     .build()
                     .expect("fixture runtime");
                 runtime.block_on(async {
-                    let ctx = McpContext::new(Cx::current().expect("fixture context"), 1);
+                    let state = fastmcp_core::SessionState::new();
+                    let ctx = McpContext::with_state(
+                        Cx::current().expect("fixture context"),
+                        1,
+                        state.clone(),
+                    );
                     let source = register_actor(&ctx, source.to_str().unwrap(), "BlueLake").await;
                     let target =
                         register_actor(&ctx, target.to_str().unwrap(), "GreenCastle").await;
@@ -293,7 +304,7 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
                     .await
                     .expect("seed the reverse direction without mail");
 
-                    let pending = PausedHandshake::start(source.clone(), target.clone());
+                    let pending = PausedHandshake::start(source.clone(), target.clone(), state);
                     pending.wait_for_request();
                     crate::contacts::respond_contact(
                         &ctx,

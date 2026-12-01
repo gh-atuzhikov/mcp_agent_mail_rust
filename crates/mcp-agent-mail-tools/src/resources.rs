@@ -9841,7 +9841,11 @@ mod resource_shape_tests {
                     }
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, &agent);
+                    let actual_agent = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                        .await
+                        .into_result()
+                        .expect("actual historical inbox incarnation");
+                    crate::session_identity::bind(&ctx, &actual_agent);
                     let router = agent_mail_resource_router();
                     for include_bodies in [false, true] {
                         let response = router.handle_resources_read(
@@ -10203,7 +10207,7 @@ mod resource_shape_tests {
                         let unbound_ctx = McpContext::with_state(cx, 2, unbound.clone());
                         let router = agent_mail_resource_router();
                         for path in AGENT_MAIL_RESOURCE_PATHS {
-                            for (agent, restricted) in [("bluelake", false), ("redpeak", enabled)] {
+                            for (agent, restricted) in [("bluelake", !enabled), ("redpeak", true)] {
                                 let result = router.handle_resources_read(
                                     &ctx,
                                     &fastmcp_protocol::ReadResourceParams {
@@ -10235,20 +10239,17 @@ mod resource_shape_tests {
                                     );
                                 }
                             }
-                            let result = router.handle_resources_read(
+                            let error = router.handle_resources_read(
                                 &unbound_ctx,
                                 &fastmcp_protocol::ReadResourceParams {
                                     uri: format!("resource://{path}/RedPeak?project={}&ttl_seconds=1&ttl_minutes=1", project.slug),
                                     meta: None,
                                 },
                                 unbound.clone(), None, None,
-                            ).await.expect("unbound trusted-local behavior stays available");
-                            let payload = serde_json::to_value(result).unwrap();
-                            let value =
-                                parse_json(payload["contents"][0]["text"].as_str().unwrap());
-                            assert!(
-                                value["count"].as_u64().is_some_and(|count| count > 0),
-                                "{path}: {value}"
+                            ).await.expect_err("an unbound client never inherits agent proof");
+                            assert_eq!(
+                                crate::tool_error_code(&error),
+                                Some("SESSION_IDENTITY_MISMATCH")
                             );
                         }
                     });
@@ -10288,6 +10289,10 @@ mod resource_shape_tests {
                     )
                     .expect("rename without invalidating the stale cache");
                 drop(writer);
+                // Deliberately retain an old row in this pool's exact cache
+                // scope; cold read-pool bootstrap may retire an earlier scope.
+                mcp_agent_mail_db::read_cache()
+                    .put_agent_scoped(read_pool.read_cache_scope(), &own);
                 let cached = queries::get_agent_by_id(&cx, &read_pool, own_id)
                     .await
                     .into_result()
@@ -13248,8 +13253,8 @@ mod resource_shape_tests {
             ],
             || {
                 run_async(|cx| async move {
-                    let workspace = tempfile::tempdir().expect("workspace");
-                    let root = workspace.path();
+                    let workspace = crate::test_support::project_key("deep-history-workspace");
+                    let root = Path::new(&workspace);
                     let paths = ["src/target.rs", "src/untracked.rs", "src/recent.rs"];
                     let old_seconds = 1_700_000_000_i64;
                     let recent_seconds = mcp_agent_mail_db::now_micros() / 1_000_000;
