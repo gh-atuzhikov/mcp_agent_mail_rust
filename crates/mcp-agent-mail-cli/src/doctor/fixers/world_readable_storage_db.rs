@@ -59,11 +59,157 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const FM_ID: &str = "fm-db-state-files-world-readable-storage-db";
+pub const ARCHIVE_FM_ID: &str = "fm-archive-state-files-insecure-permissions";
 const FM_SEVERITY: &str = "P0";
 const FM_SUBSYSTEM: &str = "db_state_files";
 
 /// Safe permission mode: rw for owner only.
 pub const SAFE_MODE: u32 = 0o600;
+
+/// Archive permission findings deliberately distinguish files that the
+/// chokepoint can repair from directories, whose permissions require an
+/// operator decision. `Op::Chmod` does not support directory targets.
+#[derive(Debug, Clone, Serialize)]
+pub struct ArchivePermissionFinding {
+    pub path: PathBuf,
+    pub current_mode: Option<u32>,
+    pub directory: bool,
+    pub scan_error: Option<String>,
+}
+
+impl ArchivePermissionFinding {
+    pub fn to_finding(&self) -> super::Finding {
+        let auto_fixable = !self.directory && self.scan_error.is_none();
+        super::Finding {
+            id: ARCHIVE_FM_ID,
+            severity: "P1",
+            subsystem: "archive_state_files",
+            title: self.scan_error.as_ref().map_or_else(
+                || {
+                    format!(
+                        "Mailbox archive path {} permits group/other access",
+                        self.path.display()
+                    )
+                },
+                |error| {
+                    format!(
+                        "Mailbox archive permission scan incomplete at {}: {error}",
+                        self.path.display()
+                    )
+                },
+            ),
+            confidence: 1.0,
+            evidence: serde_json::json!({
+                "path": self.path,
+                "current_mode": self.current_mode,
+                "directory": self.directory,
+                "scan_error": self.scan_error,
+                "manual_remediation": "Drain the mailbox, inspect directory ownership/ACLs, and restrict approved archive directories to owner-only access. Directory chmod is not supported by the reversible doctor chokepoint; no recursive chmod is performed automatically. Windows ACLs require separate inspection.",
+            }),
+            remediation: FindingRemediation {
+                command: super::fix_only_command(ARCHIVE_FM_ID),
+                explain_command: format!("am doctor explain {ARCHIVE_FM_ID}"),
+                auto_fixable,
+                estimated_actions: usize::from(auto_fixable),
+            },
+        }
+    }
+}
+
+/// Inspect archive content, including Git objects, without following symlinks.
+/// The traversal is bounded; inaccessible or truncated scans are findings,
+/// never evidence that an unreadable subtree has safe permissions.
+pub fn detect_archive_permissions(root: Option<&std::path::Path>) -> Vec<ArchivePermissionFinding> {
+    let Some(root) = root else { return Vec::new() };
+    match fs::symlink_metadata(root) {
+        Ok(meta) if !meta.file_type().is_symlink() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        result => {
+            return vec![ArchivePermissionFinding {
+                path: root.to_path_buf(),
+                current_mode: None,
+                directory: true,
+                scan_error: Some(match result {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "archive root is a symlink; permission scan refused".into(),
+                }),
+            }];
+        }
+    }
+    let mut out = Vec::new();
+    for (index, entry) in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .enumerate()
+    {
+        if index >= 100_000 {
+            out.push(ArchivePermissionFinding {
+                path: root.to_path_buf(),
+                current_mode: None,
+                directory: true,
+                scan_error: Some(
+                    "scan stopped at the 100000-entry bound; inspect the remaining subtree".into(),
+                ),
+            });
+            break;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                out.push(ArchivePermissionFinding {
+                    path: error.path().unwrap_or(root).to_path_buf(),
+                    current_mode: None,
+                    directory: true,
+                    scan_error: Some(error.to_string()),
+                });
+                continue;
+            }
+        };
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(meta) => meta,
+            Err(error) => {
+                out.push(ArchivePermissionFinding {
+                    path: entry.path().to_path_buf(),
+                    current_mode: None,
+                    directory: true,
+                    scan_error: Some(error.to_string()),
+                });
+                continue;
+            }
+        };
+        if (meta.is_file() || meta.is_dir())
+            && let Some(mode) = world_or_group_accessible_mode(&meta)
+        {
+            out.push(ArchivePermissionFinding {
+                path: entry.path().to_path_buf(),
+                current_mode: Some(mode),
+                directory: meta.is_dir(),
+                scan_error: None,
+            });
+        }
+    }
+    out
+}
+
+pub fn fix_archive_permissions(
+    ctx: &crate::doctor::mutate::MutateContext,
+    finding: &ArchivePermissionFinding,
+) -> Result<FixOutcome, crate::doctor::mutate::MutateError> {
+    if finding.directory || finding.scan_error.is_some() {
+        return Ok(FixOutcome {
+            actions_taken: 0,
+            actions_skipped: 1,
+            quarantined_paths: Vec::new(),
+        });
+    }
+    fix(
+        ctx,
+        &WorldReadableStorageDbFinding {
+            path: finding.path.clone(),
+            current_mode: finding.current_mode.unwrap_or(0),
+        },
+    )
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct WorldReadableStorageDbFinding {
@@ -200,6 +346,113 @@ mod tests {
             start: Instant::now(),
             extra_locks: Vec::new(),
         }
+    }
+
+    #[test]
+    fn archive_detector_includes_git_history_but_never_follows_symlinks() {
+        let td = TempDir::new().unwrap();
+        let root = td.path().join("mailbox");
+        let objects = root.join(".git/objects");
+        fs::create_dir_all(&objects).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let object = objects.join("private-object");
+        fs::write(&object, b"historical message").unwrap();
+        fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+        let outside = td.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"outside content").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("alias")).unwrap();
+
+        let findings = detect_archive_permissions(Some(&root));
+        assert!(findings.iter().any(|finding| finding.path == object));
+        let directory = findings
+            .iter()
+            .find(|finding| finding.path == root)
+            .unwrap();
+        assert!(!directory.to_finding().remediation.auto_fixable);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding.path.starts_with(root.join("alias")))
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding.path.starts_with(&outside))
+        );
+
+        let root_alias = td.path().join("root-alias");
+        std::os::unix::fs::symlink(&root, &root_alias).unwrap();
+        let refused = detect_archive_permissions(Some(&root_alias));
+        assert_eq!(refused.len(), 1);
+        assert!(refused[0].scan_error.is_some());
+    }
+
+    #[test]
+    fn archive_file_repair_supports_dry_run_and_undo_without_chmodding_directories() {
+        let td = TempDir::new().unwrap();
+        let root = td.path().join("mailbox");
+        fs::create_dir(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        let message = root.join("message.md");
+        fs::write(&message, b"preserved message body").unwrap();
+        fs::set_permissions(&message, fs::Permissions::from_mode(0o644)).unwrap();
+        let findings = detect_archive_permissions(Some(&root));
+        let file_finding = findings
+            .iter()
+            .find(|finding| finding.path == message)
+            .unwrap();
+        let directory = findings
+            .iter()
+            .find(|finding| finding.path == root)
+            .unwrap();
+        let run_id = "2026-11-30T00-00-00Z__archive_permissions";
+        let mut ctx = ctx_for(&td, run_id);
+        ctx.fixer_id = ARCHIVE_FM_ID.to_string();
+        ctx.dry_run = true;
+        fix_archive_permissions(&ctx, file_finding).unwrap();
+        assert_eq!(
+            fs::metadata(&message).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        ctx.dry_run = false;
+        assert_eq!(
+            fix_archive_permissions(&ctx, directory)
+                .unwrap()
+                .actions_taken,
+            0
+        );
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fix_archive_permissions(&ctx, file_finding)
+                .unwrap()
+                .actions_taken,
+            1
+        );
+        assert_eq!(
+            fs::metadata(&message).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fs::read(&message).unwrap(), b"preserved message body");
+        drop(ctx);
+
+        let summary = crate::doctor::undo::run_undo_with_scopes(
+            td.path(),
+            run_id,
+            false,
+            true,
+            &[td.path().to_path_buf()],
+        )
+        .unwrap();
+        assert_eq!(summary.actions_replayed, 1);
+        assert_eq!(
+            fs::metadata(&message).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(fs::read(&message).unwrap(), b"preserved message body");
     }
 
     #[test]
