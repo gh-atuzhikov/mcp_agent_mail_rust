@@ -8711,7 +8711,8 @@ mod tests {
                                 1,
                                 fastmcp_core::SessionState::new(),
                             );
-                            let holder = register_actor(&healthy, &pool, &project, "BlueLake").await;
+                            let holder =
+                                register_actor(&healthy, &pool, &project, "BlueLake").await;
                             let grants = keyed_reservation_response(
                                 &healthy,
                                 &project.human_key,
@@ -8806,7 +8807,10 @@ mod tests {
                             let ctx = McpContext::with_state(
                                 request_cx.clone(),
                                 2,
-                                healthy.session_state().expect("retained actor session").clone(),
+                                healthy
+                                    .session_state()
+                                    .expect("retained actor session")
+                                    .clone(),
                             );
                             let cancel = || {
                                 if request_token {
