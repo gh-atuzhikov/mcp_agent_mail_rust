@@ -158,6 +158,21 @@ def run(args):
     env["HTTP_CORS_ORIGINS"] = origin
     env["HTTP_HOST"] = "127.0.0.1"
     env["HTTP_PORT"] = str(port)
+    rejected_archive = work / "rejected-http-archive"
+    rejected_database = work / "rejected-http.sqlite3"
+    rejected = subprocess.run(
+        [binary, "serve", "--host", "127.0.0.1", "--port", str(port)],
+        env=dict(env, HTTP_BEARER_TOKEN="", STORAGE_ROOT=str(rejected_archive),
+                 DATABASE_URL=f"sqlite://{rejected_database}"),
+        cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, timeout=30, check=False,
+    )
+    (work / "http-rejected.log").write_bytes(rejected.stderr)
+    require(rejected.returncode != 0 and b"HTTP requires" in rejected.stderr,
+            "unauthenticated HTTP startup did not fail at the security policy")
+    require(not rejected_archive.exists() and not rejected_database.exists(),
+            "rejected HTTP startup admitted mailbox storage")
+    checks.append("HTTP refuses unauthenticated startup before mailbox admission")
 
     def request(method, path, headers=None, body=None):
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
