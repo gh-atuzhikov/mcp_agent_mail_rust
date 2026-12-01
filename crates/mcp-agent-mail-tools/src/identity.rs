@@ -3149,6 +3149,7 @@ Check that all parameters have valid values."
     }
 
     let base_config = Config::get();
+    crate::tool_util::authorize_project_path(&human_key)?;
     let config = maybe_reroute_ephemeral_storage(&base_config, &human_key).unwrap_or(base_config);
     let config = &config;
     let pool = get_db_pool_for_request(ctx)?;
@@ -4940,6 +4941,56 @@ mod tests {
             token_policy,
         )
         .await
+    }
+
+    #[test]
+    fn project_tools_reject_unapproved_paths_and_slug_aliases() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let projects = tempfile::tempdir().expect("private project fixture");
+        let approved = projects.path().join("approved");
+        let denied = projects.path().join("denied");
+        std::fs::create_dir(&approved).unwrap();
+        std::fs::create_dir(&denied).unwrap();
+        let approved = approved.to_str().unwrap();
+        let denied = denied.to_str().unwrap();
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "project root authorization",
+            &[("PROJECT_ALLOWED_ROOTS", approved)],
+            |_| {
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                runtime.block_on(async {
+                    let cx = Cx::current().unwrap();
+                    let ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    ensure_project(&ctx, approved.to_string(), None)
+                        .await
+                        .expect("operator-approved directory");
+                    let error = ensure_project(&ctx, denied.to_string(), None)
+                        .await
+                        .expect_err("a caller cannot expand project authority");
+                    assert_eq!(
+                        crate::tool_error_code(&error),
+                        Some("PROJECT_ACCESS_DENIED")
+                    );
+
+                    // A row written by a trusted import must not turn its slug
+                    // into an alternate route around the current operator policy.
+                    let pool = get_db_pool_for_request(&ctx).unwrap();
+                    let imported = db_outcome_to_mcp_result(
+                        mcp_agent_mail_db::queries::ensure_project(&cx, &pool, denied).await,
+                    )
+                    .unwrap();
+                    let error = resolve_existing_project(&ctx, &pool, &imported.slug)
+                        .await
+                        .expect_err("a slug retains its directory's authority");
+                    assert_eq!(
+                        crate::tool_error_code(&error),
+                        Some("PROJECT_ACCESS_DENIED")
+                    );
+                });
+            },
+        );
     }
 
     #[test]

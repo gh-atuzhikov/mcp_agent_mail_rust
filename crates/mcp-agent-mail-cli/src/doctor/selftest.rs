@@ -392,6 +392,7 @@ fn spawn_inner_child(
         .env(inner_env, "1")
         .env(SCRATCH_ENV, scratch)
         .env(PROJECT_ENV, project_dir)
+        .env("PROJECT_ALLOWED_ROOTS", project_dir)
         .env("STORAGE_ROOT", storage_root)
         .env("DATABASE_URL", database_url)
         // The scratch project lives under a private tempdir, and STORAGE_ROOT is
