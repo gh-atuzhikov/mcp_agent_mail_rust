@@ -24681,7 +24681,11 @@ mod tests {
             ..mcp_agent_mail_core::Config::default()
         };
 
-        let result = with_health_serving_env(&config, || readiness_check(&config));
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("owned readiness runtime");
+        let result = runtime
+            .block_on(async { with_health_serving_env(&config, || readiness_check(&config)) });
         assert!(
             result.is_ok(),
             "missing DB should be auto-initialized/recovered before startup integrity check: {result:?}"
@@ -24737,7 +24741,7 @@ mod tests {
             integrity_check_on_startup: true,
             ..mcp_agent_mail_core::Config::default()
         };
-        with_health_serving_env(&config, || {
+        let exercise = || {
             let _ = integrity_guard::take_startup_probe_note_for_test();
 
             readiness_check(&config).expect("first readiness");
@@ -24749,7 +24753,11 @@ mod tests {
             // the guard must run its own first cycle.
             readiness_check(&config).expect("second readiness");
             assert!(!integrity_guard::take_startup_probe_note_for_test());
-        });
+        };
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("owned readiness runtime");
+        runtime.block_on(async { with_health_serving_env(&config, exercise) });
     }
 
     #[test]
@@ -38731,6 +38739,7 @@ first body
                 let (release_tx, release_rx) = std::sync::mpsc::channel();
                 let (result_tx, result_rx) = std::sync::mpsc::channel();
                 {
+                    let _caller = Cx::set_current(Some(cx.clone()));
                     let _restriction =
                         Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
                     schedule(Box::new(move |worker| {
@@ -38772,6 +38781,7 @@ first body
         assert!(fetch_atc_experience_health(&config.database_url).is_some());
         let no_pool = RuntimeBuilder::new()
             .worker_threads(1)
+            .blocking_threads(0, 0)
             .build()
             .expect("runtime without pool");
         assert!(no_pool.handle().blocking_handle().is_none());
