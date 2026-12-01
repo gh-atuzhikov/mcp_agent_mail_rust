@@ -7142,8 +7142,17 @@ fn handle_share(action: ShareCommand) -> CliResult<()> {
                 include_archive: args.include_archive,
                 include_search_index: args.include_search_index,
             };
-            let manifest = mcp_agent_mail_server::static_export::export_static_site(&config)
-                .map_err(|e| CliError::Other(format!("static export failed: {e}")))?;
+            // The synchronous export bridge can wait for scheduled DB work;
+            // retain separate runtime workers while the CLI thread waits.
+            let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
+                .worker_threads(2)
+                .build()
+                .map_err(|error| CliError::Other(format!("static export runtime: {error}")))?;
+            let manifest = runtime.block_on(async {
+                let cx = mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE)?;
+                mcp_agent_mail_server::static_export::export_static_site(&cx, &config)
+                    .map_err(|error| CliError::Other(format!("static export failed: {error}")))
+            })?;
             ftui_runtime::ftui_println!(
                 "Static export complete: {} files, {} bytes, hash: {}",
                 manifest.file_count,
