@@ -165,6 +165,12 @@ and prevent direct access to its backend. Remote plaintext sign-in is refused.
 Set `APP_ENVIRONMENT=production` for deployments behind TLS. Remote JWKS requires
 HTTPS and key retrieval refuses redirects; configure the final key URL. The
 development HTTP exception is limited to loopback JWKS endpoints.
+JWKS keys are fresh for one minute. Refresh failures or an in-progress refresh
+may reuse them only until five minutes after the last successful fetch; token
+validation does not renew that deadline. After that, authentication fails closed
+until a successful fetch. A browser cookie already issued remains bounded by its
+original JWT expiry, which can extend beyond the key-cache deadline by up to one
+hour.
 
 Plain HTTP loopback browser sessions trust other local listeners: cookies are
 not scoped by port, so another process serving the same hostname and `/mail`

@@ -93,6 +93,11 @@ never MCP. Sessions expire at 30 minutes idle, eight hours absolute or JWT expir
 whichever comes first. Logout and restart revoke sessions; configured authority
 changes invalidate them. Issuer-side JWKS key removal does not immediately revoke
 existing cookies: the original JWT expiry bounds their remaining life.
+The JWKS cache refreshes after one minute and permits stale keys for no more
+than five minutes total since the last successful fetch, including concurrent
+refreshes and outages. A newly signed JWT cannot extend cached-key trust. Cookies
+issued before that deadline can remain valid until their original JWT expiry,
+up to one hour later; restart revokes them immediately.
 
 Remote browser sign-in requires a loopback TLS proxy, an exact configured HTTPS
 origin and overwritten `X-Forwarded-Proto: https`. The proxy and its backend

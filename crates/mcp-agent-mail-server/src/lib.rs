@@ -10626,6 +10626,8 @@ fn runtime_output_mode(config: &mcp_agent_mail_core::Config) -> RuntimeOutputMod
 }
 
 const JWKS_CACHE_TTL: Duration = Duration::from_mins(1);
+// Absolute trust window since the last successful fetch, including outages.
+const JWKS_MAX_CACHE_AGE: Duration = Duration::from_mins(5);
 const JWKS_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 const JWKS_MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
@@ -14576,7 +14578,9 @@ document.getElementById('login').addEventListener('submit', async event => {
                 // serve the stale cached value instead of stampeding.
                 let guard = JwksRefreshGuard::try_acquire(&self.jwks_refreshing);
                 if guard.is_none() {
-                    return Ok(entry.jwks);
+                    return (entry.fetched_at.elapsed() < JWKS_MAX_CACHE_AGE)
+                        .then_some(entry.jwks)
+                        .ok_or(());
                 }
                 guard
             } else {
@@ -14608,20 +14612,19 @@ document.getElementById('login').addEventListener('submit', async event => {
         // also releases it if this future is dropped at the network await.
         drop(refresh_guard);
 
-        // GH#221 stale-on-error: a failed refresh must serve the stale cached
-        // key set (when one exists) rather than surfacing `Err`. Returning
-        // `Err` here both failed the caller AND — because the refresh lock was
-        // just released — let the next stale reader win the CAS and mount its
-        // own fetch, cascading refresh attempts against a slow/limited JWKS
-        // endpoint (the stampede the stale-while-revalidate path exists to
-        // prevent). A `force` refresh still reports failure honestly.
+        // Preserve brief-outage availability only within the absolute trust
+        // window. Failed refreshes and successful JWT verifications never reset
+        // fetched_at: an old signing key cannot mint fresh tokens indefinitely.
+        // A forced refresh always reports failure honestly.
         if result.is_err() && !force {
             let cached = self
                 .jwks_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            if let Some(entry) = cached {
+            if let Some(entry) =
+                cached.filter(|entry| entry.fetched_at.elapsed() < JWKS_MAX_CACHE_AGE)
+            {
                 return Ok(entry.jwks);
             }
         }
@@ -44719,13 +44722,13 @@ first body
 
             let rt = RuntimeBuilder::current_thread().build().expect("runtime");
 
-            // GH#221 stale-on-error: with a stale cached key set present, a
-            // failed refresh (bad JSON) serves the stale entry instead of
+            // Within the five-minute trust window, a failed refresh (bad JSON)
+            // serves the stale entry instead of
             // erroring — and must still release the lock (asserted below).
             let r = rt.block_on(state.fetch_jwks(&url, false));
             assert!(
                 r.is_ok(),
-                "failed refresh must serve the stale cached JWKS (GH#221)"
+                "brief refresh failure may serve JWKS within its trust window"
             );
 
             // The refreshing flag must be cleared.
@@ -44950,9 +44953,8 @@ first body
         });
     }
 
-    /// During a JWKS endpoint outage, stale keys continue to serve
-    /// requests (fail-open for availability).  But invalid tokens must
-    /// still be rejected — stale cache doesn't weaken authentication.
+    /// During a brief JWKS endpoint outage, cached keys inside the bounded
+    /// trust window still verify correct signatures and reject wrong keys.
     #[test]
     fn jwks_outage_stale_cache_preserves_auth_security() {
         use base64::Engine as _;
@@ -44983,9 +44985,12 @@ first body
 
         let rt = RuntimeBuilder::current_thread().build().expect("runtime");
 
-        // Stale-while-revalidate: should return cached JWKS despite outage.
+        // Brief stale-while-revalidate stays inside the five-minute bound.
         let result = rt.block_on(state.fetch_jwks("http://127.0.0.1:1/unreachable", false));
-        assert!(result.is_ok(), "stale cache should be served during outage");
+        assert!(
+            result.is_ok(),
+            "brief outage can use the bounded stale cache"
+        );
         let jwks = result.unwrap();
         assert!(
             jwks.find("kid-outage").is_some(),
@@ -45028,6 +45033,137 @@ first body
             decoded.is_err(),
             "invalid token must be rejected even with stale cache"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn jwks_outage_cannot_extend_key_trust_with_freshly_issued_tokens() {
+        use base64::Engine as _;
+
+        let secret = b"outage-security-regression-key-at-least-32-bytes";
+        let jwks: JwkSet = serde_json::from_value(serde_json::json!({
+            "keys": [{"kty":"oct", "alg":"HS256", "kid":"outage-key",
+                "k":base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret)}]
+        }))
+        .unwrap();
+        let requests = std::sync::atomic::AtomicUsize::new(0);
+        // R1: the actual HTTP client receives invalid JWKS over a real local
+        // socket. No TLS or remote-issuer availability claim is made here.
+        with_counted_delayed_jwks_server(b"not valid JWKS", 16, Duration::ZERO, &requests, |url| {
+            let state = build_state(mcp_agent_mail_core::Config {
+                http_jwt_enabled: true,
+                http_jwt_algorithms: vec!["HS256".into()],
+                http_jwt_jwks_url: Some(url.clone()),
+                http_jwt_issuer: Some("issuer".into()),
+                http_jwt_audience: Some("mailbox".into()),
+                ..Default::default()
+            });
+            seed_expired_cache(&state, &jwks);
+            let fetched_at = state
+                .jwks_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .fetched_at;
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            let issued = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000).unwrap();
+            let request = |iat| {
+                let mut claims = scoped_jwt_claims("outage-reader", "reader");
+                claims["iat"] = serde_json::json!(iat);
+                claims["exp"] = serde_json::json!(iat + 120);
+                let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
+                header.kid = Some("outage-key".into());
+                let token = jsonwebtoken::encode(
+                    &header,
+                    &claims,
+                    &jsonwebtoken::EncodingKey::from_secret(secret).expect("hmac key"),
+                )
+                .unwrap();
+                make_request(
+                    Http1Method::Get,
+                    "/mail",
+                    &[("Authorization", &format!("Bearer {token}"))],
+                )
+            };
+            let earlier = request(issued - 30);
+            for refreshing in [false, true] {
+                state.jwks_refreshing.store(refreshing, Ordering::Release);
+                assert!(
+                    runtime
+                        .block_on(state.decode_jwt_with_cx(
+                            &runtime.request_cx_with_budget(Budget::INFINITE),
+                            &earlier,
+                        ))
+                        .is_ok(),
+                    "a short outage retains bounded authentication"
+                );
+                assert_eq!(
+                    state
+                        .jwks_cache
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .fetched_at,
+                    fetched_at
+                );
+            }
+            state.jwks_refreshing.store(false, Ordering::Release);
+            assert!(
+                runtime.block_on(state.fetch_jwks(&url, true)).is_err(),
+                "forced refresh must never hide a failure behind cached keys"
+            );
+            assert_eq!(
+                state
+                    .jwks_cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .fetched_at,
+                fetched_at
+            );
+            state
+                .jwks_cache
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .fetched_at = Instant::now().checked_sub(JWKS_MAX_CACHE_AGE).unwrap();
+            let expired_at = state
+                .jwks_cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .fetched_at;
+            let renewed = request(issued);
+            for refreshing in [true, false] {
+                state.jwks_refreshing.store(refreshing, Ordering::Release);
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                assert!(
+                    runtime
+                        .block_on(state.decode_jwt_with_cx(&cx, &renewed))
+                        .is_err(),
+                    "fresh iat/exp cannot renew expired signing-key trust"
+                );
+                assert_eq!(
+                    state
+                        .jwks_cache
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .unwrap()
+                        .fetched_at,
+                    expired_at
+                );
+            }
+            assert!(
+                requests.load(Ordering::SeqCst) >= 3,
+                "real refresh failures were exercised"
+            );
+        });
     }
 
     // ── Transport compatibility lock assertions (br-3vwi.13.9) ───────────
