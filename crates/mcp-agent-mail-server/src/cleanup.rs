@@ -2050,7 +2050,7 @@ mod tests {
         std::fs::write(
             project.join("project.json"),
             serde_json::to_vec(&serde_json::json!({
-                "id": 1, "slug": "cleanup-recovery", "human_key": human_key,
+                "id": 1, "slug": "cleanup-recovery", "human_key": human_key, "created_at": 1,
             }))
             .unwrap(),
         )
@@ -2085,10 +2085,21 @@ mod tests {
             )],
         )
         .unwrap();
-        conn.execute_raw(
+        let inception = mcp_agent_mail_db::iso_to_micros("2026-10-28T00:00:00Z").unwrap();
+        let activity = mcp_agent_mail_db::iso_to_micros("2026-10-28T00:00:01Z").unwrap();
+        conn.execute_sync(
             "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
-             (1,1,'Alice','coder','test',1,1),(2,1,'Bob','coder','test',1,1); \
-             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             (1,1,'Alice','coder','test',?,?),(2,1,'Bob','coder','test',?,?)",
+            &[
+                mcp_agent_mail_db::sqlmodel::Value::BigInt(inception),
+                mcp_agent_mail_db::sqlmodel::Value::BigInt(activity),
+                mcp_agent_mail_db::sqlmodel::Value::BigInt(inception),
+                mcp_agent_mail_db::sqlmodel::Value::BigInt(activity),
+            ],
+        )
+        .unwrap();
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
              VALUES(1,1,1,'First','first body',1793188800000000); \
              INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to')",
         )
