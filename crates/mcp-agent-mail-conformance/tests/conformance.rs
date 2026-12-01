@@ -1886,7 +1886,8 @@ fn run_fixtures_against_rust_server_router() {
         "projects/abs-path-backend/agents/BlueLake/profile.json",
         "projects/abs-path-backend/agents/GreenCastle/profile.json",
         "projects/abs-path-backend/agents/OrangeFox/profile.json",
-    ];
+    ]
+    .map(|path| resolve_tokens_in_string(path, &env.tokens));
     for profile_rel in &expected_profiles {
         assert!(
             files.iter().any(|f| f == profile_rel),
@@ -2236,10 +2237,11 @@ fn run_fixtures_against_rust_server_router() {
     );
 
     // --- Paired SHA1 + stable-id files: SHA1 file reflects the latest reservation ---
-    let res_dir_prefix = "projects/abs-path-backend/file_reservations/";
+    let res_dir_prefix =
+        resolve_tokens_in_string("projects/abs-path-backend/file_reservations/", &env.tokens);
     let res_in_dir: Vec<&str> = reservation_files
         .iter()
-        .filter(|f| f.starts_with(res_dir_prefix))
+        .filter(|f| f.starts_with(&res_dir_prefix))
         .map(|f| f.as_str())
         .collect();
     let id_files_in_dir: Vec<&str> = res_in_dir
