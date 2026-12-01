@@ -8,7 +8,9 @@
 use std::collections::HashSet;
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use mcp_agent_mail_db::sqlmodel_core::{Row, Value as SqlValue};
 use mcp_agent_mail_db::{DbConn, DbPool};
 use serde::Deserialize;
@@ -96,7 +98,7 @@ pub(super) fn with_source_connection<T>(
     pool: &DbPool,
     read: impl FnOnce(&DbConn) -> Result<T, ReconcileFailure>,
 ) -> Result<T, ReconcileFailure> {
-    let conn = match block_on(pool.acquire(cx)) {
+    let conn = match poll_on_cx(cx, pool.acquire(cx)) {
         Outcome::Ok(conn) => conn,
         Outcome::Err(error) => return Err(ReconcileFailure::source_unavailable(error)),
         Outcome::Cancelled(_) => {

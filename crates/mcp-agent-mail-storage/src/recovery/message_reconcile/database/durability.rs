@@ -17,7 +17,9 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
 use serde_json::Value;
@@ -476,7 +478,7 @@ fn check_source(cx: &Cx, pool: &DbPool, config: &Config, ticket: &Ticket) -> Res
     if Scope::capture(config).as_ref() != Some(&ticket.witness.scope) {
         return Err("failed-message source identity changed; operator review required".into());
     }
-    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
     let rows = conn
         .query_sync("PRAGMA query_only", &[])
         .map_err(source_error)?;

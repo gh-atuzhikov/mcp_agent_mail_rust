@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use git2::{ObjectType, Oid, Repository};
 use mcp_agent_mail_core::{Config, reservation_artifact::reservation_artifact_filename};
 use mcp_agent_mail_db::{DbConn, DbError, DbPool, FileReservationRow, corruption_circuit_breaker};
@@ -270,7 +272,7 @@ fn read_discovery<T>(
     pool: &DbPool,
     read: impl FnOnce(&DbConn) -> Result<T, ReleaseFailure>,
 ) -> Result<T, String> {
-    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&conn)))
         .unwrap_or_else(|_| {
             Err(ReleaseFailure::source_unavailable(
@@ -360,7 +362,8 @@ fn select_ids(
 }
 
 fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<Option<ReleaseSource>, ReleaseFailure> {
-    let conn = outcome(block_on(pool.acquire(cx))).map_err(ReleaseFailure::source_unavailable)?;
+    let conn =
+        outcome(poll_on_cx(cx, pool.acquire(cx))).map_err(ReleaseFailure::source_unavailable)?;
     let result = read_source_connection(&conn, id);
     if result.as_ref().is_err_and(|error| error.transient) {
         // Retrying on the maintenance pool's single failed reader can pin a
@@ -1018,7 +1021,7 @@ fn publish_release(
     let checkout = pool.acquire(cx);
     #[cfg(test)]
     let checkout = tests::observe_checkout_pending(checkout);
-    let conn = outcome(block_on(checkout)).map_err(ReleaseFailure::source_unavailable)?;
+    let conn = outcome(poll_on_cx(cx, checkout)).map_err(ReleaseFailure::source_unavailable)?;
     let mut conn = Some(conn);
     // Keep typed admission failures until the scheduler has distinguished
     // retryable contention from conflicting source/archive evidence.
@@ -1238,7 +1241,7 @@ pub fn reconcile_released_reservation(
         return Err("reservation reconciliation refused: corruption breaker open".into());
     }
     {
-        let conn = outcome(block_on(pool.acquire(cx)))?;
+        let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
         let mode = conn
             .query_sync("PRAGMA query_only", &[])
             .map_err(source_error)?;

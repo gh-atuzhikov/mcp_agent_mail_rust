@@ -13,7 +13,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use fs2::FileExt;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
@@ -107,7 +109,7 @@ impl Binding {
     // and query-only validation. Both file replacement and in-place logical
     // generation changes invalidate the hints; ordinary writes do not.
     fn capture(cx: &Cx, pool: &DbPool, config: &Config) -> Result<Self, String> {
-        let conn = outcome(block_on(pool.acquire(cx)))?;
+        let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
         let rows = conn
             .query_sync(
                 "SELECT generation_id FROM db_identity WHERE singleton = 0",

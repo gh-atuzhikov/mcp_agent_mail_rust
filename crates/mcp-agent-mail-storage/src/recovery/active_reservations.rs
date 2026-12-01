@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use git2::{ObjectType, Oid, Repository};
 use mcp_agent_mail_core::{Config, reservation_artifact::reservation_artifact_filename};
 use mcp_agent_mail_db::{DbConn, DbError, DbPool, corruption_circuit_breaker};
@@ -337,7 +339,7 @@ fn validate_source(cx: &Cx, pool: &DbPool, config: &Config) -> Result<(), String
     {
         return Err("active reservation repair refuses a foreign source or archive root".into());
     }
-    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
     let rows = conn
         .query_sync("PRAGMA query_only", &[])
         .map_err(source_error)?;
@@ -348,7 +350,7 @@ fn validate_source(cx: &Cx, pool: &DbPool, config: &Config) -> Result<(), String
 }
 
 fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<Option<Source>, RepairFailure> {
-    let conn = outcome(block_on(pool.acquire(cx))).map_err(|detail| RepairFailure {
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx))).map_err(|detail| RepairFailure {
         detail,
         transient: true,
     })?;
@@ -536,7 +538,7 @@ fn repair_one(
     let checkout = pool.acquire(cx);
     #[cfg(test)]
     let checkout = tests::observe_checkout_pending(checkout);
-    let conn = outcome(block_on(checkout)).map_err(|detail| RepairFailure {
+    let conn = outcome(poll_on_cx(cx, checkout)).map_err(|detail| RepairFailure {
         detail,
         transient: true,
     })?;
@@ -785,7 +787,7 @@ fn select_ids(
             ..Default::default()
         };
     }
-    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
     let (after, ceiling) = if let Some(ceiling) = cursor.ceiling {
         (cursor.after, ceiling)
     } else {

@@ -13,7 +13,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use fs2::FileExt;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
@@ -108,7 +110,7 @@ impl Binding {
     // an in-place recovery that retained the database's physical file identity.
     fn capture(cx: &Cx, pool: &DbPool, config: &Config, stop: &AtomicBool) -> Result<Self, String> {
         checkpoint(cx, stop).map_err(|error| error.to_string())?;
-        let conn = outcome(block_on(pool.acquire(cx)))?;
+        let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
         checkpoint(cx, stop).map_err(|error| error.to_string())?;
         let mode = conn
             .query_sync("PRAGMA query_only", &[])

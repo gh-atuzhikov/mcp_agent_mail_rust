@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use git2::{ErrorCode, ObjectType, Oid, Repository, Tree};
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbConn, DbError, DbPool, corruption_circuit_breaker};
@@ -201,7 +203,7 @@ fn select_ids(
         };
     }
     durability::seed_retries(config, cursor);
-    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
     // Discovery gates both the roster and retries. Quarantine a failed reader
     // without catching publication or replacing the retry queue's lifetime lock.
     // Its scan hints remain local until every query and decode has succeeded.
@@ -284,7 +286,7 @@ fn timestamp(value: i64) -> Result<String, String> {
 }
 
 fn read_source(cx: &Cx, pool: &DbPool, id: i64) -> Result<AgentSource, Failure> {
-    let conn = outcome(block_on(pool.acquire(cx))).map_err(Failure::transient)?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx))).map_err(Failure::transient)?;
     let result = read_source_connection(&conn, id);
     if result.as_ref().is_err_and(|error| error.transient) {
         // A failed pager must not be returned to the worker's single idle
@@ -609,7 +611,7 @@ fn reconcile_agent(
     let checkout = pool.acquire(cx);
     #[cfg(test)]
     let checkout = tests::observe_checkout_pending(checkout);
-    let conn = outcome(block_on(checkout)).map_err(Failure::transient)?;
+    let conn = outcome(poll_on_cx(cx, checkout)).map_err(Failure::transient)?;
     // A complete observation is revalidated after checkout, including any wait.
     // It never authorizes publication: a failed observation is dropped before
     // the guarded path rereads both source and archive below.

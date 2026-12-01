@@ -9,7 +9,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use asupersync::Cx;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
 
@@ -49,7 +51,7 @@ fn ready(cx: &Cx, stop: &AtomicBool) -> Result<(), String> {
 /// Every read is from the configured writable serving pool. The bounded
 /// generation projection detects an in-place restore as well as file swaps.
 fn read_current(cx: &Cx, pool: &DbPool, id: i64) -> Result<(AgentSource, String), String> {
-    let conn = outcome(block_on(pool.acquire(cx)))?;
+    let conn = outcome(poll_on_cx(cx, pool.acquire(cx)))?;
     let read = || -> Result<(AgentSource, String), Failure> {
         let mode = conn
             .query_sync("PRAGMA query_only", &[])
