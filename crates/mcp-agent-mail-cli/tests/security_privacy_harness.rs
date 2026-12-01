@@ -91,7 +91,8 @@ fn run_stdio_session(db_path: &Path, requests: &[Value]) -> SessionRun {
     // attempts already ran ... retry the suggested calls"). Matching the
     // self-described retry instruction keeps this aligned with the product's
     // error contract instead of chasing individual phrasings.
-    let mut run = run_stdio_session_once(db_path, requests);
+    let mut requests = requests.to_vec();
+    let mut run = run_stdio_session_once(db_path, &requests);
     for _ in 0..3 {
         let transient = run.responses.iter().any(|resp| {
             let text = response_text(resp);
@@ -102,8 +103,31 @@ fn run_stdio_session(db_path: &Path, requests: &[Value]) -> SessionRun {
         if !transient {
             break;
         }
+        // A completed registration rotates its credential even when another
+        // request in this session fails transiently. Retain only real replies.
+        for request in &mut requests {
+            if request["params"]["name"] != "register_agent" {
+                continue;
+            }
+            let Some(id) = request["id"].as_i64() else {
+                continue;
+            };
+            let Some(response) = response_by_id(&run.responses, id) else {
+                continue;
+            };
+            if response_is_error(response) {
+                continue;
+            }
+            let registration = parse_text_json(response);
+            if let Some(token) = registration["registration_token"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+            {
+                request["params"]["arguments"]["registration_token"] = json!(token);
+            }
+        }
         thread::sleep(Duration::from_secs(2));
-        run = run_stdio_session_once(db_path, requests);
+        run = run_stdio_session_once(db_path, &requests);
     }
     run
 }
@@ -379,11 +403,11 @@ fn native_security_privacy_gate() {
     // This harness tests privacy and persistence across subprocess sessions.
     // Reconnect each fixture owner using the real credential returned by its
     // registration, rather than treating a reused name as ownership proof.
-    let owners: Vec<_> = [12, 13, 14, 15]
+    let mut owners: Vec<_> = [12, 13, 14, 15]
         .into_iter()
         .map(|id| parse_text_json(assert_tool_ok(&setup.responses, id, "owner proof")))
         .collect();
-    let run_stdio_session = |db_path: &Path, requests: &[Value]| {
+    let mut run_stdio_session = |db_path: &Path, requests: &[Value]| {
         let mut authenticated = Vec::with_capacity(requests.len() + owners.len());
         for (index, owner) in owners.iter().enumerate() {
             let name = owner["name"].as_str().expect("registered name");
@@ -396,17 +420,26 @@ fn native_security_privacy_gate() {
                 10_000 + i64::try_from(index).unwrap(),
                 "register_agent",
                 json!({"project_key": project, "program": "test", "model": "test",
-                       "name": name, "registration_token": owner["registration_token"]}),
+                       "name": name, "registration_token": owner["registration_token"],
+                       "return_registration_token": true}),
             ));
         }
         authenticated.extend_from_slice(requests);
         let run = run_stdio_session(db_path, &authenticated);
-        for index in 0..owners.len() {
-            assert_tool_ok(
+        for (index, owner) in owners.iter_mut().enumerate() {
+            let response = assert_tool_ok(
                 &run.responses,
                 10_000 + i64::try_from(index).unwrap(),
                 "reconnect owner",
             );
+            let registration = parse_text_json(response);
+            assert!(
+                registration["registration_token"]
+                    .as_str()
+                    .is_some_and(|token| !token.is_empty()),
+                "reconnection must retain its current registration credential"
+            );
+            *owner = registration;
         }
         run
     };

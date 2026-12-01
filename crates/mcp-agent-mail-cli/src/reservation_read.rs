@@ -230,6 +230,12 @@ impl ServerResourceSession {
             .call_tool_response(tool, arguments, timeout_seconds)
             .await?;
         if response.get("error").is_some() {
+            if tool == "health_check" {
+                let code = response["error"]["code"].as_i64().unwrap_or(-32603);
+                return Err(CliError::Other(format!(
+                    "server health check rejected (JSON-RPC error {code}); no health data accepted"
+                )));
+            }
             return Err(self.tool_rejection(&response));
         }
         Self::tool_payload(&response)

@@ -9738,7 +9738,7 @@ fn persist_sender_identity_token(
     }
     write_sender_identity_token_record(config, project_key, agent_name, sender_token)
         .map_err(|error| CliError::Other(format!(
-            "Agent registration completed, but its sender credential could not be saved privately: {error}. Fix the identity-state path and re-register. The credential was not printed."
+            "Agent registration completed, but its sender credential could not be saved privately: {error}. Repair the identity-state path and restore an already retained credential or request trusted operator recovery. Retrying with only the agent name cannot recover ownership. The credential was not printed."
         )))
 }
 
@@ -43273,7 +43273,7 @@ async fn handle_agent_token_change(
                 .and_then(serde_json::Value::as_str)
                 .filter(|token| !token.is_empty())
                 .ok_or_else(|| CliError::Other(
-                    "Token rotation completed, but the response omitted the replacement credential. Re-register the agent to recover; no token was printed.".into()
+                    "Token rotation completed, but the response omitted the replacement credential. Request trusted operator recovery; retrying with only the agent name cannot recover ownership. No token was printed.".into()
                 ))?;
             (replacement, "rotated", show_token)
         }
@@ -43281,7 +43281,7 @@ async fn handle_agent_token_change(
     };
     write_sender_identity_token_record(config, project_key, &canonical_name, replacement)
         .map_err(|error| CliError::Other(format!(
-            "The sender token was {status}, but private identity state could not be updated: {error}. The previous token no longer authorizes requests. Fix the identity-state path and re-register if a new token is needed. No token was printed."
+            "The sender token was {status}, but private identity state could not be updated: {error}. The previous token no longer authorizes requests. Repair the identity-state path and request trusted operator recovery if a new credential is needed. Retrying with only the agent name cannot recover ownership. No token was printed."
         )))?;
     if !show_token && let Some(fields) = payload.as_object_mut() {
         fields.remove("registration_token");
