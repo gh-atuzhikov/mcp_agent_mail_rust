@@ -81,7 +81,13 @@ motivated the source fix and require rerunning on NTFS. Filesystem batch-p95
 gates failed on tmpfs, XFS and both ext4 modes; Btrfs passed. No matched baseline
 establishes attribution. APFS stopped during compilation without a verdict.
 These results remain visible and do not establish durability/performance
-closure or Windows ACL isolation.
+closure or Windows ACL isolation. The follow-up run `46605717436` at `6aeac38e`
+passed all 193 selected Windows tests and all 192 selected Linux tests. Windows
+covered real file identity, checkpoint prefixes, message/agent reconciliation,
+active pointers and terminal checkpoints. Btrfs and ext4 ordered passed their
+batch-p95 gates; tmpfs, XFS and ext4 journal failed, and APFS was cancelled
+without a verdict. This qualifies the selected checkpoint paths at that source
+revision, not the full application or later changes.
 
 The follow-up live CLI client uses the actual caller context and native HTTP
 codec with one overall deadline, no redirect/cookie/replay policy, validated
@@ -136,6 +142,16 @@ write: its DB-first receipt commit must report publication failure and leave
 the recovery revision unsealed. No recovery error is suppressed. Cookie-era
 navigation and deny-by-default CORS assertions replace obsolete token-carrier
 and wildcard expectations; no browser engine execution is claimed.
+
+The product-search budget fixture previously requested zero native cost while
+expecting successful SQL. The corrected negative phase retains zero cost and
+requires exact cost-budget cancellation before acquisition, with every actual
+pool connection held and unchanged primary/WAL bytes. The positive phase uses
+25 fresh owned contexts at the existing critical-tier ceiling of 120, requiring
+positive remaining cost after each successful search. Corpus, page/facet
+assertions and the one-second p95 gate are unchanged. This admits successful
+bounded critical requests and rejects exhausted requests; it is an oracle
+correction, not a performance win. Its native execution remains pending.
 
 Legacy optional console/TUI, archive and API-parity shell adapters still contain
 startup fixtures that the hardened server rejects. Their non-strict adapter
