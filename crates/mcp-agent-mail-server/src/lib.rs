@@ -32049,9 +32049,13 @@ first body
                     .unwrap()
                     .to_string();
                 assert_ne!(macro_token, first_token);
-                let (failed, stale) = tool("macro_start_session", macro_args, 24, None);
+                let (failed, rejected_credential) =
+                    tool("macro_start_session", macro_args, 24, None);
                 assert!(failed, "the rotated credential cannot reclaim ownership");
-                assert_eq!(stale["error"]["type"], "AUTHENTICATION_REQUIRED");
+                assert_eq!(
+                    rejected_credential["error"]["type"],
+                    "AUTHENTICATION_REQUIRED"
+                );
                 let (failed, unbound) = tool(
                     "file_reservation_paths",
                     serde_json::json!({
