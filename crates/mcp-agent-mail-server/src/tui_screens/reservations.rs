@@ -3093,6 +3093,7 @@ fn render_kv_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastmcp_core::block_on;
     use ftui_harness::buffer_to_text;
     use mcp_agent_mail_core::Config;
 

@@ -1953,6 +1953,7 @@ fn render_kv_lines(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastmcp_core::block_on;
     use mcp_agent_mail_core::Config;
 
     fn test_state() -> std::sync::Arc<TuiSharedState> {

@@ -22,6 +22,7 @@ pub mod threads;
 pub mod timeline;
 pub mod tool_metrics;
 
+#[cfg(test)]
 use asupersync::Cx;
 use fastmcp::prelude::McpContext;
 #[cfg(test)]

@@ -4648,6 +4648,7 @@ fn fit_panel_title(title: &str, panel_width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastmcp_core::block_on;
     use ftui_harness::buffer_to_text;
 
     fn write_archive_message(
