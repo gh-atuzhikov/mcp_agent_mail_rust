@@ -554,10 +554,19 @@ admissions.close()
         tree = repo.git("write-tree")
         tip = repo.git("commit-tree", tree, "-p", repo.base, "-m", "opaque path")
         repo.git("update-ref", "HEAD", tip)
+        committed = subprocess.run(
+            ["git", "ls-tree", "-z", tip], cwd=repo.repo, env=repo.env,
+            capture_output=True, timeout=20,
+        )
+        self.assertEqual(committed.returncode, 0, committed.stderr)
+        self.assertIn(b"\t\xff\0", committed.stdout)
+        index = repo.repo / ".git" / "index"
+        index_before = index.read_bytes()
         repo.install("post-commit")
         self.assertIn("commit remains unadmitted", repo.guard("post-commit").stderr)
         self.assertEqual(repo.records(), [])
         self.assertEqual(repo.git("rev-parse", "HEAD"), tip)
+        self.assertEqual(index.read_bytes(), index_before)
 
 
 if __name__ == "__main__":
