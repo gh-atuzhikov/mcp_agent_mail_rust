@@ -4185,6 +4185,7 @@ fn guard_is_installed(repo_path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::project_key as approved_project;
     use asupersync::runtime::RuntimeBuilder;
     use asupersync::{Cx, Outcome};
     use fastmcp::McpContext;
@@ -4242,7 +4243,7 @@ mod tests {
         }
     }
 
-    fn while_reservation_recovery_blocks_writers<F, Fut, T>(f: F) -> T
+    fn while_reservation_recovery_blocks_writers<F, Fut, T>(ctx: &McpContext, f: F) -> T
     where
         F: FnOnce(McpContext) -> Fut + Send,
         Fut: std::future::Future<Output = T>,
@@ -4255,13 +4256,15 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
+        let state = ctx.session_state().expect("retained actor session").clone();
         let owner = try_acquire_promotion_barrier_if_idle().expect("hold real recovery promotion");
         std::thread::scope(|scope| {
             let (done_tx, done_rx) = mpsc::channel();
             // Promotion ownership is reentrant on its own thread. A separate
             // runtime thread proves the tool does not borrow that authority.
             let reader = scope.spawn(move || {
-                let result = run_async(|cx| async move { f(McpContext::new(cx, 2)).await });
+                let result =
+                    run_async(|cx| async move { f(McpContext::with_state(cx, 2, state)).await });
                 assert!(
                     done_tx.send(result).is_ok(),
                     "return reservation retry result"
@@ -4312,6 +4315,10 @@ mod tests {
             .as_micros();
         let time_component = u64::try_from(micros).unwrap_or(u64::MAX);
         time_component.wrapping_add(RESERVATION_TEST_COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    fn unique_project(label: &str) -> String {
+        approved_project(&format!("{label}-{}", unique_suffix()))
     }
 
     // --- F5 (br-bvq1x.6.5): acquire failure classification + fail-closed context ---
@@ -4530,6 +4537,35 @@ mod tests {
         }
     }
 
+    async fn register_actor(
+        ctx: &McpContext,
+        pool: &DbPool,
+        project: &ProjectRow,
+        name: &str,
+    ) -> AgentRow {
+        crate::register_agent(
+            ctx,
+            project.human_key.clone(),
+            "codex-cli".to_string(),
+            "gpt-5".to_string(),
+            Some(name.to_string()),
+            Some("reservation test".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .await
+        .expect("establish the acting identity through real registration");
+        queries::get_agent(ctx.cx(), pool, project.id.expect("project id"), name)
+            .await
+            .into_result()
+            .expect("canonical registered actor")
+    }
+
     async fn create_test_reservation(
         cx: &Cx,
         pool: &DbPool,
@@ -4585,11 +4621,11 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-fence-{}", unique_suffix());
+                let project_key = unique_project("reservation-fence");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let agent = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let agent = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let fence = HeldReservationArchiveFence::acquire();
                 let failure = file_reservation_paths(
                     &ctx,
@@ -4670,18 +4706,20 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-unpublished-race-{}", unique_suffix());
+                let project_key = unique_project("reservation-unpublished-race");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let agent = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let agent = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let observed = std::sync::Arc::new(Mutex::new(None));
                 let winner_observed = observed.clone();
                 let winner_project = project_key.clone();
                 let winner_agent = agent.name.clone();
                 let winner_cx = cx.clone();
+                let winner_state = ctx.session_state().expect("actor session state").clone();
                 AFTER_RESERVATION_PRECHECK.with_borrow_mut(|hook| {
                     *hook = Some(Box::pin(async move {
-                        let request_context = McpContext::new(winner_cx, 2);
+                        let request_context = McpContext::with_state(winner_cx, 2, winner_state);
                         let pressure = ReservationDiskPressure::critical();
                         let winner_error = file_reservation_paths(
                             &request_context,
@@ -4702,7 +4740,6 @@ mod tests {
                         *winner_observed.lock().expect("record winner") = Some(payload);
                     }));
                 });
-                let ctx = McpContext::new(cx.clone(), 1);
                 let loser_error = file_reservation_paths(
                     &ctx,
                     project_key.clone(),
@@ -4845,12 +4882,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-renew-publication-{}", unique_suffix());
+                let project_key = unique_project("reservation-renew-publication");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let agent = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let peer = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let agent = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                let peer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let first = keyed_reservation_response(
                     &ctx,
                     &project_key,
@@ -4990,18 +5027,18 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-key-race-{}", unique_suffix());
+                let project_key = unique_project("reservation-key-race");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let caller = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let peer = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let caller = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                let peer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 grant_peer_after_precheck(
                     &cx,
                     project_id,
                     peer.id.expect("peer id"),
                     "src/raced.rs",
                 );
-                let ctx = McpContext::new(cx.clone(), 1);
                 let paths = ["src/raced.rs"];
                 let first = keyed_reservation_response(
                     &ctx,
@@ -5077,11 +5114,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-key-winner-{}", unique_suffix());
+                let project_key = unique_project("reservation-key-winner");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let caller = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let peer = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let caller = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                let peer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 grant_peer_after_precheck(
                     &cx,
                     project_id,
@@ -5094,9 +5132,10 @@ mod tests {
                 let winner_project = project_key.clone();
                 let winner_name = caller.name.clone();
                 let winner_cx = cx.clone();
+                let winner_state = ctx.session_state().expect("actor session state").clone();
                 AFTER_RESERVATION_CONFLICT.with_borrow_mut(|hook| {
                     *hook = Some(Box::pin(async move {
-                        let request_context = McpContext::new(winner_cx, 2);
+                        let request_context = McpContext::with_state(winner_cx, 2, winner_state);
                         release_file_reservations(
                             &request_context,
                             winner_project.clone(),
@@ -5127,7 +5166,6 @@ mod tests {
                     }));
                 });
 
-                let ctx = McpContext::new(cx.clone(), 1);
                 let result = file_reservation_paths(
                     &ctx,
                     project_key,
@@ -5194,12 +5232,12 @@ mod tests {
                 // Keep the initialized mailbox alive without retaining write
                 // admission while the separate recovery owner closes it.
                 drop(writer);
-                let project_key = format!("/tmp/reservation-key-released-{}", unique_suffix());
+                let project_key = unique_project("reservation-key-released");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let original = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let peer = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let original = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                let peer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let paths = ["src/lib.rs", "src/main.rs"];
                 let first = keyed_reservation_response(
                     &ctx,
@@ -5239,7 +5277,7 @@ mod tests {
                 let retry_project = &project_key;
                 let retry_agent = &original.name;
                 let normalized_retry =
-                    while_reservation_recovery_blocks_writers(|retry_ctx| async move {
+                    while_reservation_recovery_blocks_writers(&ctx, |retry_ctx| async move {
                         keyed_reservation_response(
                             &retry_ctx,
                             retry_project,
@@ -5292,7 +5330,7 @@ mod tests {
                 let retry_project = &project_key;
                 let retry_agent = &original.name;
                 let (replay, changed) =
-                    while_reservation_recovery_blocks_writers(|retry_ctx| async move {
+                    while_reservation_recovery_blocks_writers(&ctx, |retry_ctx| async move {
                         let replay = keyed_reservation_response(
                             &retry_ctx,
                             retry_project,
@@ -5367,11 +5405,11 @@ mod tests {
                 let writer = get_db_pool().expect("db pool");
                 let pool = (*writer).clone();
                 drop(writer);
-                let project_key = format!("/tmp/reservation-replay-coverage-{}", unique_suffix());
+                let project_key = unique_project("reservation-replay-coverage");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let agent = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let agent = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let first = keyed_reservation_response(
                     &ctx,
                     &project_key,
@@ -5400,7 +5438,7 @@ mod tests {
 
                 let retry_project = &project_key;
                 let retry_agent = &agent.name;
-                let error = while_reservation_recovery_blocks_writers(|retry_ctx| async move {
+                let retry = |retry_ctx: McpContext| async move {
                     let read_pool = crate::idempotency::replay_read_pool(&retry_ctx)
                         .await
                         .expect("read existing receipts")
@@ -5438,7 +5476,8 @@ mod tests {
                     )
                     .await
                     .expect_err("an old receipt cannot certify missing current coverage")
-                });
+                };
+                let error = while_reservation_recovery_blocks_writers(&ctx, retry);
                 let failure = archive_failure_data(error);
                 assert_eq!(failure["cause"], "archive_coverage_unconfirmed");
                 assert_eq!(failure["idempotent_replay"], true);
@@ -5483,12 +5522,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-key-partial-{}", unique_suffix());
+                let project_key = unique_project("reservation-key-partial");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let caller = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let peer = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let caller = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                let peer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 keyed_reservation_response(&ctx, &project_key, &peer.name, &["src/held.rs"], None)
                     .await;
                 let paths = ["src/held.rs", "src/free.rs"];
@@ -5545,12 +5584,11 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-key-empty-{}", unique_suffix());
+                let project_key = unique_project("reservation-key-empty");
                 let project = ensure_project(&cx, &pool, &project_key).await;
-                let project_id = project.id.expect("project id");
-                let caller = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let peer = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let caller = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                let peer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let paths = ["src/a", "src/b"];
                 keyed_reservation_response(&ctx, &project_key, &peer.name, &paths, None).await;
                 let first = keyed_reservation_response(
@@ -5624,12 +5662,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/reservation-reacquire-mode-{}", unique_suffix());
+                let project_key = unique_project("reservation-reacquire-mode");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let caller = register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let peer = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let caller = register_actor(&ctx, &pool, &project, "GreenCastle").await;
+                let peer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let reservation_dir = Config::get()
                     .storage_root
                     .join("projects")
@@ -5708,7 +5746,7 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/conflict-check-golden-{}", unique_suffix());
+                let project_key = unique_project("conflict-check-golden");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
                 let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
@@ -5880,7 +5918,7 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/conflict-check-spoof-{}", unique_suffix());
+                let project_key = unique_project("conflict-check-spoof");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
                 let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
@@ -5931,7 +5969,7 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/conflict-check-fresh-{}", unique_suffix());
+                let project_key = unique_project("conflict-check-fresh");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
                 let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
@@ -6026,7 +6064,7 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/conflict-check-invalid-{}", unique_suffix());
+                let project_key = unique_project("conflict-check-invalid");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
                 let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
@@ -7049,12 +7087,12 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/f1-reconcile-{}", unique_suffix());
+                let project_key = unique_project("f1-reconcile");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
-                let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let holder = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let holder_id = holder.id.unwrap_or(0);
-                let ctx = McpContext::new(cx.clone(), 1);
 
                 // Reserve src/** through the real tool so the DB row + archive
                 // artifact are both written, then flush so the artifact lands.
@@ -7148,12 +7186,12 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/released-heal-{}", unique_suffix());
+                let project_key = unique_project("released-heal");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
-                let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let holder = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let holder_id = holder.id.unwrap_or(0);
-                let ctx = McpContext::new(cx.clone(), 1);
 
                 // Reserve, capturing the ACTIVE artifact the release should
                 // later replace.
@@ -7264,11 +7302,10 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/f3-double-release-{}", unique_suffix());
+                let project_key = unique_project("f3-double-release");
                 let project = ensure_project(&cx, &pool, &project_key).await;
-                let project_id = project.id.unwrap_or(0);
-                register_agent(&cx, &pool, project_id, "GreenCastle").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                register_actor(&ctx, &pool, &project, "GreenCastle").await;
 
                 file_reservation_paths(
                     &ctx,
@@ -7329,12 +7366,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/br-3f3vv-{}", unique_suffix());
+                let project_key = unique_project("br-3f3vv");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let agent = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let agent = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let agent_id = agent.id.expect("agent id");
-                let ctx = McpContext::new(cx.clone(), 1);
                 let paths = vec!["src/lib.rs".to_string(), "src/main.rs".to_string()];
 
                 let mut first_ids = None;
@@ -7493,13 +7530,13 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/f3-release-reconcile-{}", unique_suffix());
+                let project_key = unique_project("f3-release-reconcile");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
-                let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let holder = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let holder_id = holder.id.unwrap_or(0);
-                register_agent(&cx, &pool, project_id, "BlueLake").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                register_actor(&ctx, &pool, &project, "BlueLake").await;
 
                 file_reservation_paths(
                     &ctx,
@@ -7585,14 +7622,14 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/f3-replay-revalidate-{}", unique_suffix());
+                let project_key = unique_project("f3-replay-revalidate");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
-                let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let holder = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let holder_id = holder.id.unwrap_or(0);
-                let reacquirer = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let reacquirer = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let reacquirer_id = reacquirer.id.unwrap_or(0);
-                let ctx = McpContext::new(cx.clone(), 1);
 
                 file_reservation_paths(
                     &ctx,
@@ -7680,13 +7717,12 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key =
-                    format!("/tmp/release-replay-cutoff-{filter}-{}", unique_suffix());
+                let project_key = unique_project(&format!("release-replay-cutoff-{filter}"));
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
-                let holder = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let holder = register_actor(&ctx, &pool, &project, "GreenCastle").await;
                 let holder_id = holder.id.expect("holder id");
-                let ctx = McpContext::new(cx.clone(), 1);
                 let original = keyed_reservation_response(
                     &ctx,
                     &project_key,
@@ -7894,12 +7930,13 @@ mod tests {
                 run_async(|cx| async move {
                     let config = Config::get();
                     let pool = get_db_pool().expect("mailbox pool");
-                    let project_key = format!("/tmp/release-revival-{revived}-{}", unique_suffix());
+                    let project_key = unique_project(&format!("release-revival-{revived}"));
                     let project = ensure_project(&cx, &pool, &project_key).await;
                     let project_id = project.id.unwrap();
-                    let holder = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                    let trigger = register_agent(&cx, &pool, project_id, "GreenStone").await;
-                    let ctx = McpContext::new(cx.clone(), 1);
+                    let ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    let holder = register_actor(&ctx, &pool, &project, "BlueLake").await;
+                    let trigger = register_actor(&ctx, &pool, &project, "GreenStone").await;
                     let granted = keyed_reservation_response(
                         &ctx,
                         &project_key,
@@ -8948,7 +8985,9 @@ mod tests {
                 run_async(|cx| async move {
                     let config = Config::get();
                     let pool = get_db_pool().expect("real mailbox pool");
-                    let project = ensure_project(&cx, &pool, "/tmp/release-retry-exhaustion").await;
+                    let project =
+                        ensure_project(&cx, &pool, &approved_project("release-retry-exhaustion"))
+                            .await;
                     let project_id = project.id.unwrap();
                     let holder = register_agent(&cx, &pool, project_id, "BlueLake").await;
                     let peer = register_agent(&cx, &pool, project_id, "GreenStone").await;
@@ -9430,8 +9469,12 @@ mod tests {
                     })
                     .expect("independent live mailbox");
                     run_async(|cx| async move {
-                        let project =
-                            ensure_project(&cx, &pool, "/tmp/release-identity-outage").await;
+                        let project = ensure_project(
+                            &cx,
+                            &pool,
+                            &approved_project("release-identity-outage"),
+                        )
+                        .await;
                         let project_id = project.id.unwrap();
                         let alice = register_agent(&cx, &pool, project_id, "BlueLake").await;
                         let bob = register_agent(&cx, &pool, project_id, "RedPeak").await;
@@ -9648,8 +9691,12 @@ mod tests {
             |_| {
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("live pool");
-                    let project =
-                        ensure_project(&cx, &pool, "/tmp/authorized-release-write-failure").await;
+                    let project = ensure_project(
+                        &cx,
+                        &pool,
+                        &approved_project("authorized-release-write-failure"),
+                    )
+                    .await;
                     let project_id = project.id.unwrap();
                     let alice = register_agent(&cx, &pool, project_id, "BlueLake").await;
                     let bob = register_agent(&cx, &pool, project_id, "RedPeak").await;
@@ -9768,7 +9815,7 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/replay-release-intent-{}", unique_suffix());
+                let project_key = unique_project("replay-release-intent");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -9835,7 +9882,7 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/removed-release-project-{}", unique_suffix());
+                let project_key = unique_project("removed-release-project");
                 let conn = pool.acquire(&cx).await.into_result().unwrap();
                 let before = conn
                     .query_sync("SELECT COUNT(*) AS n FROM projects", &[])
@@ -9877,12 +9924,8 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project = ensure_project(
-                    &cx,
-                    &pool,
-                    &format!("/tmp/release-selector-authority-{}", unique_suffix()),
-                )
-                .await;
+                let project =
+                    ensure_project(&cx, &pool, &unique_project("release-selector-authority")).await;
                 let project_id = project.id.unwrap();
                 let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
                 let agent_id = agent.id.unwrap();
@@ -9977,12 +10020,7 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project = ensure_project(
-                    &cx,
-                    &pool,
-                    &format!("/tmp/release-siblings-{}", unique_suffix()),
-                )
-                .await;
+                let project = ensure_project(&cx, &pool, &unique_project("release-siblings")).await;
                 let project_id = project.id.unwrap();
                 let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
                 let agent_id = agent.id.unwrap();
@@ -10073,7 +10111,7 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/abandon-release-intent-{}", unique_suffix());
+                let project_key = unique_project("abandon-release-intent");
                 // Create the project but never register the queued agent, so the
                 // replay's resolve_agent returns NOT_FOUND — a permanent,
                 // non-retryable failure (mirrors the ack abandon test).
@@ -10118,10 +10156,11 @@ mod tests {
             run_async(|cx| async move {
                 let config = Config::get();
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/release-intent-retry-{}", unique_suffix());
+                let project_key = unique_project("release-intent-retry");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
-                let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let agent = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let agent_id = agent.id.unwrap_or(0);
 
                 let created = match queries::create_file_reservations(
@@ -10152,7 +10191,6 @@ mod tests {
                 )
                 .expect("append release intent");
 
-                let ctx = McpContext::new(cx.clone(), 1);
                 let payload = release_file_reservations(
                     &ctx,
                     project.human_key.clone(),
@@ -10360,10 +10398,11 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/release-expired-{}", unique_suffix());
+                let project_key = unique_project("release-expired");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
-                let agent = register_agent(&cx, &pool, project_id, "AmberRiver").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let agent = register_actor(&ctx, &pool, &project, "AmberRiver").await;
                 let agent_id = agent.id.unwrap_or(0);
 
                 let created = match queries::create_file_reservations(
@@ -10400,7 +10439,6 @@ mod tests {
                 )
                 .expect("expire reservation");
 
-                let ctx = McpContext::new(cx.clone(), 1);
                 let payload = release_file_reservations(
                     &ctx,
                     project.human_key.clone(),
@@ -10417,6 +10455,7 @@ mod tests {
     }
 
     struct ForceReleaseFixture {
+        ctx: McpContext,
         project: ProjectRow,
         holder: AgentRow,
         actor: AgentRow,
@@ -10432,7 +10471,8 @@ mod tests {
         let project = ensure_project(cx, pool, project_key).await;
         let project_id = project.id.expect("project id");
         let mut holder = register_agent(cx, pool, project_id, "AmberRiver").await;
-        let actor = register_agent(cx, pool, project_id, "BlueLake").await;
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let actor = register_actor(&ctx, pool, &project, "BlueLake").await;
         let reservation = create_test_reservation(
             cx,
             pool,
@@ -10455,6 +10495,7 @@ mod tests {
         .expect("seed old holder heartbeat");
         holder.last_active_ts = 1;
         ForceReleaseFixture {
+            ctx,
             project,
             holder,
             actor,
@@ -10516,8 +10557,18 @@ mod tests {
         );
     }
 
+    fn approved_workspace() -> tempfile::TempDir {
+        tempfile::tempdir_in(
+            Config::get()
+                .project_allowed_roots
+                .first()
+                .expect("explicit private project root"),
+        )
+        .expect("private authorized workspace")
+    }
+
     fn force_release_history_fixture(tail: usize) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("workspace");
+        let dir = approved_workspace();
         let target = dir.path().join("target.rs");
         std::fs::write(&target, "fn target() {}\n").expect("write reserved file");
         std::fs::OpenOptions::new()
@@ -10563,7 +10614,7 @@ mod tests {
     }
 
     fn force_release_recent_deletion_fixture() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().expect("workspace");
+        let dir = approved_workspace();
         let mut options = git2::RepositoryInitOptions::new();
         options.initial_head("main");
         let repo = git2::Repository::init_opts(dir.path(), &options).expect("fixture repo");
@@ -10642,7 +10693,7 @@ mod tests {
                     .await;
                     let id = fixture.reservation.id.expect("reservation id");
                     let error = force_release_file_reservation(
-                        &McpContext::new(cx.clone(), 1),
+                        &fixture.ctx,
                         fixture.project.human_key,
                         fixture.actor.name,
                         id,
@@ -10675,7 +10726,7 @@ mod tests {
     fn force_release_directory_lease_preserves_recent_nested_rename() {
         for recent_rename in [true, false] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("directory workspace");
+                let workspace = approved_workspace();
                 let root = workspace.path().join("src");
                 let nested = root.join("nested");
                 let original = nested.join("original.rs");
@@ -10727,7 +10778,7 @@ mod tests {
                     .await;
                     let id = fixture.reservation.id.expect("reservation id");
                     let result = force_release_file_reservation(
-                        &McpContext::new(cx.clone(), 1),
+                        &fixture.ctx,
                         fixture.project.human_key,
                         fixture.actor.name,
                         id,
@@ -10772,8 +10823,10 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let parent = tempfile::tempdir().expect("parent");
+                let parent = approved_workspace();
                 let missing = parent.path().join("unavailable");
+                let moved = parent.path().join("unavailable-moved");
+                std::fs::create_dir(&missing).expect("approved project exists during registration");
                 let fixture = inactive_force_release_fixture(
                     &cx,
                     &pool,
@@ -10782,7 +10835,8 @@ mod tests {
                 )
                 .await;
                 let id = fixture.reservation.id.expect("reservation id");
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = fixture.ctx.clone();
+                std::fs::rename(&missing, &moved).expect("make the approved workspace unavailable");
                 let error = force_release_file_reservation(
                     &ctx,
                     fixture.project.human_key.clone(),
@@ -10792,15 +10846,9 @@ mod tests {
                     Some(false),
                 )
                 .await
-                .expect_err("missing workspace cannot prove inactivity");
+                .expect_err("missing workspace cannot pass project admission");
                 let data = error.data.expect("refusal data");
-                assert_eq!(data["error"]["type"], "RESERVATION_ACTIVE");
-                assert!(
-                    data["error"]["data"]["stale_reasons"]
-                        .as_array()
-                        .expect("reasons")
-                        .contains(&json!("workspace_unavailable"))
-                );
+                assert_eq!(data["error"]["type"], "PROJECT_ACCESS_DENIED");
                 assert_force_release_preserves_claim(&cx, &pool, id).await;
 
                 let conn = pool
@@ -10814,6 +10862,10 @@ mod tests {
                 )
                 .expect("expire lease");
                 drop(conn);
+                // Project authorization now precedes activity and expiry.
+                // Restore the same private directory before proving that the
+                // original expired lease can still be released by its actor.
+                std::fs::rename(&moved, &missing).expect("restore approved workspace");
                 let response = force_release_file_reservation(
                     &ctx,
                     fixture.project.human_key,
@@ -10851,7 +10903,7 @@ mod tests {
                 .await;
                 let id = fixture.reservation.id.expect("reservation id");
                 let error = force_release_file_reservation(
-                    &McpContext::new(cx.clone(), 1),
+                    &fixture.ctx,
                     fixture.project.human_key,
                     fixture.actor.name,
                     id,
@@ -10887,7 +10939,7 @@ mod tests {
             " C:/outside/file",
         ] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("workspace");
+                let workspace = approved_workspace();
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
                     let fixture = inactive_force_release_fixture(
@@ -10899,7 +10951,7 @@ mod tests {
                     .await;
                     let id = fixture.reservation.id.expect("reservation id");
                     let error = force_release_file_reservation(
-                        &McpContext::new(cx.clone(), 1),
+                        &fixture.ctx,
                         fixture.project.human_key,
                         fixture.actor.name,
                         id,
@@ -10927,7 +10979,7 @@ mod tests {
     fn force_release_refuses_unavailable_git_authority() {
         for marker in ["gitdir: absent-git-directory\n", "malformed git marker\n"] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("workspace");
+                let workspace = approved_workspace();
                 std::fs::write(workspace.path().join(".git"), marker).expect("broken Git fixture");
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
@@ -10940,7 +10992,7 @@ mod tests {
                     .await;
                     let id = fixture.reservation.id.expect("reservation id");
                     let error = force_release_file_reservation(
-                        &McpContext::new(cx.clone(), 1),
+                        &fixture.ctx,
                         fixture.project.human_key,
                         fixture.actor.name,
                         id,
@@ -10966,7 +11018,7 @@ mod tests {
     #[test]
     fn force_release_refuses_unexpired_missing_holder() {
         with_serialized_reservations(|| {
-            let workspace = tempfile::tempdir().expect("workspace");
+            let workspace = approved_workspace();
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
                 let fixture = inactive_force_release_fixture(
@@ -11004,7 +11056,7 @@ mod tests {
                 .expect("restore unexpired orphaned reservation");
                 drop(conn);
                 let error = force_release_file_reservation(
-                    &McpContext::new(cx.clone(), 1),
+                    &fixture.ctx,
                     fixture.project.human_key,
                     fixture.actor.name,
                     id,
@@ -11031,7 +11083,7 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/automatic-bounds-{}", unique_suffix());
+                let project_key = unique_project("automatic-bounds");
                 let fixture =
                     inactive_automatic_release_fixture(&cx, &pool, &project_key, "held.rs").await;
                 let project_id = fixture.project.id.expect("project id");
@@ -11123,7 +11175,7 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/automatic-release-{}", unique_suffix());
+                let project_key = unique_project("automatic-release");
                 let fixture =
                     inactive_automatic_release_fixture(&cx, &pool, &project_key, "inactive.rs")
                         .await;
@@ -11202,7 +11254,7 @@ mod tests {
                         let fixture = inactive_automatic_release_fixture(
                             &cx,
                             &pool,
-                            "/tmp/automatic-release-cancellation",
+                            &crate::test_support::project_key("automatic-release-cancellation"),
                             "held.rs",
                         )
                         .await;
@@ -11319,7 +11371,7 @@ mod tests {
             with_serialized_reservations(|| {
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
-                    let project_key = format!("/tmp/automatic-race-{}", unique_suffix());
+                    let project_key = unique_project("automatic-race");
                     let fixture =
                         inactive_automatic_release_fixture(&cx, &pool, &project_key, "held.rs")
                             .await;
@@ -11430,7 +11482,7 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/automatic-legacy-grant-{}", unique_suffix());
+                let project_key = unique_project("automatic-legacy-grant");
                 let fixture =
                     inactive_automatic_release_fixture(&cx, &pool, &project_key, "old-work.rs")
                         .await;
@@ -11493,7 +11545,7 @@ mod tests {
             with_serialized_reservations(|| {
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
-                    let project_key = format!("/tmp/automatic-pre-snapshot-{}", unique_suffix());
+                    let project_key = unique_project("automatic-pre-snapshot");
                     let fixture =
                         inactive_automatic_release_fixture(&cx, &pool, &project_key, "held.rs")
                             .await;
@@ -11569,7 +11621,7 @@ mod tests {
                 let workspace = if has_git {
                     force_release_history_fixture(0)
                 } else {
-                    tempfile::tempdir().expect("non-Git workspace")
+                    approved_workspace()
                 };
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
@@ -11617,7 +11669,7 @@ mod tests {
                         assert_force_release_preserves_claim(&cx, &pool, id).await;
                     }
                     let response = force_release_file_reservation(
-                        &McpContext::new(cx.clone(), 1),
+                        &fixture.ctx,
                         fixture.project.human_key,
                         fixture.actor.name,
                         id,
@@ -11650,7 +11702,7 @@ mod tests {
             "cancel",
         ] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("workspace");
+                let workspace = approved_workspace();
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
                     let fixture = inactive_force_release_fixture(
@@ -11689,7 +11741,7 @@ mod tests {
                         None,
                         "unread incoming mail is not holder activity"
                     );
-                    let ctx = McpContext::new(cx.clone(), 1);
+                    let ctx = fixture.ctx.clone();
                     let competing_cx = cx.clone();
                     let competing_request = ctx.clone();
                     let competing_pool = get_db_pool().expect("competing connection pool");
@@ -11819,11 +11871,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/force-release-stale-holder-{}", unique_suffix());
+                let project_key = unique_project("force-release-stale-holder");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let holder = register_agent(&cx, &pool, project_id, "AmberRiver").await;
-                let actor = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let actor = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let holder_id = holder.id.unwrap_or(0);
 
                 let created = match queries::create_file_reservations(
@@ -11888,7 +11941,6 @@ mod tests {
                 .expect("expire reservation");
                 drop(conn);
 
-                let ctx = McpContext::new(cx.clone(), 1);
                 let payload = force_release_file_reservation(
                     &ctx,
                     project.human_key.clone(),
@@ -11917,11 +11969,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/force-release-zero-ts-{}", unique_suffix());
+                let project_key = unique_project("force-release-zero-ts");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let holder = register_agent(&cx, &pool, project_id, "AmberRiver").await;
-                let actor = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let actor = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let created = match queries::create_file_reservations(
                     &cx,
                     &pool,
@@ -11955,7 +12008,7 @@ mod tests {
                 drop(conn);
 
                 let payload = force_release_file_reservation(
-                    &McpContext::new(cx.clone(), 1),
+                    &ctx,
                     project.human_key.clone(),
                     actor.name.clone(),
                     reservation_id,
@@ -11976,11 +12029,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/force-release-intent-{}", unique_suffix());
+                let project_key = unique_project("force-release-intent");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.expect("project id");
                 let holder = register_agent(&cx, &pool, project_id, "AmberRiver").await;
-                let actor = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let actor = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let created = queries::create_file_reservations(
                     &cx,
                     &pool,
@@ -12027,7 +12081,6 @@ mod tests {
                     }));
                 });
 
-                let ctx = McpContext::new(cx.clone(), 1);
                 let payload = force_release_file_reservation(
                     &ctx,
                     project.human_key.clone(),
@@ -12084,11 +12137,12 @@ mod tests {
         with_serialized_reservations(|| {
             run_async(|cx| async move {
                 let pool = get_db_pool().expect("db pool");
-                let project_key = format!("/tmp/force-release-db-ts-{}", unique_suffix());
+                let project_key = unique_project("force-release-db-ts");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let holder = register_agent(&cx, &pool, project_id, "AmberRiver").await;
-                let actor = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let actor = register_actor(&ctx, &pool, &project, "BlueLake").await;
                 let holder_id = holder.id.unwrap_or(0);
 
                 let created = match queries::create_file_reservations(
@@ -12126,7 +12180,6 @@ mod tests {
                 .expect("expire reservation");
                 drop(conn);
 
-                let ctx = McpContext::new(cx.clone(), 1);
                 let payload = force_release_file_reservation(
                     &ctx,
                     project.human_key.clone(),
