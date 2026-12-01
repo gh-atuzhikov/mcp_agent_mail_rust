@@ -1747,7 +1747,53 @@ fn run_fixtures_against_rust_server_router() {
     let cx = Cx::for_testing();
     let mut req_id: u64 = 1;
 
-    for (tool_name, tool_fixture) in &fixtures.tools {
+    // Owned mutations require prior public registration in this retained
+    // session. The capture placed the complete build-slot cycle before its
+    // registration group; defer only that cycle, preserving all cases/goldens.
+    let build_slots = [
+        "acquire_build_slot",
+        "renew_build_slot",
+        "release_build_slot",
+    ];
+    let deferred: Vec<_> = fixtures
+        .tools
+        .iter()
+        .filter(|(name, _)| build_slots.contains(&name.as_str()))
+        .collect();
+    assert_eq!(
+        deferred
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        build_slots
+    );
+    let mut tool_groups: Vec<_> = fixtures
+        .tools
+        .iter()
+        .filter(|(name, _)| !build_slots.contains(&name.as_str()))
+        .collect();
+    let registered = tool_groups
+        .iter()
+        .position(|(name, _)| name.as_str() == "register_agent")
+        .expect("captured actors must register before the build-slot cycle");
+    for (offset, group) in deferred.into_iter().enumerate() {
+        tool_groups.insert(registered + 1 + offset, group);
+    }
+    assert_eq!(tool_groups.len(), fixtures.tools.len());
+    assert_eq!(
+        tool_groups
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<BTreeSet<_>>(),
+        fixtures
+            .tools
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>(),
+        "every captured tool group must execute exactly once"
+    );
+
+    for (tool_name, tool_fixture) in tool_groups {
         if tool_name.starts_with("search_") || tool_name == "products_search" {
             // Search indexing is async. Give the background updater a moment to catch up
             // with the messages created by earlier fixture cases.
