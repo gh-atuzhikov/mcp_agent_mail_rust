@@ -49,11 +49,12 @@ where
     let project_key = tempdir.path().join("project");
     std::fs::create_dir_all(&project_key).expect("project dir");
     let storage_root = storage_root.display().to_string();
-    let project_key = project_key.display().to_string();
+    let project_key = project_key.canonicalize().unwrap().display().to_string();
     let env: Vec<(&str, &str)> = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
         ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
     ];
     with_process_env_overrides_for_test(&env, || {
         Config::reset_cached();

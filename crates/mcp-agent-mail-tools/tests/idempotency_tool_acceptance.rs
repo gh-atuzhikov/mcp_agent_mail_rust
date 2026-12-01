@@ -63,10 +63,12 @@ where
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/idem-tool-storage-{suffix}");
     std::fs::create_dir_all(&storage_root).expect("private mailbox fixture");
+    let project_root = std::fs::canonicalize(&storage_root).expect("canonical private projects");
     let mut env = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
-        ("PROJECT_ALLOWED_ROOTS", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", project_root.to_str().unwrap()),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
     ];
     env.extend_from_slice(extra_env);
     with_process_env_overrides_for_test(&env, || {

@@ -45,10 +45,15 @@ where
     let database_url = format!("sqlite:///tmp/agent-activity-{suffix}.sqlite3");
     let storage_root = format!("/tmp/agent-activity-storage-{suffix}");
     let projects = tempfile::tempdir().expect("private authorized projects");
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
     let env = [
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
-        ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
+        ("PROJECT_ALLOWED_ROOTS", projects_root.to_str().unwrap()),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
     ];
     with_process_env_overrides_for_test(&env, || {
         Config::reset_cached();

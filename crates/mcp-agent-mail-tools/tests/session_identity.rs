@@ -63,11 +63,16 @@ where
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/session-identity-storage-{suffix}");
     let projects = tempfile::tempdir().expect("private authorized projects");
-    let projects_path = projects.path().to_str().unwrap();
+    let projects_root = projects
+        .path()
+        .canonicalize()
+        .expect("canonical private projects");
+    let projects_path = projects_root.to_str().unwrap();
     let env = [
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
         ("PROJECT_ALLOWED_ROOTS", projects_path),
+        ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
         ("WORKTREES_ENABLED", if worktrees { "1" } else { "0" }),
         (
             "MESSAGING_SESSION_IDENTITY",
