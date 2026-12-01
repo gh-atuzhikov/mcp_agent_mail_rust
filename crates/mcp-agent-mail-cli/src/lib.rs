@@ -22811,6 +22811,315 @@ fn try_proxy_contacts_mutation(action: &ContactsCommand) -> CliResult<bool> {
     Ok(true)
 }
 
+// No Debug implementation: this object contains bearer and session credentials.
+struct OwnedAgentHttpSession<'a> {
+    cx: &'a asupersync::Cx,
+    client: asupersync::http::h1::HttpClient,
+    endpoint: &'a str,
+    bearer: Option<&'a str>,
+    id: Option<String>,
+    protocol: Option<String>,
+    deadline: std::time::Instant,
+}
+
+fn owned_proxy_error() -> CliError {
+    CliError::Other(
+        "Owned-agent HTTP operation failed; no local fallback or automatic replay was attempted. Inspect the daemon and private identity state before retrying."
+            .into(),
+    )
+}
+
+fn owned_session_header(headers: &[(String, String)]) -> CliResult<String> {
+    let mut values = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
+    let (_, value) = values.next().ok_or_else(owned_proxy_error)?;
+    if values.next().is_some()
+        || value.is_empty()
+        || value.len() > 128
+        || !value.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(owned_proxy_error());
+    }
+    Ok(value.clone())
+}
+
+impl<'a> OwnedAgentHttpSession<'a> {
+    async fn open(
+        cx: &'a asupersync::Cx,
+        endpoint: &'a str,
+        bearer: Option<&'a str>,
+    ) -> CliResult<Option<Self>> {
+        use asupersync::http::h1::{ClientError, HttpClient, Method, RetryPolicy};
+        if !(endpoint.starts_with("http://") || endpoint.starts_with("https://"))
+            || endpoint.bytes().any(|byte| byte <= b' ' || byte == 127)
+            || endpoint.contains(['?', '#', '@'])
+            || bearer.is_some_and(|value| value.bytes().any(|byte| byte < b' ' || byte == 127))
+        {
+            return Err(owned_proxy_error());
+        }
+        let mut session = Self {
+            cx,
+            client: HttpClient::builder()
+                .no_redirects()
+                .retry_policy(RetryPolicy::None)
+                .cookie_store(false)
+                .max_body_size(JSONRPC_BLOCKING_MAX_BODY_BYTES)
+                .build(),
+            endpoint,
+            bearer,
+            id: None,
+            protocol: None,
+            deadline: std::time::Instant::now()
+                + std::time::Duration::from_secs(SERVER_TOOL_CALL_TIMEOUT_SECS),
+        };
+        let initialize = serde_json::json!({
+            "jsonrpc":"2.0", "id":"owned-initialize", "method":"initialize",
+            "params":{"protocolVersion":"2025-06-18", "capabilities":{},
+                "clientInfo":{"name":"agent-mail-cli","version":env!("CARGO_PKG_VERSION")}}
+        });
+        let response = match session.exchange(Method::Post, Some(&initialize)).await {
+            Ok(response) => response,
+            // Only a connection refusal before initialization permits the
+            // caller's existing mailbox-owner-checked offline path.
+            Err(ClientError::ConnectError(error))
+                if error.kind() == std::io::ErrorKind::ConnectionRefused =>
+            {
+                return Ok(None);
+            }
+            Err(_) => return Err(owned_proxy_error()),
+        };
+        if response.status != 200 {
+            return Err(owned_proxy_error());
+        }
+        session.id = Some(owned_session_header(&response.headers)?);
+        let admitted = (|| {
+            let payload: serde_json::Value =
+                serde_json::from_slice(&response.body).map_err(|_| owned_proxy_error())?;
+            if payload["id"] != "owned-initialize" || payload.get("error").is_some() {
+                return Err(owned_proxy_error());
+            }
+            let protocol = payload["result"]["protocolVersion"]
+                .as_str()
+                .filter(|version| {
+                    matches!(
+                        *version,
+                        "2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25" | "2026-07-28"
+                    )
+                })
+                .ok_or_else(owned_proxy_error)?;
+            Ok(protocol.to_string())
+        })();
+        match admitted {
+            Ok(protocol) => session.protocol = Some(protocol),
+            Err(error) => {
+                session.close().await;
+                return Err(error);
+            }
+        }
+        let initialized = serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"});
+        match session.exchange(Method::Post, Some(&initialized)).await {
+            Ok(response)
+                if response.status == 202
+                    && response.body.is_empty()
+                    && owned_session_header(&response.headers).ok().as_ref()
+                        == session.id.as_ref() =>
+            {
+                Ok(Some(session))
+            }
+            _ => {
+                session.close().await;
+                Err(owned_proxy_error())
+            }
+        }
+    }
+
+    async fn exchange(
+        &self,
+        method: asupersync::http::h1::Method,
+        payload: Option<&serde_json::Value>,
+    ) -> Result<asupersync::http::h1::Response, asupersync::http::h1::ClientError> {
+        use asupersync::http::h1::ClientError;
+        let remaining = self
+            .deadline
+            .checked_duration_since(std::time::Instant::now())
+            .ok_or(ClientError::DeadlineExceeded)?;
+        let body = payload.map_or_else(Vec::new, |value| value.to_string().into_bytes());
+        if body.len() > JSONRPC_BLOCKING_MAX_BODY_BYTES {
+            return Err(ClientError::InvalidUrl(
+                "owned-agent request exceeds byte limit".into(),
+            ));
+        }
+        let mut headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+        ];
+        if let Some(bearer) = self.bearer {
+            headers.push(("Authorization".into(), format!("Bearer {bearer}")));
+        }
+        if let Some(id) = &self.id {
+            headers.push(("Mcp-Session-Id".into(), id.clone()));
+        }
+        if let Some(protocol) = &self.protocol {
+            headers.push(("MCP-Protocol-Version".into(), protocol.clone()));
+        }
+        // No caller tmux metadata, cookies, redirects or replay policy may
+        // modify this proof-bound endpoint or the selected agent's profile.
+        self.client
+            .request_with_timeout(self.cx, method, self.endpoint, headers, body, remaining)
+            .await
+    }
+
+    async fn rpc(
+        &self,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> CliResult<serde_json::Value> {
+        let request = serde_json::json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+        let response = self
+            .exchange(asupersync::http::h1::Method::Post, Some(&request))
+            .await
+            .map_err(|_| owned_proxy_error())?;
+        if response.status != 200
+            || self.id.as_ref() != Some(&owned_session_header(&response.headers)?)
+        {
+            return Err(owned_proxy_error());
+        }
+        let payload: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|_| owned_proxy_error())?;
+        if payload["id"] != id || payload.get("error").is_some() {
+            return Err(owned_proxy_error());
+        }
+        payload.get("result").cloned().ok_or_else(owned_proxy_error)
+    }
+
+    async fn tool(
+        &self,
+        id: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> CliResult<serde_json::Value> {
+        let result = self
+            .rpc(
+                id,
+                "tools/call",
+                serde_json::json!({"name":tool,"arguments":arguments}),
+            )
+            .await?;
+        coerce_tool_result_json_or_error(tool, result).map_err(|_| owned_proxy_error())
+    }
+
+    async fn close(&mut self) {
+        // DELETE is already implemented by this daemon. Cleanup shares the
+        // operation deadline; if it cannot finish, server idle expiry (24h)
+        // bounds the retained proof. No detached cleanup runtime is created.
+        let cleanup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        self.deadline = self.deadline.min(cleanup_deadline);
+        let _ = self
+            .exchange(asupersync::http::h1::Method::Delete, None)
+            .await;
+        self.id = None;
+    }
+}
+
+async fn call_owned_agent_tool_via_server(
+    config: &Config,
+    endpoint: &str,
+    bearer: Option<&str>,
+    project_key: &str,
+    actor_name: &str,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> CliResult<Option<serde_json::Value>> {
+    let cx = asupersync::Cx::current().ok_or_else(owned_proxy_error)?;
+    let Some(mut session) = OwnedAgentHttpSession::open(&cx, endpoint, bearer).await? else {
+        return Ok(None);
+    };
+    // From here every error is terminal. This typed admitted session never
+    // returns the pre-handshake None which authorizes an offline fallback.
+    let outcome = async {
+        let encoded: String = project_key
+            .bytes()
+            .map(|byte| {
+                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                    char::from(byte).to_string()
+                } else {
+                    format!("%{byte:02X}")
+                }
+            })
+            .collect();
+        let uri = format!("resource://agents/{encoded}");
+        let result = session
+            .rpc(
+                "owned-profile",
+                "resources/read",
+                serde_json::json!({"uri":uri}),
+            )
+            .await?;
+        let roster = parse_resource_read_json(&uri, &result).map_err(|_| owned_proxy_error())?;
+        let project = roster["project"]["human_key"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(owned_proxy_error)?;
+        let agents = roster["agents"].as_array().ok_or_else(owned_proxy_error)?;
+        let mut matching = agents.iter().filter(|agent| {
+            agent["name"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(actor_name))
+        });
+        let actor = matching.next().ok_or_else(owned_proxy_error)?;
+        if matching.next().is_some()
+            || !actor["retired_at"].is_null()
+            || actor["id"].as_i64().is_none_or(|id| id <= 0)
+            || actor["project_id"].as_i64().is_none_or(|id| id <= 0)
+        {
+            return Err(owned_proxy_error());
+        }
+        let name = actor["name"].as_str().ok_or_else(owned_proxy_error)?;
+        let token = match resolve_sender_token(config, project, name, None, None)
+            .map_err(|_| owned_proxy_error())?
+        {
+            Some(token) => token,
+            None => resolve_sender_token(config, project_key, name, None, None)
+                .map_err(|_| owned_proxy_error())?
+                .ok_or_else(owned_proxy_error)?,
+        };
+        let mut registration = serde_json::json!({
+            "project_key":project, "name":name, "registration_token":token,
+            "return_registration_token":true,
+        });
+        for field in ["program", "model", "task_description", "attachments_policy"] {
+            let value = actor[field].as_str().ok_or_else(owned_proxy_error)?;
+            registration[field] = serde_json::json!(value);
+        }
+        let registered = session
+            .tool("owned-register", "register_agent", registration)
+            .await?;
+        if registered["id"] != actor["id"]
+            || registered["project_id"] != actor["project_id"]
+            || registered["name"] != actor["name"]
+            || registered["inception_ts"] != actor["inception_ts"]
+            || registered["registration_token"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return Err(owned_proxy_error());
+        }
+        for key in [project, project_key] {
+            persist_sender_identity_token_from_agent_payload(config, key, &registered)
+                .map_err(|_| owned_proxy_error())?;
+        }
+        session
+            .tool("owned-mutation", tool, arguments)
+            .await
+            .map(Some)
+    }
+    .await;
+    session.close().await;
+    outcome
+}
+
 /// Shared server-or-local proxy primitive for the mutating contact verbs and
 /// the contact-handshake macro. Returns `Ok(Some(payload))` when the daemon
 /// handled the tool call, or `Ok(None)` when the caller should fall back to the
@@ -22824,6 +23133,40 @@ async fn call_contacts_tool_via_server(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> CliResult<Option<serde_json::Value>> {
+    let actor_field = match tool_name {
+        "request_contact" => Some("from_agent"),
+        "respond_contact"
+        | "set_contact_policy"
+        | "file_reservation_paths"
+        | "renew_file_reservations"
+        | "release_file_reservations" => Some("agent_name"),
+        _ => None,
+    };
+    if let Some(actor_field) = actor_field {
+        let project = arguments["project_key"]
+            .as_str()
+            .ok_or_else(owned_proxy_error)?
+            .to_string();
+        let actor = arguments[actor_field]
+            .as_str()
+            .ok_or_else(owned_proxy_error)?
+            .to_string();
+        let config = Config::from_env();
+        let result = call_owned_agent_tool_via_server(
+            &config, server_url, bearer, &project, &actor, tool_name, arguments,
+        )
+        .await?;
+        if result.is_none() {
+            reject_local_fallback_if_mailbox_owned(
+                command_label,
+                server_url,
+                "connection refused before initialization",
+                database_url,
+                storage_root,
+            )?;
+        }
+        return Ok(result);
+    }
     match try_call_server_tool(server_url, bearer, tool_name, arguments).await {
         ServerToolCall::Success(result) => {
             let payload = coerce_tool_result_json_or_error(tool_name, result)?;
