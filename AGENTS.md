@@ -724,7 +724,7 @@ documented (GH#290).
 - **Write-behind cache** — dual-indexed ReadCache with deferred touch batching (30s flush)
 - **Async git commit coalescer** — batches writes to avoid commit storms
 - **i64 microseconds** for all timestamps — no chrono NaiveDateTime in storage layer
-- **Search V3** — portable lexical retrieval uses the local `TantivyBridge`; release binaries (dist.yml, Dockerfiles) use `--features portable`. Optional FrankenSearch semantic retrieval and hybrid fusion require the `hybrid` feature (enabled in default-feature source builds such as `install-local.sh`) and the runtime opt-in `AM_SEARCH_SEMANTIC_ENABLED=true`.
+- **Search V3** — portable lexical retrieval uses the local `TantivyBridge`; release binaries (dist.yml, Dockerfiles) use `--features portable`. Optional FrankenSearch semantic retrieval and hybrid fusion require the `hybrid` feature (enabled in reviewed default-feature `--from-source` builds) and the runtime opt-in `AM_SEARCH_SEMANTIC_ENABLED=true`.
 - **Compatibility testing** against intentionally retained Python wire contracts,
   plus Rust-native durability and behavior fixtures. The Rust implementation is
   authoritative; legacy parity never overrides reliability, security, bounded
