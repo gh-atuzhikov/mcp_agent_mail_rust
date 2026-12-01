@@ -36,7 +36,9 @@ jobs:
           - os: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Include cold native builds and the full suite's serialized, retried labs.
+    # Individual nextest watchdogs remain unchanged.
+    timeout-minutes: 360
     steps:
       - name: Validate requested source commit
         env:
@@ -133,6 +135,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Install pinned orphan-safe test runner
+        id: nextest_install
         run: cargo install --locked cargo-nextest --version 0.9.152
 
       - name: Provision pinned real external test tools
@@ -216,6 +219,7 @@ jobs:
           if-no-files-found: error
 
       - name: Build real transport binaries
+        id: transport_binaries
         run: |
           cargo build --locked -p mcp-agent-mail -p mcp-agent-mail-cli --bins
           echo "${PWD}/target/debug" >> "$GITHUB_PATH"
@@ -239,6 +243,7 @@ jobs:
           if-no-files-found: error
 
       - name: Require real workspace test tools
+        id: workspace_test_tools
         run: |
           set -euo pipefail
           test "$(command -v am)" = "${PWD}/target/debug/am"
@@ -268,6 +273,11 @@ jobs:
           if-no-files-found: warn
 
       - name: Run full native workspace regressions with bounded concurrency
+        # Keep transport failures fatal while collecting independent unit failures.
+        if: >-
+          ${{ !cancelled() && steps.nextest_install.outcome == 'success'
+          && steps.transport_binaries.outcome == 'success'
+          && steps.workspace_test_tools.outcome == 'success' }}
         run: cargo nextest run --locked --workspace --profile ci --test-threads 2
 
   supply-chain-audit:
