@@ -3444,7 +3444,7 @@ mod tests {
                     }
 
                     let direct =
-                        mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
+                        mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path())
                             .expect("open direct fixture db");
                     direct
                         .execute_raw("PRAGMA foreign_keys = OFF")
