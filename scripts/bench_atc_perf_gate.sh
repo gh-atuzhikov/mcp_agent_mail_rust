@@ -102,7 +102,11 @@ import sys
 import time
 
 db_path, storage_root, binary, status_path, stdout_path, stderr_path, source_root = sys.argv[1:]
-runtime_root = pathlib.Path(db_path).resolve().parent
+db_path = str(pathlib.Path(db_path).resolve())
+storage_root = str(pathlib.Path(storage_root).resolve())
+if binary and os.sep in binary:
+    binary = str(pathlib.Path(binary).resolve(strict=True))
+runtime_root = pathlib.Path(db_path).parent
 project = runtime_root / "server-canary-project"
 home = runtime_root / "server-canary-home"
 for directory in (project, home):
