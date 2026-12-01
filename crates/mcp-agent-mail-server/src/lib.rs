@@ -3193,11 +3193,70 @@ pub fn prepare_http_startup(
     prepare_http_startup_with_cancellation(config, &mut || false)
 }
 
+fn validate_http_security(config: &mcp_agent_mail_core::Config) -> std::io::Result<()> {
+    let reject = |message| std::io::Error::new(std::io::ErrorKind::PermissionDenied, message);
+    if !config.http_jwt_enabled && config.http_bearer_token.is_none() {
+        return Err(reject(
+            "HTTP requires HTTP_BEARER_TOKEN or JWT authentication",
+        ));
+    }
+    if config
+        .http_bearer_token
+        .as_ref()
+        .is_some_and(|token| token.len() < 32)
+    {
+        return Err(reject("HTTP_BEARER_TOKEN must contain at least 32 bytes"));
+    }
+    if config.http_allow_localhost_unauthenticated || !config.http_rbac_enabled {
+        return Err(reject(
+            "HTTP authentication bypass and disabled RBAC are not supported",
+        ));
+    }
+    if cors_wildcard(&config.http_cors_origins) {
+        return Err(reject(
+            "HTTP_CORS_ORIGINS requires explicit origins, not a wildcard",
+        ));
+    }
+    if config.http_jwt_enabled {
+        if config.http_jwt_issuer.as_deref().is_none_or(str::is_empty)
+            || config
+                .http_jwt_audience
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(reject("JWT requires HTTP_JWT_ISSUER and HTTP_JWT_AUDIENCE"));
+        }
+        if config
+            .http_jwt_secret
+            .as_ref()
+            .is_some_and(|secret| secret.len() < 32)
+        {
+            return Err(reject("HTTP_JWT_SECRET must contain at least 32 bytes"));
+        }
+        if let Some(url) = &config.http_jwt_jwks_url {
+            let local_http = config.app_environment
+                == mcp_agent_mail_core::AppEnvironment::Development
+                && url.strip_prefix("http://").is_some_and(|rest| {
+                    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+                    parse_plain_http_authority(authority)
+                        .is_ok_and(|(host, _, _)| is_loopback_bind_host(&host))
+                });
+            if !url.starts_with("https://") && !local_http {
+                return Err(reject(
+                    "JWKS requires HTTPS; development HTTP is loopback-only",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepare_http_startup_with_cancellation(
     config: &mcp_agent_mail_core::Config,
     cancelled: &mut impl FnMut() -> bool,
 ) -> std::io::Result<PreparedHttpStartup> {
     config.validate_user_env_authority()?;
+    validate_http_security(config)?;
     ensure_startup_not_cancelled(cancelled)?;
     install_crash_marker_panic_hook(config.storage_root.clone());
     let probe_report = startup_checks::run_startup_probes_with_cancellation(config, cancelled);
@@ -5672,6 +5731,7 @@ async fn spawn_http_server_instance(
     runtime_handle: &RuntimeHandle,
     config: mcp_agent_mail_core::Config,
 ) -> std::io::Result<(mcp_agent_mail_core::Config, HttpServerInstance)> {
+    validate_http_security(&config)?;
     let server = build_server(&config);
     let server_info = server.info().clone();
     let server_capabilities = server.capabilities().clone();
@@ -13276,6 +13336,11 @@ impl HttpState {
     }
 
     async fn handle_inner(&self, mut req: Http1Request) -> Http1Response {
+        if let Some(origin) = header_value(&req, "origin")
+            && !origin_is_trusted(&req, origin, &self.config.http_cors_origins)
+        {
+            return self.csrf_forbidden(&req, "cross-origin request rejected");
+        }
         if let Some(resp) = self.handle_options(&req) {
             return resp;
         }
@@ -13306,6 +13371,16 @@ impl HttpState {
             return resp;
         }
 
+        // Browser read and write surfaces share the role boundary, including
+        // special mail routes that otherwise return before general dispatch.
+        if (path == "/mail" || path.starts_with("/mail/"))
+            && let Some(resp) = self
+                .check_mail_write_access_with_cx(&auth_cx, &req, &path)
+                .await
+        {
+            return resp;
+        }
+
         // Remaining special routes (well-known, mail UI, etc).
         if let Some(resp) = self.handle_special_routes(&req, &path) {
             return resp;
@@ -13319,12 +13394,6 @@ impl HttpState {
         // MCP JSON-RPC path uses, so a wedged mail request can only consume a
         // dispatch permit and a worker thread, never the async runtime.
         if path == "/mail" || path.starts_with("/mail/") {
-            if let Some(resp) = self
-                .check_mail_write_access_with_cx(&auth_cx, &req, &path)
-                .await
-            {
-                return resp;
-            }
             return self.dispatch_mail_route_blocking(req, path).await;
         }
 
@@ -13798,7 +13867,7 @@ impl HttpState {
         self.raw_response(req, 403, "application/json", body.into_bytes())
     }
 
-    /// Authorize browser mutations before they can acquire a dispatch permit or
+    /// Authorize browser reads and mutations before they acquire a dispatch permit or
     /// open the mailbox. Authentication has already run in `handle_inner`.
     async fn check_mail_write_access_with_cx(
         &self,
@@ -13806,9 +13875,7 @@ impl HttpState {
         req: &Http1Request,
         path: &str,
     ) -> Option<Http1Response> {
-        if !matches!(req.method, Http1Method::Post) {
-            return None;
-        }
+        let mutating = matches!(req.method, Http1Method::Post);
         // Keep the existing CSRF rejection ahead of role checks, including
         // when RBAC or authentication is disabled for a local deployment.
         if let Some(rejection) = self.mail_csrf_rejection(req) {
@@ -13820,10 +13887,13 @@ impl HttpState {
         let Ok((roles, _)) = self.resolve_rbac_identity_with_cx(cx, req, true).await else {
             return Some(self.error_response(req, 401, "Unauthorized"));
         };
-        if roles
+        let is_writer = roles
             .iter()
-            .any(|role| self.config.http_rbac_writer_roles.contains(role))
-        {
+            .any(|role| self.config.http_rbac_writer_roles.contains(role));
+        let is_reader = roles
+            .iter()
+            .any(|role| self.config.http_rbac_reader_roles.contains(role));
+        if is_writer || (!mutating && is_reader) {
             return None;
         }
 
@@ -13831,16 +13901,16 @@ impl HttpState {
             event = "http_rbac_denied",
             path,
             roles = %roles.join(","),
-            required = "writer",
-            "RBAC denied mail mutation"
+            required = if mutating { "writer" } else { "reader or writer" },
+            "RBAC denied mail access"
         );
         Some(self.json_response(
             req,
             403,
             &serde_json::json!({
                 "error": "forbidden",
-                "detail": "Mail mutations require a configured writer role.",
-                "required_role": "writer",
+                "detail": "Mail access requires a configured role.",
+                "required_role": if mutating { "writer" } else { "reader or writer" },
             }),
         ))
     }
@@ -14069,7 +14139,7 @@ impl HttpState {
         req: &Http1Request,
     ) -> Option<Http1Response> {
         if self.config.http_bearer_token.is_none() && !self.config.http_jwt_enabled {
-            return None;
+            return Some(self.error_response(req, 401, "Unauthorized"));
         }
 
         let (path, _query) = split_path_query(&req.uri);
@@ -14386,15 +14456,43 @@ to skip auth for local requests.</p>
 
         let mut validation = Validation::new(algorithms[0]);
         validation.algorithms = algorithms;
-        validation.required_spec_claims = HashSet::new();
+        validation.required_spec_claims = ["exp", "iat", "iss", "aud"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         validation.leeway = 0;
         validation.validate_nbf = true;
-        // Legacy behavior: only validate audience when configured.
+        // The required configured audience is checked below to support array claims.
         validation.validate_aud = false;
         validation
     }
 
     fn validate_jwt_claims(&self, claims: &serde_json::Value) -> Result<(), ()> {
+        let issued = claims
+            .get("iat")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(())?;
+        let expires = claims
+            .get("exp")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(())?;
+        let now = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000).map_err(|_| ())?;
+        if issued > now || expires <= now || expires <= issued || expires - issued > 3600 {
+            return Err(());
+        }
+        if self
+            .config
+            .http_jwt_issuer
+            .as_deref()
+            .is_none_or(str::is_empty)
+            || self
+                .config
+                .http_jwt_audience
+                .as_deref()
+                .is_none_or(str::is_empty)
+        {
+            return Err(());
+        }
         if let Some(expected) = self
             .config
             .http_jwt_issuer
@@ -14682,7 +14780,15 @@ to skip auth for local requests.</p>
                 )
             };
             if kind == RequestKind::Resources {
-                // Legacy python allows resources regardless of role membership.
+                if !is_reader && !is_writer {
+                    return Some(self.jsonrpc_error_response(
+                        req,
+                        json_rpc,
+                        403,
+                        McpErrorCode::ResourceForbidden,
+                        &rbac_denied("reader or writer"),
+                    ));
+                }
             } else if kind == RequestKind::Tools && json_rpc.method == "tools/call" {
                 if let Some(ref name) = tool_name {
                     if self.config.http_rbac_readonly_tools.contains(name) {
@@ -15218,20 +15324,8 @@ to skip auth for local requests.</p>
             return None;
         }
         let origin = header_value(req, "origin")?.to_string();
-        if self.config.http_cors_allow_credentials
-            && cors_wildcard(&self.config.http_cors_origins)
-            && !cors_explicitly_allows(&self.config.http_cors_origins, &origin)
-        {
-            return None;
-        }
         if cors_allows(&self.config.http_cors_origins, &origin) {
-            if cors_wildcard(&self.config.http_cors_origins)
-                && !self.config.http_cors_allow_credentials
-            {
-                Some("*".to_string())
-            } else {
-                Some(origin)
-            }
+            Some(origin)
         } else {
             None
         }
@@ -19705,9 +19799,6 @@ fn cors_list_value(values: &[String]) -> String {
 }
 
 fn cors_wildcard(allowed: &[String]) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
     allowed.iter().any(|o| o == "*")
 }
 
@@ -19763,6 +19854,7 @@ fn origin_is_trusted(req: &Http1Request, origin: &str, cors_origins: &[String]) 
         return false;
     }
     if let Some(host) = header_value(req, "host")
+        && origin.starts_with("http://")
         && origin_authority.eq_ignore_ascii_case(host)
     {
         return true;
@@ -19866,10 +19958,7 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 fn cors_allows(allowed: &[String], origin: &str) -> bool {
-    if allowed.is_empty() {
-        return true;
-    }
-    allowed.iter().any(|o| o == "*" || o == origin)
+    cors_explicitly_allows(allowed, origin)
 }
 
 fn cors_explicitly_allows(allowed: &[String], origin: &str) -> bool {
@@ -26376,6 +26465,107 @@ first body
             body: Vec::new(),
             trailers: Vec::new(),
             peer_addr,
+        }
+    }
+
+    #[test]
+    fn security_http_startup_requires_auth_and_explicit_trust() {
+        let mut config = mcp_agent_mail_core::Config::default();
+        assert!(validate_http_security(&config).is_err());
+        config.http_bearer_token = Some("a".repeat(32));
+        assert!(validate_http_security(&config).is_ok());
+        config.http_allow_localhost_unauthenticated = true;
+        assert!(validate_http_security(&config).is_err());
+        config.http_allow_localhost_unauthenticated = false;
+        config.http_cors_origins = vec!["*".to_string()];
+        assert!(validate_http_security(&config).is_err());
+        config.http_cors_origins.clear();
+        config.http_jwt_enabled = true;
+        config.http_jwt_secret = Some("b".repeat(32));
+        assert!(validate_http_security(&config).is_err());
+        config.http_jwt_issuer = Some("https://issuer.example".to_string());
+        config.http_jwt_audience = Some("agent-mail".to_string());
+        config.http_jwt_jwks_url = Some("http://keys.example/jwks".to_string());
+        assert!(validate_http_security(&config).is_err());
+        config.http_jwt_jwks_url = Some("http://127.0.0.1:9000/jwks".to_string());
+        assert!(validate_http_security(&config).is_ok());
+        config.app_environment = mcp_agent_mail_core::AppEnvironment::Production;
+        assert!(validate_http_security(&config).is_err());
+        config.http_jwt_jwks_url = Some("https://keys.example/jwks".to_string());
+        assert!(validate_http_security(&config).is_ok());
+    }
+
+    #[test]
+    fn security_sensitive_routes_reject_foreign_origins_before_dispatch() {
+        let state = build_state(mcp_agent_mail_core::Config {
+            http_bearer_token: Some("a".repeat(32)),
+            ..mcp_agent_mail_core::Config::default()
+        });
+        for path in [
+            "/mail",
+            "/mail/api/unified-inbox",
+            "/mail/ws-state",
+            "/mail/archive/browser/project/file",
+            "/mcp/",
+        ] {
+            let request = make_request(
+                Http1Method::Get,
+                path,
+                &[
+                    ("host", "localhost:8765"),
+                    ("origin", "https://evil.example"),
+                ],
+            );
+            let response = block_on(state.handle_inner(request));
+            assert_eq!(response.status, 403, "{path}");
+            assert!(response_header(&response, "access-control-allow-origin").is_none());
+        }
+        let local = make_request(Http1Method::Get, "/mail", &[("host", "localhost:8765")]);
+        assert!(origin_is_trusted(&local, "http://localhost:8765", &[]));
+        assert!(!origin_is_trusted(&local, "https://localhost:8765", &[]));
+        assert!(!origin_is_trusted(&local, "http://localhost:8766", &[]));
+    }
+
+    #[test]
+    fn security_jwt_signed_claims_require_scoped_bounded_lifetime() {
+        let secret = "a".repeat(32);
+        let state = build_state(mcp_agent_mail_core::Config {
+            http_jwt_enabled: true,
+            http_jwt_secret: Some(secret.clone()),
+            http_jwt_issuer: Some("issuer".to_string()),
+            http_jwt_audience: Some("mailbox".to_string()),
+            ..mcp_agent_mail_core::Config::default()
+        });
+        let now = mcp_agent_mail_db::now_micros() / 1_000_000;
+        let valid = serde_json::json!({
+            "iss": "issuer", "aud": "mailbox", "iat": now - 1,
+            "exp": now + 300, "role": "reader"
+        });
+        let check = |claims: &serde_json::Value| {
+            let authorization = format!("Bearer {}", hs256_token(secret.as_bytes(), claims));
+            let request = make_request(
+                Http1Method::Get,
+                "/mail",
+                &[("authorization", &authorization)],
+            );
+            block_on(state.decode_jwt_with_cx(&Cx::for_testing(), &request)).is_ok()
+        };
+        assert!(check(&valid));
+        for field in ["exp", "iat", "iss", "aud"] {
+            let mut claims = valid.clone();
+            claims.as_object_mut().unwrap().remove(field);
+            assert!(!check(&claims), "missing {field}");
+        }
+        for (field, value) in [
+            ("exp", serde_json::json!(now - 1)),
+            ("exp", serde_json::json!(now + 7200)),
+            ("iat", serde_json::json!(now + 60)),
+            ("iss", serde_json::json!("other")),
+            ("aud", serde_json::json!("other")),
+        ] {
+            let mut claims = valid.clone();
+            claims[field] = value;
+            assert!(!check(&claims), "invalid {field}");
         }
     }
 
