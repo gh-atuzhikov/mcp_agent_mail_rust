@@ -32722,15 +32722,54 @@ mod tests {
         );
     }
 
+    fn checkpointed_startup_recovery_fixture(
+        seed: &Path,
+        storage_root: &Path,
+    ) -> (Vec<(i64, i64, String)>, i64) {
+        seed_reconstructed_primary_from_archive(seed, storage_root);
+        let source = DbConn::open_file(seed.to_str().unwrap()).unwrap();
+        source
+            .execute_raw("UPDATE message_recipients SET read_ts = 1000000, ack_ts = 2000000")
+            .unwrap();
+        let identities = source
+            .query_sync("SELECT id, project_id, name FROM agents ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("id").unwrap(),
+                    row.get_named("project_id").unwrap(),
+                    row.get_named("name").unwrap(),
+                )
+            })
+            .collect();
+        let recipient: i64 = source
+            .query_sync("SELECT agent_id FROM message_recipients", &[])
+            .unwrap()[0]
+            .get_named("agent_id")
+            .unwrap();
+        // Seal the intact mailbox's real identities, receipts and cursor
+        // authority before losing the live primary. Archive-only salvage
+        // without these witnesses must continue to refuse state loss.
+        crate::reconstruct_state::checkpoint_cursor(&source, storage_root).unwrap();
+        crate::reconstruct_state::record_issued_cursor(storage_root, 70_000).unwrap();
+        let checkpoint = crate::recovery_state::ensure_checkpoint(&source, storage_root).unwrap();
+        assert_eq!(checkpoint.receipts, 1);
+        crate::close_db_conn(source, "seal startup recovery fixture");
+        (identities, recipient)
+    }
+
     #[test]
     fn startup_integrity_check_recovers_corrupt_primary_under_admission() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+            .expect("canonical tempdir");
         let primary = dir.path().join("startup_corrupt.db");
         let storage_root = dir.path().join("archive");
         // Archive-aware startup must restore durable mail, never turn an
         // unrecoverable mailbox into an empty healthy database. Reuse the
         // real archive fixture, with its seed DB outside the primary family.
-        seed_reconstructed_primary_from_archive(&dir.path().join("seed.db"), &storage_root);
+        let (identities_before, recipient) =
+            checkpointed_startup_recovery_fixture(&dir.path().join("seed.db"), &storage_root);
         std::fs::write(&primary, b"not-a-sqlite-file").expect("write corrupt file");
         let breaker_lock = crate::recovery_breaker::breaker_lock_path(&primary);
         assert!(
@@ -32778,6 +32817,32 @@ mod tests {
             rows[0].get_named::<String>("body_md").unwrap().trim(),
             "first body"
         );
+        let identities = recovered
+            .query_sync("SELECT id, project_id, name FROM agents ORDER BY id", &[])
+            .unwrap();
+        assert_eq!(identities.len(), identities_before.len());
+        for (row, (id, project, name)) in identities.iter().zip(identities_before) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), id);
+            assert_eq!(row.get_named::<i64>("project_id").unwrap(), project);
+            assert_eq!(row.get_named::<String>("name").unwrap(), name);
+        }
+        let receipts = recovered
+            .query_sync(
+                "SELECT agent_id, read_ts, ack_ts FROM message_recipients",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].get_named::<i64>("agent_id").unwrap(), recipient);
+        assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 1_000_000);
+        assert_eq!(receipts[0].get_named::<i64>("ack_ts").unwrap(), 2_000_000);
+        let cursors = recovered
+            .query_sync(
+                "SELECT MIN(pruned_through_seq) AS floor FROM inbox_delivery_cursor_state",
+                &[],
+            )
+            .unwrap();
+        assert!(cursors[0].get_named::<i64>("floor").unwrap() > 70_000);
         assert!(
             std::fs::read_dir(dir.path())
                 .expect("read recovery artifacts")
