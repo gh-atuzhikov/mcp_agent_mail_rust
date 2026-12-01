@@ -2089,7 +2089,7 @@ mod tests {
         let activity = mcp_agent_mail_db::iso_to_micros("2026-10-28T00:00:01Z").unwrap();
         conn.execute_sync(
             "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
-             (1,1,'Alice','coder','test',?,?),(2,1,'Bob','coder','test',?,?)",
+             (1,1,'Alice','coder','test',?1,?2),(2,1,'Bob','coder','test',?3,?4)",
             &[
                 mcp_agent_mail_db::sqlmodel::Value::BigInt(inception),
                 mcp_agent_mail_db::sqlmodel::Value::BigInt(activity),
