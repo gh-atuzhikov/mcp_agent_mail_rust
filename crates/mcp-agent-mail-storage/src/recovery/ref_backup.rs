@@ -332,8 +332,10 @@ mod tests {
         let name = std::ffi::OsString::from_vec(b"bad-\xff".to_vec());
         let source = repo.path().join("refs/temp").join(name);
         if let Err(error) = std::fs::write(&source, format!("{}\n", finding.target_sha)) {
-            assert!(cfg!(target_os = "macos"));
-            assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
+            assert_eq!(
+                (cfg!(target_os = "macos"), error.raw_os_error()),
+                (true, Some(nix::libc::EILSEQ))
+            );
             assert!(
                 !source.exists(),
                 "native rejection cannot publish an invalid ref"

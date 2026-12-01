@@ -399,8 +399,7 @@ mod runtime_tests {
     fn check_path_detection(case: &str) {
         let native_rejection = std::env::var_os("AM_TEST_NON_UTF8_PATH_REJECTED").is_some();
         if native_rejection {
-            assert!(cfg!(target_os = "macos"));
-            assert_eq!(case, "non_utf8");
+            assert_eq!((cfg!(target_os = "macos"), case), (true, "non_utf8"));
             let path = std::env::var_os("PATH").unwrap();
             let bin = std::env::split_paths(&path).next().unwrap();
             let error = std::fs::create_dir_all(&bin).unwrap_err();
@@ -580,8 +579,7 @@ mod runtime_tests {
             project.join("bin")
         };
         if let Err(error) = std::fs::create_dir_all(&bin) {
-            assert!(cfg!(target_os = "macos"));
-            assert_eq!(case, "non_utf8");
+            assert_eq!((cfg!(target_os = "macos"), case), (true, "non_utf8"));
             assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
             assert!(!bin.exists());
             assert_eq!(std::fs::read_dir(project).unwrap().count(), 0);

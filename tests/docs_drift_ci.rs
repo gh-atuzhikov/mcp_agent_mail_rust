@@ -173,11 +173,12 @@ mod container_release_contract {
         })
     }
 
-    /// The reviewed registry archives' .cargo_vcs_info.json all identify this
+    /// The reviewed registry archives' `.cargo_vcs_info.json` all identify this
     /// release commit. Bind their exact checksums, versions and declarations;
     /// the source container consumes this graph with `--locked`.
     #[test]
     fn cargo_frankensearch_declarations_match_the_dist_commit() {
+        const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
         let dist = read(".github/workflows/dist.yml");
         let dist_commit = assigned_value(&dist, "FRANKENSEARCH_COMMIT", ':')
             .expect("dist.yml declares FRANKENSEARCH_COMMIT");
@@ -227,7 +228,6 @@ mod container_release_contract {
                 "88785122f9c3a3fd7bd094935b274f20ebe2cc9b6c99b7cf2c9facc8efa798de",
             ),
         ];
-        const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
         let lock = read("Cargo.lock");
         let mut locked = std::collections::BTreeSet::new();
         for package in lock.split("[[package]]").skip(1) {

@@ -1766,8 +1766,10 @@ mod tests {
         let path = repo.path().join("refs/heads").join(name);
         let before = format!("{}\n", missing_oid());
         if let Err(error) = std::fs::write(&path, &before) {
-            assert!(cfg!(target_os = "macos"));
-            assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
+            assert_eq!(
+                (cfg!(target_os = "macos"), error.raw_os_error()),
+                (true, Some(nix::libc::EILSEQ))
+            );
             assert!(
                 !path.exists(),
                 "native rejection cannot publish an invalid ref"
