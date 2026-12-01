@@ -4,7 +4,7 @@
   "profiles": {
     "default-linux": {"host": "x86_64-unknown-linux-gnu", "target": "x86_64-unknown-linux-gnu", "sha256": "3314bf6242ef3945af4cc14f8df52dbca0e748bea70d05386d41cc6192fa18cb"},
     "default-macos": {"host": "aarch64-apple-darwin", "target": "aarch64-apple-darwin", "sha256": "e4cb871cda1e41565203d5197e54e0bf9d9318922cd1197d0cecca61e43b9bd3"},
-    "portable-linux": {"host": "x86_64-unknown-linux-gnu", "target": "x86_64-unknown-linux-gnu", "sha256": null},
+    "portable-linux": {"host": "x86_64-unknown-linux-gnu", "target": "x86_64-unknown-linux-gnu", "sha256": "b0320a52c27947b025e7e697531e66369df92f667d9a0df48beaec416f099ed1"},
     "portable-macos": {"host": "aarch64-apple-darwin", "target": "aarch64-apple-darwin", "sha256": "eb22ed1af68c7bfee98dc00abef42e456061656ed824dac52e4820287f27c08c"}
   },
   "advisories": {
