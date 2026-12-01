@@ -31067,13 +31067,12 @@ first body
                 ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
             ],
             |project_key| {
-                // Sessions, not HTTP auth, are under test (GH#349): without
-                // these the first tools/call got RBAC's 403 (no loopback peer),
-                // or initialize got 401 from a host's user-level config.env
-                // bearer token, and the session code never ran.
+                // Authenticate every request so the real HTTP role and session
+                // gates remain in the path under test.
                 let mut state = build_state(mcp_agent_mail_core::Config {
-                    http_rbac_enabled: false,
-                    http_bearer_token: None,
+                    http_rbac_enabled: true,
+                    http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
+                    http_rbac_writer_roles: vec!["writer".to_string()],
                     http_jwt_enabled: false,
                     ..mcp_agent_mail_core::Config::from_env()
                 });
@@ -31083,9 +31082,13 @@ first body
                     .expect("admit the state probe");
                 let post =
                     |method: &str, params: serde_json::Value, id: i64, session: Option<&str>| {
-                        let headers: Vec<(&str, &str)> = session
-                            .map(|session| vec![("Mcp-Session-Id", session)])
-                            .unwrap_or_default();
+                        let mut headers = vec![(
+                            "Authorization",
+                            "Bearer http-session-test-authentication-secret",
+                        )];
+                        if let Some(session) = session {
+                            headers.push(("Mcp-Session-Id", session));
+                        }
                         let mut req = make_request(Http1Method::Post, "/api", &headers);
                         req.body =
                             serde_json::to_vec(&JsonRpcRequest::new(method, Some(params), id))
@@ -31164,14 +31167,27 @@ first body
                     tool("create_agent_identity", identity.clone(), 3, Some(&session));
                 assert!(!failed, "{alice}");
                 let alice = alice["name"].as_str().expect("alice").to_string();
-                let (failed, bob) = tool("create_agent_identity", identity, 4, None);
+                let bob_init = post(
+                    "initialize",
+                    serde_json::json!({
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "bob-session-test", "version": "1"},
+                    }),
+                    13,
+                    None,
+                );
+                assert_eq!(bob_init.status, 200);
+                let bob_session = response_header(&bob_init, "mcp-session-id")
+                    .expect("Bob initializes a separate owned session");
+                let (failed, bob) = tool("create_agent_identity", identity, 4, Some(bob_session));
                 assert!(!failed, "{bob}");
                 let bob = bob["name"].as_str().expect("bob").to_string();
                 let (failed, policy) = tool(
                     "set_contact_policy",
                     serde_json::json!({"project_key": project_key, "agent_name": bob, "policy": "open"}),
                     5,
-                    None,
+                    Some(bob_session),
                 );
                 assert!(!failed, "{policy}");
 
@@ -31208,7 +31224,13 @@ first body
                 let mut end = make_request(
                     Http1Method::Delete,
                     "/api",
-                    &[("Mcp-Session-Id", session.as_str())],
+                    &[
+                        (
+                            "Authorization",
+                            "Bearer http-session-test-authentication-secret",
+                        ),
+                        ("Mcp-Session-Id", session.as_str()),
+                    ],
                 );
                 end.body = Vec::new();
                 assert_eq!(block_on(state.handle(end)).status, 204);
@@ -31252,9 +31274,12 @@ first body
         for scenario in ["unknown", "expired", "evicted", "principal", "restart"] {
             let mut state = build_state(mcp_agent_mail_core::Config {
                 messaging_session_identity: true,
-                http_rbac_enabled: false,
-                http_bearer_token: None,
-                http_jwt_enabled: false,
+                http_rbac_enabled: true,
+                http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
+                http_jwt_enabled: true,
+                http_jwt_secret: Some("http-session-test-jwt-signing-secret".to_string()),
+                http_jwt_issuer: Some("issuer".to_string()),
+                http_jwt_audience: Some("mailbox".to_string()),
                 http_cors_origins: vec!["https://client.example".to_string()],
                 ..Default::default()
             });
@@ -31264,7 +31289,8 @@ first body
                 Duration::from_secs(60)
             };
             state.http_sessions = http_sessions::HttpSessionRegistry::with_limits(1, ttl);
-            let principal = http_sessions::principal_digest(None);
+            let authorization = "Bearer http-session-test-authentication-secret";
+            let principal = http_sessions::principal_digest(Some(authorization));
             let (id, _) = state.http_sessions.create(principal).expect("session");
             if scenario == "evicted" {
                 state.http_sessions.create(principal).expect("new session");
@@ -31276,13 +31302,25 @@ first body
             } else {
                 &id
             };
-            let mut headers = vec![
+            let different_authorization = format!(
+                "Bearer {}",
+                hs256_token(
+                    b"http-session-test-jwt-signing-secret",
+                    &scoped_jwt_claims("other-client", "writer"),
+                )
+            );
+            let headers = vec![
+                (
+                    "Authorization",
+                    if scenario == "principal" {
+                        different_authorization.as_str()
+                    } else {
+                        authorization
+                    },
+                ),
                 ("Mcp-Session-Id", supplied_id),
                 ("Origin", "https://client.example"),
             ];
-            if scenario == "principal" {
-                headers.push(("Authorization", "Bearer different-principal"));
-            }
             let mut req = make_request(Http1Method::Post, "/api", &headers);
             req.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
                 .expect("serialize request");
@@ -31302,7 +31340,11 @@ first body
                 "client must be told to initialize again: {scenario}: {body}"
             );
 
-            let mut stateless = make_request(Http1Method::Post, "/api", &[]);
+            let mut stateless = make_request(
+                Http1Method::Post,
+                "/api",
+                &[("Authorization", authorization)],
+            );
             stateless.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 2_i64))
                 .expect("serialize stateless request");
             assert_eq!(block_on(state.handle(stateless)).status, 200, "{scenario}");
@@ -31313,20 +31355,22 @@ first body
     fn opt_in_http_sessions_publish_only_successful_initialization() {
         let mut state = build_state(mcp_agent_mail_core::Config {
             messaging_session_identity: true,
-            http_rbac_enabled: false,
-            http_bearer_token: None,
+            http_rbac_enabled: true,
+            http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
             http_jwt_enabled: false,
             ..Default::default()
         });
         state.http_sessions =
             http_sessions::HttpSessionRegistry::with_limits(1, Duration::from_secs(60));
-        let principal = http_sessions::principal_digest(None);
+        let authorization = "Bearer http-session-test-authentication-secret";
+        let principal = http_sessions::principal_digest(Some(authorization));
         let (original, original_state) = state.http_sessions.create(principal).expect("session");
         original_state.set("preserved", 7_i64);
         let post = |request: &JsonRpcRequest, session: Option<&str>| {
-            let headers: Vec<(&str, &str)> = session
-                .map(|id| vec![("Mcp-Session-Id", id)])
-                .unwrap_or_default();
+            let mut headers = vec![("Authorization", authorization)];
+            if let Some(id) = session {
+                headers.push(("Mcp-Session-Id", id));
+            }
             let mut req = make_request(Http1Method::Post, "/api", &headers);
             req.body = serde_json::to_vec(request).expect("serialize request");
             block_on(state.handle(req))
@@ -31377,12 +31421,22 @@ first body
     fn disabled_http_sessions_keep_stateless_header_behavior() {
         let state = build_state(mcp_agent_mail_core::Config {
             messaging_session_identity: false,
-            http_rbac_enabled: false,
-            http_bearer_token: None,
+            http_rbac_enabled: true,
+            http_bearer_token: Some("http-session-test-authentication-secret".to_string()),
             http_jwt_enabled: false,
             ..Default::default()
         });
-        let mut req = make_request(Http1Method::Post, "/api", &[("Mcp-Session-Id", "ignored")]);
+        let mut req = make_request(
+            Http1Method::Post,
+            "/api",
+            &[
+                (
+                    "Authorization",
+                    "Bearer http-session-test-authentication-secret",
+                ),
+                ("Mcp-Session-Id", "ignored"),
+            ],
+        );
         req.body = serde_json::to_vec(&JsonRpcRequest::new("tools/list", None, 1_i64))
             .expect("serialize request");
         let resp = block_on(state.handle(req));
