@@ -1039,6 +1039,46 @@ fn owned_lexical_identity_triggers(
     Ok(owned)
 }
 
+fn owned_recovery_receipt_triggers(
+    rows: &[sqlmodel_core::Row],
+) -> Result<Vec<(String, String)>, SqlError> {
+    let mut owned = Vec::new();
+    for shared in [false, true] {
+        let table = if shared {
+            "project_mailbox_receipts"
+        } else {
+            "message_recipients"
+        };
+        let lane = if shared { "shared" } else { "direct" };
+        for update in [false, true] {
+            let suffix = if update { "update" } else { "insert" };
+            let name = format!("trg_recovery_{lane}_receipt_{suffix}");
+            let authored = recovery_receipt_outbox_trigger(shared, update);
+            let mut found = false;
+            for row in rows {
+                let actual_name = row.get_named::<String>("name")?;
+                if !actual_name.eq_ignore_ascii_case(&name) {
+                    continue;
+                }
+                let sql = row.get_named::<String>("sql")?;
+                if found
+                    || actual_name != name
+                    || row.get_named::<String>("type")? != "trigger"
+                    || row.get_named::<String>("tbl_name")? != table
+                    || !same_owned_creation_sql(&sql, &authored, "TRIGGER")
+                {
+                    return Err(SqlError::Custom(format!(
+                        "refuses unsupported definition of {name}; preserve or migrate this schema before retrying"
+                    )));
+                }
+                found = true;
+                owned.push((actual_name, sql));
+            }
+        }
+    }
+    Ok(owned)
+}
+
 /// Trigger replacement is allowed only for exact versions owned by Agent
 /// Mail. Preserve customized schemas by rejecting them before any DDL. A
 /// restored schema may already contain v36 without its ledger entry.
@@ -4815,14 +4855,22 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
-    // The base pass can install v36 before this deferred canonical rebuild.
-    // Its agent/project triggers live on other tables but reference messages;
-    // SQLite validates those references during ALTER TABLE ... RENAME.
-    let external_lexical = match conn.query(cx, PROJECT_EVENT_SCHEMA_SQL, &[]).await {
-        Outcome::Ok(rows) => match owned_lexical_identity_triggers(&rows) {
-            Ok(triggers) => triggers,
-            Err(error) => return Outcome::Err(error),
-        },
+    // The base pass can install v36/v38 before this deferred canonical rebuild.
+    // Their identity and receipt triggers live on other tables but reference
+    // messages; SQLite validates those references during ALTER TABLE ... RENAME.
+    // Capture only exact authored definitions before removing any dependency.
+    let external_triggers = match conn.query(cx, PROJECT_EVENT_SCHEMA_SQL, &[]).await {
+        Outcome::Ok(rows) => {
+            let mut triggers = match owned_lexical_identity_triggers(&rows) {
+                Ok(triggers) => triggers,
+                Err(error) => return Outcome::Err(error),
+            };
+            match owned_recovery_receipt_triggers(&rows) {
+                Ok(receipts) => triggers.extend(receipts),
+                Err(error) => return Outcome::Err(error),
+            }
+            triggers
+        }
         Outcome::Err(error) => return Outcome::Err(error),
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
@@ -4853,7 +4901,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         // only its verified authored definition during the DROP/RENAME gap.
         drops.push("DROP TRIGGER trg_inbox_delivery_cursor_delete".to_string());
     }
-    for (name, _) in &external_lexical {
+    for (name, _) in &external_triggers {
         drops.push(format!("DROP TRIGGER {name}"));
     }
     match execute_statements(cx, conn, &drops).await {
@@ -4879,7 +4927,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
     if let Some(sql) = external_cursor_delete {
         dependents.push(("trg_inbox_delivery_cursor_delete".to_string(), sql));
     }
-    dependents.extend(external_lexical);
+    dependents.extend(external_triggers);
 
     let carried = later_columns
         .iter()
@@ -8386,6 +8434,27 @@ mod tests {
             .into_result()
             .unwrap();
         assert_eq!(gh382_lexical_clock(conn), (initial.0 + 2, initial.1 + 2));
+        for sql in [
+            "UPDATE message_recipients SET read_ts=777 WHERE message_id=1 AND agent_id=2",
+            "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(2,2,778,779)",
+        ] {
+            conn.execute(cx, sql, &[])
+                .await
+                .into_result()
+                .expect("restored receipt triggers remain operational after the rebuild");
+        }
+        let receipts = conn
+            .query_sync(
+                "SELECT shared,read_ts,ack_ts FROM recovery_receipt_outbox ORDER BY shared",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(receipts.len(), 2);
+        assert_eq!(receipts[0].get_named::<i64>("shared").unwrap(), 0);
+        assert_eq!(receipts[0].get_named::<i64>("read_ts").unwrap(), 777);
+        assert_eq!(receipts[1].get_named::<i64>("shared").unwrap(), 1);
+        assert_eq!(receipts[1].get_named::<i64>("read_ts").unwrap(), 778);
+        assert_eq!(receipts[1].get_named::<i64>("ack_ts").unwrap(), 779);
     }
 
     #[test]
@@ -8519,6 +8588,13 @@ mod tests {
                     authored.replace("'block_all'", "'BLOCK_ALL'"),
                 ],
                 "unsupported definition of trg_inbox_delivery_cursor_delete",
+            ),
+            (
+                vec![
+                    "DROP TRIGGER trg_recovery_direct_receipt_insert".to_string(),
+                    "CREATE TRIGGER trg_recovery_direct_receipt_insert AFTER INSERT ON message_recipients BEGIN SELECT 1; END".to_string(),
+                ],
+                "unsupported definition of trg_recovery_direct_receipt_insert",
             ),
             (
                 vec![
