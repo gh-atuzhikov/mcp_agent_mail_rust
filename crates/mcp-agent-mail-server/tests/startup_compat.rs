@@ -1,9 +1,8 @@
 //! Startup / transport compatibility lock tests (br-3vwi.13.9).
 //!
 //! These tests enforce the externally observed MCP startup and transport behavior
-//! so that existing operator workflows and legacy client configurations are never
-//! silently broken. If any of these tests fail, it means a compatibility-breaking
-//! change has been introduced and requires explicit approval + migration rationale.
+//! while retaining the approved security migration: HTTP startup requires
+//! credentials and the legacy localhost bypass flag is rejected.
 //!
 //! Contract surface:
 //!   - Default port 8765, default host 127.0.0.1
@@ -12,7 +11,7 @@
 //!   - Health endpoints bypass auth: `/health/liveness`, `/health/readiness`, `/healthz`
 //!   - OAuth well-known at `/.well-known/oauth-authorization-server`
 //!   - Bearer token auth with exact header match
-//!   - Localhost unauthenticated bypass (default: disabled unless explicitly configured)
+//!   - Localhost unauthenticated bypass disabled; explicit enablement rejected at startup
 //!   - `/mail` web UI coexists with MCP endpoint on same server
 //!   - JSON-RPC 2.0 protocol for MCP `initialize` handshake
 //!   - Error response format: `{"detail": "..."}` for HTTP errors
@@ -60,8 +59,7 @@ fn compat_localhost_unauthenticated_disabled_by_default() {
     let config = Config::default();
     assert!(
         !config.http_allow_localhost_unauthenticated,
-        "COMPAT LOCK: Localhost bypass MUST be opt-in. \
-         The default has no bearer token, so local clients still connect without requiring this bypass."
+        "Localhost bypass must remain disabled; HTTP startup rejects its enablement."
     );
 }
 
@@ -70,8 +68,7 @@ fn compat_bearer_token_none_by_default() {
     let config = Config::default();
     assert!(
         config.http_bearer_token.is_none(),
-        "COMPAT LOCK: Bearer token MUST be None by default. \
-         Setting a default token would break all existing unauthenticated local clients."
+        "Credentials must be supplied by the operator; a default config cannot start HTTP."
     );
 }
 

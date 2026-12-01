@@ -29451,7 +29451,7 @@ first body
                     "https://b.example.test".to_string(),
                 ],
                 http_cors_allow_credentials: true,
-                http_bearer_token: None,
+                http_bearer_token: Some("cors-test-authentication-secret-32bytes".to_string()),
                 database_url: "sqlite:///:memory:".to_string(),
                 ..Default::default()
             });
@@ -29467,9 +29467,20 @@ first body
                     (Http1Method::Options, "/api/", 204),
                     (Http1Method::Get, "/web-dashboard", 501),
                 ] {
-                    let headers = origin.map(|origin| ("Origin", origin));
-                    let request = make_request(method, path, headers.as_slice());
+                    let mut headers = vec![(
+                        "Authorization",
+                        "Bearer cors-test-authentication-secret-32bytes",
+                    )];
+                    if let Some(origin) = origin {
+                        headers.push(("Origin", origin));
+                    }
+                    let request = make_request(method, path, &headers);
                     let response = block_on(state.handle(request));
+                    let expected_status = if origin == Some("https://denied.example.test") {
+                        403
+                    } else {
+                        expected_status
+                    };
                     assert_eq!(response.status, expected_status, "route {path}");
                     assert_eq!(
                         response_header(&response, "vary"),
@@ -29500,7 +29511,7 @@ first body
     fn cors_preflight_includes_configured_headers() {
         let config = mcp_agent_mail_core::Config {
             http_cors_enabled: true,
-            http_cors_origins: vec!["*".to_string()],
+            http_cors_origins: vec!["http://example.com".to_string()],
             http_cors_allow_methods: vec!["*".to_string()],
             http_cors_allow_headers: vec!["*".to_string()],
             http_cors_allow_credentials: false,
@@ -29520,7 +29531,7 @@ first body
         assert!(resp.status == 200 || resp.status == 204);
         assert_eq!(
             response_header(&resp, "access-control-allow-origin"), // ubs:ignore — wildcard test explicitly disables credentials and checks their absence below
-            Some("*")
+            Some("http://example.com")
         );
         assert_eq!(
             response_header(&resp, "access-control-allow-methods"),
@@ -29538,7 +29549,7 @@ first body
     fn cors_headers_present_on_normal_responses() {
         let config = mcp_agent_mail_core::Config {
             http_cors_enabled: true,
-            http_cors_origins: vec!["*".to_string()],
+            http_cors_origins: vec!["http://example.com".to_string()],
             ..Default::default()
         };
         let state = build_state(config);
@@ -29551,7 +29562,7 @@ first body
         assert_eq!(resp.status, 200);
         assert_eq!(
             response_header(&resp, "access-control-allow-origin"),
-            Some("*")
+            Some("http://example.com")
         );
     }
 
@@ -29790,8 +29801,8 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("mail-rbac-jwt".to_string()),
             http_jwt_jwks_url: None,
-            http_jwt_issuer: None,
-            http_jwt_audience: None,
+            http_jwt_issuer: Some("issuer".to_string()),
+            http_jwt_audience: Some("mailbox".to_string()),
             http_jwt_algorithms: vec!["HS256".to_string()],
             http_jwt_role_claim: "role".to_string(),
             http_rbac_enabled: true,
@@ -29821,6 +29832,61 @@ first body
         req
     }
 
+    fn scoped_jwt_test_config() -> mcp_agent_mail_core::Config {
+        mcp_agent_mail_core::Config {
+            http_jwt_enabled: true,
+            http_jwt_secret: Some("secret".to_string()),
+            http_jwt_issuer: Some("issuer".to_string()),
+            http_jwt_audience: Some("mailbox".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn scoped_jwt_claims(subject: &str, role: &str) -> serde_json::Value {
+        let now = chrono::Utc::now().timestamp();
+        serde_json::json!({
+            "sub": subject, "role": role, "iss": "issuer", "aud": "mailbox",
+            "iat": now, "exp": now + 300,
+        })
+    }
+
+    fn local_browser_get(uri: &str) -> Http1Request {
+        make_request_with_peer_addr(
+            Http1Method::Get,
+            uri,
+            &[("Host", "127.0.0.1:8765")],
+            Some(SocketAddr::from(([127, 0, 0, 1], 1234))),
+        )
+    }
+
+    #[test]
+    fn jwt_requires_each_scoping_and_lifetime_claim() {
+        let state = build_state(scoped_jwt_test_config());
+        let json_rpc = JsonRpcRequest::new("tools/list", None, 1);
+        let check_claims = |claims: &serde_json::Value| {
+            let auth = format!("Bearer {}", hs256_token(b"secret", claims));
+            let req = make_request_with_peer_addr(
+                Http1Method::Post,
+                "/api/",
+                &[("Authorization", auth.as_str())],
+                Some(SocketAddr::from(([10, 0, 0, 1], 1234))),
+            );
+            block_on(state.check_rbac_and_rate_limit(&req, &json_rpc))
+        };
+        let claims = scoped_jwt_claims("user-123", "writer");
+        assert!(check_claims(&claims).is_none(), "valid control must pass");
+        for required in ["iss", "aud", "iat", "exp"] {
+            let mut incomplete = claims.clone();
+            incomplete
+                .as_object_mut()
+                .expect("claims object")
+                .remove(required);
+            let resp = check_claims(&incomplete)
+                .unwrap_or_else(|| panic!("missing {required} must be rejected"));
+            assert_unauthorized(&resp);
+        }
+    }
+
     #[test]
     fn mail_conversations_reject_invalid_auth_before_mailbox_admission() {
         with_serialized_tool_dispatch_env(&[], |_| {
@@ -29831,7 +29897,7 @@ first body
             let state = build_state(config);
             let forged_jwt = format!(
                 "Bearer {}",
-                hs256_token(b"wrong-secret", &serde_json::json!({"role": "reader"}))
+                hs256_token(b"wrong-secret", &scoped_jwt_claims("reader", "reader"))
             );
             for uri in [
                 "/mail/2/threads",
@@ -29931,7 +29997,7 @@ first body
         with_mail_conversation_http_fixture(|state, pool| async move {
             let reader = format!(
                 "Bearer {}",
-                hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "reader"}))
+                hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("reader", "reader"))
             );
             for (uri, authorization, present, absent) in [
                 (
@@ -29948,7 +30014,7 @@ first body
                 ),
                 (
                     "/mail/2/threads?token=mail-rbac-static",
-                    None,
+                    Some("Bearer mail-rbac-static"),
                     "Numeric slug reply",
                     "Other project conversation",
                 ),
@@ -29966,7 +30032,7 @@ first body
                 ),
                 (
                     "/mail/other-project/thread/shared?token=mail-rbac-static",
-                    None,
+                    Some("Bearer mail-rbac-static"),
                     "PRIVATE_OTHER_PROJECT_BODY",
                     "PRIVATE_NUMERIC_PROJECT_BODY",
                 ),
@@ -30131,7 +30197,7 @@ first body
             assert!(mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env()).is_none());
 
             for role in ["reader", "unknown", "writer"] {
-                let token = hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": role}));
+                let token = hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("operator", role));
                 let auth = format!("Bearer {token}");
                 for (uri, body) in [
                     ("/mail/p/inbox/BlueLake/mark-read", r#"{"message_ids":[1]}"#),
@@ -30240,11 +30306,11 @@ first body
                         .count();
                     let reader = format!(
                         "Bearer {}",
-                        hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "reader"}))
+                        hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("reader", "reader"))
                     );
                     let writer = format!(
                         "Bearer {}",
-                        hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "mail-operator"}))
+                        hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("writer", "mail-operator"))
                     );
                     let overseer_body = r#"{"intent":"human_overseer_send","recipients":["BlueLake"],"subject":"RBAC","body_md":"Test","reason":"Regression"}"#;
                     for (uri, body) in [
@@ -30272,24 +30338,31 @@ first body
                     assert_eq!(state.handle(get).await.status, 200, "reader GET stays available");
                     assert_eq!(snapshot(&cx, &pool).await, before);
 
-                    // Exercise the actual write handler for all three accepted
-                    // credentials, including browser-only query authentication.
+                    // Header credentials authorize writes; a legacy query string
+                    // is ignored even when its accompanying header is valid.
                     for (uri, auth, id) in [
                         ("/mail/p/inbox/BlueLake/mark-read", Some(writer.as_str()), 1),
                         ("/mail/p/inbox/BlueLake/mark-read", Some("Bearer mail-rbac-static"), 2),
-                        ("/mail/p/inbox/BlueLake/mark-read?token=mail-rbac-static", None, 3),
+                        ("/mail/p/inbox/BlueLake/mark-read?token=mail-rbac-static", Some("Bearer mail-rbac-static"), 3),
                     ] {
                         let body = format!(r#"{{"message_ids":[{id}]}}"#);
                         let resp = state.handle(mail_rbac_post(uri, auth, &body)).await;
                         assert_eq!(resp.status, 200, "authorized route {uri}: {:?}", resp.body);
                         assert_eq!(snapshot(&cx, &pool).await.2, id);
                     }
-                    let sent = state.handle(mail_rbac_post(
+                    let spoofed = state.handle(mail_rbac_post(
                         "/mail/p/overseer/send?token=mail-rbac-static",
                         Some(&reader),
                         overseer_body,
                     )).await;
-                    assert_eq!(sent.status, 200, "browser static token retains writer authority");
+                    assert_eq!(spoofed.status, 403, "query token must not elevate a reader");
+                    assert_eq!(snapshot(&cx, &pool).await, (3, 2, 3, 3, "suggested".to_string()));
+                    let sent = state.handle(mail_rbac_post(
+                        "/mail/p/overseer/send",
+                        Some(&writer),
+                        overseer_body,
+                    )).await;
+                    assert_eq!(sent.status, 200, "authenticated writer retains authority");
                     assert_eq!(snapshot(&cx, &pool).await, (4, 3, 3, 4, "suggested".to_string()));
                     let sibling = state.handle(mail_rbac_post(
                         "/mail/api/projects/1/siblings/2",
@@ -30317,27 +30390,25 @@ first body
             let uri = "/mail/p/overseer/send";
             let reader = format!(
                 "Bearer {}",
-                hs256_token(b"mail-rbac-jwt", &serde_json::json!({"role": "reader"}))
+                hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("reader", "reader"))
             );
             let writer = format!(
                 "Bearer {}",
                 hs256_token(
                     b"mail-rbac-jwt",
-                    &serde_json::json!({"role": "mail-operator"})
+                    &scoped_jwt_claims("writer", "mail-operator")
                 )
             );
-            let expired = format!(
-                "Bearer {}",
-                hs256_token(
-                    b"mail-rbac-jwt",
-                    &serde_json::json!({"role": "mail-operator", "exp": 1})
-                )
-            );
+            let mut expired_claims = scoped_jwt_claims("writer", "mail-operator");
+            let now = chrono::Utc::now().timestamp();
+            expired_claims["iat"] = serde_json::json!(now - 300);
+            expired_claims["exp"] = serde_json::json!(now - 1);
+            let expired = format!("Bearer {}", hs256_token(b"mail-rbac-jwt", &expired_claims));
             let wrong_secret = format!(
                 "Bearer {}",
                 hs256_token(
                     b"other-secret",
-                    &serde_json::json!({"role": "mail-operator"})
+                    &scoped_jwt_claims("writer", "mail-operator")
                 )
             );
 
@@ -30385,8 +30456,7 @@ first body
             let payload: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
             assert_eq!(payload["detail"], "cross-origin request rejected");
 
-            // Query tokens authenticate the browser only. A valid reader JWT
-            // must not gain writer privileges by adding the same token to MCP.
+            // URL credentials never elevate an authenticated reader.
             let mut mcp = mail_rbac_post("/api?token=mail-rbac-static", Some(&reader), "");
             mcp.body = serde_json::to_vec(&JsonRpcRequest::new(
                 "tools/call",
@@ -30424,14 +30494,14 @@ first body
                 http_jwt_enabled: false,
                 ..config.clone()
             });
-            for (path, auth) in [
-                (uri, Some("Bearer mail-rbac-static")),
-                ("/mail/p/overseer/send?token=mail-rbac-static", None),
+            for (path, auth, status) in [
+                (uri, Some("Bearer mail-rbac-static"), 400),
+                ("/mail/p/overseer/send?token=mail-rbac-static", None, 401),
             ] {
                 assert_eq!(
                     block_on(static_only.handle(mail_rbac_post(path, auth, "not json"))).status,
-                    400,
-                    "static credentials retain writer roles with JWT disabled"
+                    status,
+                    "static header credentials retain writer roles; URL credentials never authenticate"
                 );
             }
 
@@ -30444,8 +30514,8 @@ first body
                 req.peer_addr = Some(SocketAddr::from(([127, 0, 0, 1], 1234)));
                 assert_eq!(
                     block_on(local.handle(req)).status,
-                    400,
-                    "explicit local bypass remains complete"
+                    401,
+                    "legacy local bypass never authenticates missing or malformed credentials"
                 );
             }
             let mut forwarded = mail_rbac_post(uri, Some(&reader), "not json");
@@ -30468,13 +30538,13 @@ first body
             loopback.peer_addr = Some(SocketAddr::from(([127, 0, 0, 1], 1234)));
             assert_eq!(
                 block_on(no_auth.handle(loopback)).status,
-                400,
-                "direct no-auth loopback keeps writer access"
+                401,
+                "direct loopback access requires credentials"
             );
             assert_eq!(
                 block_on(no_auth.handle(mail_rbac_post(uri, None, "not json"))).status,
-                403,
-                "remote no-auth clients keep the default reader role"
+                401,
+                "remote no-auth clients receive no role"
             );
         });
     }
@@ -30519,7 +30589,7 @@ first body
     }
 
     #[test]
-    fn bearer_auth_localhost_bypass_applies_and_forwarded_headers_disable_it() {
+    fn bearer_auth_rejects_localhost_bypass_with_or_without_forwarded_headers() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("secret".to_string()),
             http_allow_localhost_unauthenticated: true,
@@ -30528,10 +30598,10 @@ first body
         let state = build_state(config);
         let local = SocketAddr::from(([127, 0, 0, 1], 1234));
 
-        // Localhost without forwarded headers bypasses bearer auth.
+        // A loopback peer never substitutes for a credential.
         let req_local = make_request_with_peer_addr(Http1Method::Get, "/api/", &[], Some(local));
         let resp_local = block_on(state.handle(req_local));
-        assert_eq!(resp_local.status, 405);
+        assert_eq!(resp_local.status, 401);
 
         // Forwarded headers disable bypass; missing auth must be 401.
         let req_forwarded = make_request_with_peer_addr(
@@ -30592,7 +30662,7 @@ first body
     }
 
     #[test]
-    fn localhost_bypass_requires_local_peer_and_no_forwarded_headers() {
+    fn localhost_authentication_requires_credentials_for_all_peer_shapes() {
         let config = mcp_agent_mail_core::Config {
             http_allow_localhost_unauthenticated: true,
             ..Default::default()
@@ -30607,7 +30677,7 @@ first body
             &[],
             Some(local_peer),
         );
-        assert!(state.allow_local_unauthenticated(&req));
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
 
         let req_forwarded = make_request_with_peer_addr(
             Http1Method::Get,
@@ -30615,7 +30685,12 @@ first body
             &[("X-Forwarded-For", "1.2.3.4")],
             Some(local_peer),
         );
-        assert!(!state.allow_local_unauthenticated(&req_forwarded));
+        assert_eq!(
+            block_on(state.check_bearer_auth(&req_forwarded))
+                .unwrap()
+                .status,
+            401
+        );
 
         let req_host_header = make_request_with_peer_addr(
             Http1Method::Get,
@@ -30623,7 +30698,12 @@ first body
             &[("Host", "localhost")],
             Some(non_local_peer),
         );
-        assert!(!state.allow_local_unauthenticated(&req_host_header));
+        assert_eq!(
+            block_on(state.check_bearer_auth(&req_host_header))
+                .unwrap()
+                .status,
+            401
+        );
     }
 
     #[test]
@@ -30646,10 +30726,7 @@ first body
         let state = build_state(config);
         let ipv6_loopback: SocketAddr = "[::1]:9000".parse().expect("ipv6 loopback");
         let req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(ipv6_loopback));
-        assert!(
-            state.allow_local_unauthenticated(&req),
-            "::1 must be recognized as localhost"
-        );
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
     }
 
     #[test]
@@ -30661,10 +30738,7 @@ first body
         let state = build_state(config);
         let local = SocketAddr::from(([127, 0, 0, 1], 1234));
         let req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(local));
-        assert!(
-            !state.allow_local_unauthenticated(&req),
-            "when config disabled, localhost must not bypass"
-        );
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
     }
 
     #[test]
@@ -30675,16 +30749,13 @@ first body
         };
         let state = build_state(config);
         let req = make_request(Http1Method::Post, "/api", &[]);
-        assert!(
-            !state.allow_local_unauthenticated(&req),
-            "missing peer_addr must not bypass"
-        );
+        assert_eq!(block_on(state.check_bearer_auth(&req)).unwrap().status, 401);
     }
 
     // ── Base path Authorization injection (br-1bm.4.4) ────────────────────
 
     #[test]
-    fn base_passthrough_injects_authorization_for_localhost_only_on_base_no_slash() {
+    fn base_passthrough_never_synthesizes_localhost_authorization() {
         let config = mcp_agent_mail_core::Config {
             http_path: "/api/".to_string(),
             http_bearer_token: Some("secret".to_string()),
@@ -30696,33 +30767,12 @@ first body
 
         let local = SocketAddr::from(([127, 0, 0, 1], 1234));
 
-        // Base without slash: inject Authorization when missing.
-        let mut req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(local));
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &config,
-            &mut req,
-            "/api",
-            &base_no_slash,
-        );
-        assert_eq!(
-            header_value(&req, "authorization"),
-            Some("Bearer secret"),
-            "localhost base passthrough should synthesize Authorization"
-        );
-
-        // Base with trailing slash: do not inject (legacy injection is only on base_no_slash).
-        let mut req_slash =
-            make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(local));
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &config,
-            &mut req_slash,
-            "/api/",
-            &base_no_slash,
-        );
-        assert!(
-            header_value(&req_slash, "authorization").is_none(),
-            "base_with_slash should not synthesize Authorization"
-        );
+        let state = build_state(config);
+        for path in ["/api", "/api/"] {
+            let req = make_request_with_peer_addr(Http1Method::Post, path, &[], Some(local));
+            assert!(header_value(&req, "authorization").is_none());
+            assert_eq!(block_on(state.handle(req)).status, 401);
+        }
     }
 
     #[test]
@@ -30733,17 +30783,11 @@ first body
             http_allow_localhost_unauthenticated: true,
             ..Default::default()
         };
-        let base_no_slash = normalize_base_path(&config.http_path);
         let non_local = SocketAddr::from(([10, 0, 0, 1], 1234));
-
-        let mut req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(non_local));
-        maybe_inject_localhost_authorization_for_base_passthrough(
-            &config,
-            &mut req,
-            "/api",
-            &base_no_slash,
-        );
+        let state = build_state(config);
+        let req = make_request_with_peer_addr(Http1Method::Post, "/api", &[], Some(non_local));
         assert!(header_value(&req, "authorization").is_none());
+        assert_eq!(block_on(state.handle(req)).status, 401);
     }
 
     // ── Stateless dispatch tests (br-1bm.4.5) ────────────────────────────
@@ -31772,11 +31816,11 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -31822,11 +31866,9 @@ first body
     }
 
     #[test]
-    fn fresh_loopback_no_auth_server_does_not_forbid_send_message() {
-        // This is the config produced by a fresh `am serve-http`: the default
-        // listener is loopback and neither bearer nor JWT auth is configured.
-        // The request still exercises the actual HTTP JSON-RPC RBAC path rather
-        // than calling the role helper directly.
+    fn loopback_no_auth_server_rejects_send_message() {
+        // Even directly constructed invalid startup state must fail closed at
+        // the HTTP boundary, including requests from an actual loopback peer.
         let config = mcp_agent_mail_core::Config::default();
         assert_eq!(config.http_host, "127.0.0.1");
         assert!(config.http_bearer_token.is_none());
@@ -31847,17 +31889,11 @@ first body
         .expect("serialize json-rpc");
 
         let resp = block_on(state.handle(req));
-        assert_eq!(resp.status, 200, "request should reach tool dispatch");
-        let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
-        assert_ne!(
-            body["error"]["code"],
-            serde_json::json!(i32::from(McpErrorCode::ResourceForbidden)),
-            "fresh loopback no-auth serve-http must not reject send_message as reader-only: {body}"
-        );
+        assert_eq!(resp.status, 401);
     }
 
     #[test]
-    fn fresh_non_loopback_no_auth_server_keeps_send_message_reader_restricted() {
+    fn non_loopback_no_auth_server_rejects_send_message() {
         let config = mcp_agent_mail_core::Config {
             http_host: "0.0.0.0".to_string(),
             ..Default::default()
@@ -31878,13 +31914,10 @@ first body
         .expect("serialize json-rpc");
 
         let resp = block_on(state.handle(req));
-        assert_rbac_denied_response(&resp, serde_json::json!(35), "reader", "send_message");
+        assert_eq!(resp.status, 401);
     }
 
-    /// GH#231 fail-open regression: a loopback-BOUND backend behind a reverse
-    /// proxy receives remote traffic on 127.0.0.1. Forwarded headers must keep
-    /// the restrictive default role — the unauthenticated writer grant is for
-    /// direct local callers only.
+    /// Forwarded headers must never grant credentials to a loopback peer.
     #[test]
     fn loopback_bind_with_forwarded_header_keeps_send_message_forbidden() {
         let config = mcp_agent_mail_core::Config::default();
@@ -31911,15 +31944,13 @@ first body
 
             let resp = block_on(state.handle(req));
             assert_eq!(
-                resp.status, 403,
-                "forwarded header {header} must keep the reader default"
+                resp.status, 401,
+                "forwarded header {header} must not authenticate the request"
             );
         }
     }
 
-    /// GH#231 fail-open regression: a non-loopback PEER on a loopback bind
-    /// (misconfigured forwarding, container networking) must not receive the
-    /// unauthenticated writer grant.
+    /// A non-loopback peer must authenticate even on a loopback listener.
     #[test]
     fn loopback_bind_with_non_local_peer_keeps_send_message_forbidden() {
         let config = mcp_agent_mail_core::Config::default();
@@ -31939,7 +31970,7 @@ first body
         .expect("serialize json-rpc");
 
         let resp = block_on(state.handle(req));
-        assert_rbac_denied_response(&resp, serde_json::json!(37), "reader", "send_message");
+        assert_eq!(resp.status, 401);
     }
 
     #[test]
@@ -31949,7 +31980,7 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
@@ -31960,11 +31991,9 @@ first body
                 .as_secs(),
         )
         .expect("timestamp fits i64");
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "exp": now - 1
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iat"] = serde_json::json!(now - 300);
+        claims["exp"] = serde_json::json!(now - 1);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -32019,7 +32048,7 @@ first body
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
@@ -32037,7 +32066,7 @@ first body
         assert_eq!(invalid_resp.status, 401);
 
         // First valid JWT request should still pass.
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
         let mut valid_first = make_request_with_peer_addr(
@@ -32074,16 +32103,16 @@ first body
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let peer = SocketAddr::from(([10, 0, 0, 1], 1234));
 
-        let reader_claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let reader_claims = scoped_jwt_claims("user-123", "reader");
         let reader_token = hs256_token(b"secret", &reader_claims);
         let reader_auth = format!("Bearer {reader_token}");
 
-        let writer_claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let writer_claims = scoped_jwt_claims("user-123", "writer");
         let writer_token = hs256_token(b"secret", &writer_claims);
         let writer_auth = format!("Bearer {writer_token}");
 
@@ -33434,7 +33463,7 @@ first body
             http_jwt_secret: Some("bounded-rate-key".to_string()),
             http_allow_localhost_unauthenticated: false,
             http_rate_limit_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let oversized = "é".repeat(RATE_LIMIT_MAX_KEY_BYTES);
@@ -33442,10 +33471,7 @@ first body
             (oversized.as_str(), "ordinary-subject"),
             ("health_check", oversized.as_str()),
         ] {
-            let token = hs256_token(
-                b"bounded-rate-key",
-                &serde_json::json!({"sub": subject, "role": "writer"}),
-            );
+            let token = hs256_token(b"bounded-rate-key", &scoped_jwt_claims(subject, "writer"));
             let auth = format!("Bearer {token}");
             let mut req = make_request_with_peer_addr(
                 Http1Method::Post,
@@ -34343,10 +34369,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34367,10 +34393,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"not-the-secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34404,10 +34430,10 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_algorithms: vec!["RS256".to_string()],
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34440,10 +34466,13 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer", "exp": 1_i64 });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        let now = chrono::Utc::now().timestamp();
+        claims["iat"] = serde_json::json!(now - 300);
+        claims["exp"] = serde_json::json!(now - 1);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34476,11 +34505,11 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims =
-            serde_json::json!({ "sub": "user-123", "role": "writer", "nbf": 4_102_444_800_i64 });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["nbf"] = serde_json::json!(chrono::Utc::now().timestamp() + 60);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34514,11 +34543,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_issuer: Some("issuer-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims =
-            serde_json::json!({ "sub": "user-123", "role": "writer", "iss": "issuer-wrong" });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iss"] = serde_json::json!("issuer-wrong");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34552,10 +34581,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_audience: Some("aud-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer", "aud": "aud-wrong" });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["aud"] = serde_json::json!("aud-wrong");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34589,14 +34619,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_issuer: Some("issuer-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "iss": "issuer-expected"
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iss"] = serde_json::json!("issuer-expected");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34629,14 +34656,11 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_audience: Some("aud-expected".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "aud": "aud-expected"
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["aud"] = serde_json::json!("aud-expected");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34767,10 +34791,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34790,7 +34814,6 @@ first body
                 "claims": claims,
                 "tool": "health_check",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
@@ -34804,10 +34827,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34832,7 +34855,6 @@ first body
                 "claims": claims,
                 "tool": "list_agents",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
@@ -34890,10 +34912,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34917,10 +34939,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34941,7 +34963,6 @@ first body
                 "claims": claims,
                 "tool": null,
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "expected_status": 403,
                 "actual_status": resp.status,
             }),
@@ -34950,15 +34971,15 @@ first body
     }
 
     #[test]
-    fn rbac_resources_allowed_for_unknown_role() {
+    fn rbac_resources_reject_unknown_role() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "nobody" });
+        let claims = scoped_jwt_claims("user-123", "nobody");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -34972,33 +34993,32 @@ first body
         );
         let resp = block_on(state.check_rbac_and_rate_limit(&req, &json_rpc));
         write_rbac_artifact(
-            "rbac_resources_allowed_for_unknown_role",
+            "rbac_resources_reject_unknown_role",
             &serde_json::json!({
                 "claims": claims,
                 "resource_method": "resources/read",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
         assert!(
-            resp.is_none(),
-            "resources should be allowed regardless of role membership"
+            resp.is_some_and(|response| response.status == 403),
+            "resources require configured reader or writer membership"
         );
     }
 
     #[test]
-    fn rbac_localhost_bypass_allows_reader_for_writer_tool() {
+    fn rbac_localhost_bypass_does_not_elevate_reader_to_writer() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
             http_allow_localhost_unauthenticated: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -35013,19 +35033,18 @@ first body
         );
         let resp = block_on(state.check_rbac_and_rate_limit(&req, &json_rpc));
         write_rbac_artifact(
-            "rbac_localhost_bypass_allows_reader_for_writer_tool",
+            "rbac_localhost_bypass_does_not_elevate_reader_to_writer",
             &serde_json::json!({
                 "claims": claims,
                 "tool": "send_message",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
         assert!(
-            resp.is_none(),
-            "localhost bypass should skip RBAC restrictions"
+            resp.is_some_and(|response| response.status == 403),
+            "localhost requests must retain the authenticated reader's permissions"
         );
     }
 
@@ -35036,10 +35055,10 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
             http_allow_localhost_unauthenticated: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -35063,7 +35082,6 @@ first body
                 "claims": claims,
                 "tool": "send_message",
                 "peer_addr": peer.to_string(),
-                "is_local_ok": state.allow_local_unauthenticated(&req),
                 "expected_status": 403,
                 "actual_status": resp.status,
             }),
@@ -35080,11 +35098,11 @@ first body
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -35138,7 +35156,7 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
@@ -35146,7 +35164,7 @@ first body
                 let jwks = state.fetch_jwks(&jwks_url2, true).await;
                 assert!(jwks.is_ok(), "fetch_jwks failed: {jwks:?}");
 
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
                 header.kid = Some("kid-1".to_string());
                 let token = jsonwebtoken::encode(
@@ -35200,12 +35218,12 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
             runtime.block_on(async move {
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256); // kid missing
                 let token = jsonwebtoken::encode(
                     &header,
@@ -35259,7 +35277,7 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url.clone()),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
@@ -35268,7 +35286,7 @@ first body
                 // should still attempt a forced refresh before failing.
                 let _ = state.fetch_jwks(&jwks_url, true).await;
 
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
                 header.kid = Some("kid-missing".to_string());
                 let token = jsonwebtoken::encode(
@@ -35308,12 +35326,12 @@ first body
                 http_jwt_secret: None,
                 http_jwt_jwks_url: Some(jwks_url),
                 http_rbac_enabled: false,
-                ..Default::default()
+                ..scoped_jwt_test_config()
             };
             let state = build_state(config);
 
             runtime.block_on(async move {
-                let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+                let claims = scoped_jwt_claims("user-123", "writer");
                 let token = hs256_token(b"secret", &claims);
                 let auth = format!("Bearer {token}");
                 let req = make_request_with_peer_addr(
@@ -40092,12 +40110,12 @@ first body
     #[test]
     fn build_web_ui_url_normalizes_wildcard_and_ipv6_hosts() {
         assert_eq!(
-            build_web_ui_url("0.0.0.0", 8765, None),
+            build_web_ui_url("0.0.0.0", 8765),
             "http://127.0.0.1:8765/mail"
         );
-        assert_eq!(build_web_ui_url("::", 8765, None), "http://[::1]:8765/mail");
+        assert_eq!(build_web_ui_url("::", 8765), "http://[::1]:8765/mail");
         assert_eq!(
-            build_web_ui_url("2001:db8::42", 8765, None),
+            build_web_ui_url("2001:db8::42", 8765),
             "http://[2001:db8::42]:8765/mail"
         );
     }
@@ -44342,7 +44360,7 @@ first body
             .store(false, std::sync::atomic::Ordering::Release);
 
         // Valid token with correct secret: should be verifiable against stale cache.
-        let claims = serde_json::json!({"sub": "user-1", "role": "reader"});
+        let claims = scoped_jwt_claims("user-1", "reader");
         let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
         header.kid = Some("kid-outage".to_string());
         let valid_token = jsonwebtoken::encode(
@@ -44530,17 +44548,21 @@ first body
     }
 
     #[test]
-    fn mail_route_accepts_query_token_when_bearer_configured() {
+    fn mail_route_rejects_query_token_when_bearer_configured() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("test-secret-42".to_string()),
             ..Default::default()
         };
         let state = build_state(config);
 
-        // Request with correct ?token= query param should NOT get 401.
-        let req = make_request(Http1Method::Get, "/mail?token=test-secret-42", &[]);
+        // A valid credential in the URL must never authenticate a browser API.
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=test-secret-42",
+            &[],
+        );
         let resp = block_on(state.handle(req));
-        assert_ne!(resp.status, 401, "/mail with correct ?token= must not 401");
+        assert_eq!(resp.status, 401, "query credentials must not authenticate");
     }
 
     #[test]
@@ -44551,7 +44573,11 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail?token=wrong-token", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=wrong-token",
+            &[],
+        );
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "/mail with wrong ?token= must 401");
     }
@@ -44564,45 +44590,53 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "/mail without any token must 401");
     }
 
     #[test]
-    fn mail_subpath_accepts_query_token() {
+    fn mail_subpath_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("abc123".to_string()),
             ..Default::default()
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail/dashboard?token=abc123", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/projects/private/agents?token=abc123",
+            &[],
+        );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/mail/dashboard with correct token must not 401"
+            "mail subpaths must reject credentials in URLs"
         );
     }
 
     #[test]
-    fn mail_route_accepts_percent_encoded_query_token() {
+    fn mail_route_rejects_percent_encoded_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("a+b/c?d=e&f".to_string()),
             ..Default::default()
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail?token=a%2Bb%2Fc%3Fd%3De%26f", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=a%2Bb%2Fc%3Fd%3De%26f",
+            &[],
+        );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/mail with percent-encoded token must authenticate"
+            "percent-encoding must not restore URL credential authentication"
         );
     }
 
     #[test]
-    fn web_dashboard_route_accepts_query_token() {
+    fn web_dashboard_route_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dash-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44610,16 +44644,16 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/web-dashboard?token=dash-secret", &[]);
+        let req = local_browser_get("/web-dashboard?token=dash-secret");
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/web-dashboard query token must authenticate"
+            "/web-dashboard query token must not authenticate"
         );
     }
 
     #[test]
-    fn web_dashboard_state_route_accepts_query_token() {
+    fn web_dashboard_state_route_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dash-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44633,14 +44667,14 @@ first body
             &[],
         );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/web-dashboard/state query token must authenticate"
+            "/web-dashboard/state query token must not authenticate"
         );
     }
 
     #[test]
-    fn web_dashboard_stream_route_accepts_query_token() {
+    fn web_dashboard_stream_route_rejects_query_token() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dash-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44654,19 +44688,17 @@ first body
             &[],
         );
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/web-dashboard/stream query token must authenticate"
+            "/web-dashboard/stream query token must not authenticate"
         );
     }
 
     #[test]
-    fn build_web_ui_url_percent_encodes_token() {
-        let url = build_web_ui_url("100.64.0.1", 8765, Some("a+b/c?d=e&f"));
-        assert_eq!(
-            url,
-            "http://100.64.0.1:8765/mail?token=a%2Bb%2Fc%3Fd%3De%26f"
-        );
+    fn build_web_ui_url_has_no_credential_query() {
+        let url = build_web_ui_url("100.64.0.1", 8765);
+        assert_eq!(url, "http://100.64.0.1:8765/mail");
+        assert!(!url.contains('?'));
     }
 
     #[test]
@@ -44678,7 +44710,7 @@ first body
             ..Default::default()
         };
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(
             resp.status, 401,
@@ -44692,10 +44724,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-only-secret".to_string()),
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "mail-user", "role": "writer" });
+        let claims = scoped_jwt_claims("mail-user", "writer");
         let token = hs256_token(b"jwt-only-secret", &claims);
         let auth = format!("Bearer {token}");
         let req = make_request(
@@ -44720,7 +44752,7 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = local_browser_get("/mail");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let content_type = resp
@@ -44734,12 +44766,12 @@ first body
         );
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
-            body.contains("HTTP_BEARER_TOKEN"),
-            "HTML must mention env var"
+            body.contains("/mail/auth/session"),
+            "HTML must submit credentials to the session exchange"
         );
         assert!(
-            body.contains("How to fix"),
-            "HTML must include remediation steps"
+            body.contains("type=\"password\""),
+            "HTML must use a private credential field"
         );
     }
 
@@ -44752,7 +44784,7 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/web-dashboard", &[]);
+        let req = local_browser_get("/web-dashboard");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let content_type = resp
@@ -44766,8 +44798,8 @@ first body
         );
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
-            body.contains("/web-dashboard"),
-            "HTML must explain dashboard query-token usage"
+            body.contains("Sign in"),
+            "HTML must explain browser session sign-in"
         );
     }
 
@@ -44902,7 +44934,7 @@ first body
     }
 
     #[test]
-    fn e4_no_bearer_config_allows_all_routes() {
+    fn e4_no_bearer_config_rejects_mailbox_reads() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: None,
             http_jwt_enabled: false,
@@ -44910,18 +44942,17 @@ first body
         };
         let state = build_state(config);
 
-        // Without any auth configured, /mail should be accessible.
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox", &[]);
         let resp = block_on(state.handle(req));
-        assert_ne!(
+        assert_eq!(
             resp.status, 401,
-            "/mail without auth config must not return 401 (got {})",
+            "mailbox reads require configured authentication (got {})",
             resp.status
         );
     }
 
     #[test]
-    fn e4_html_remediation_contains_localhost_tip() {
+    fn e4_html_remediation_offers_session_sign_in() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("secret".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44929,13 +44960,13 @@ first body
         };
         let state = build_state(config);
 
-        let req = make_request(Http1Method::Get, "/mail", &[]);
+        let req = local_browser_get("/mail");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let body = String::from_utf8_lossy(&resp.body);
         assert!(
-            body.contains("localhost"),
-            "HTML remediation must mention localhost access tip"
+            body.contains("Sign in") && !body.contains("?token="),
+            "HTML must offer sign-in without bearer credentials in URLs"
         );
     }
 
@@ -44949,7 +44980,7 @@ first body
         let state = build_state(config);
 
         // /mail/dashboard (browser route) must return HTML 401, not JSON.
-        let req = make_request(Http1Method::Get, "/mail/dashboard", &[]);
+        let req = local_browser_get("/mail/dashboard");
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401);
         let content_type = resp
@@ -44964,8 +44995,7 @@ first body
     }
 
     #[test]
-    fn e4_query_token_is_constant_time_safe() {
-        // Wrong token must still return 401 (not bypass via timing).
+    fn e4_partial_and_empty_query_credentials_never_authenticate() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("correct-token".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -44974,18 +45004,22 @@ first body
         let state = build_state(config);
 
         // Similar-prefix token must fail.
-        let req = make_request(Http1Method::Get, "/mail?token=correct-toke", &[]);
+        let req = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox?token=correct-toke",
+            &[],
+        );
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "partial token must not authenticate");
 
         // Empty token must fail.
-        let req = make_request(Http1Method::Get, "/mail?token=", &[]);
+        let req = make_request(Http1Method::Get, "/mail/api/unified-inbox?token=", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 401, "empty token must not authenticate");
     }
 
     #[test]
-    fn e4_bearer_header_and_query_token_both_accepted() {
+    fn e4_bearer_header_authenticates_but_query_credentials_do_not() {
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("dual-test-token".to_string()),
             http_allow_localhost_unauthenticated: false,
@@ -45003,30 +45037,43 @@ first body
         assert_ne!(resp.status, 401, "Bearer header must authenticate");
 
         // Query token auth.
-        let req = make_request(Http1Method::Get, "/mail?token=dual-test-token", &[]);
-        let resp = block_on(state.handle(req));
-        assert_ne!(resp.status, 401, "query token must authenticate");
-
-        // Dashboard query token auth.
         let req = make_request(
             Http1Method::Get,
-            "/web-dashboard?token=dual-test-token",
+            "/mail/api/unified-inbox?token=dual-test-token",
             &[],
         );
         let resp = block_on(state.handle(req));
-        assert_ne!(resp.status, 401, "dashboard query token must authenticate");
+        assert_eq!(resp.status, 401, "query token must not authenticate");
+
+        // Dashboard query token auth.
+        let req = local_browser_get("/web-dashboard?token=dual-test-token");
+        let resp = block_on(state.handle(req));
+        assert_eq!(
+            resp.status, 401,
+            "dashboard query token must not authenticate"
+        );
     }
 
     #[test]
     fn compat_lock_mcp_aliases_all_accepted() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = mcp_agent_mail_core::Config {
+            http_bearer_token: Some("alias-test-authentication-secret-32bytes".to_string()),
+            ..Default::default()
+        };
         let state = build_state(config);
 
         let json_rpc = JsonRpcRequest::new("tools/list", None, 999_i64);
         let body = serde_json::to_vec(&json_rpc).expect("serialize");
 
         for &alias in COMPAT_MCP_ALIASES {
-            let mut req = make_request(Http1Method::Post, alias, &[]);
+            let mut req = make_request(
+                Http1Method::Post,
+                alias,
+                &[(
+                    "Authorization",
+                    "Bearer alias-test-authentication-secret-32bytes",
+                )],
+            );
             req.body = body.clone();
             let resp = block_on(state.handle(req));
             assert_eq!(
@@ -45182,7 +45229,7 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         let now = i64::try_from(
@@ -45193,11 +45240,9 @@ first body
         )
         .expect("timestamp fits i64");
         // Use exp = now - 1 to ensure the token is definitely expired
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "exp": now - 1
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iat"] = serde_json::json!(now - 300);
+        claims["exp"] = serde_json::json!(now - 1);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45230,16 +45275,12 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        // Set iat to year 2100
-        let future_iat = 4_102_444_800_i64;
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": "writer",
-            "iat": future_iat
-        });
+        let future_iat = chrono::Utc::now().timestamp() + 60;
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["iat"] = serde_json::json!(future_iat);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45262,11 +45303,7 @@ first body
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
-        // Note: JWT standard doesn't require iat validation by default, but
-        // tokens from the future are suspicious. If the implementation doesn't
-        // reject future iat, this test documents that behavior.
-        // The jsonwebtoken crate does NOT validate iat by default, so this may allow.
-        // This test documents the actual behavior.
+        assert_unauthorized(&resp.expect("future iat must be rejected"));
     }
 
     #[test]
@@ -45322,11 +45359,11 @@ first body
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let jwt_token = hs256_token(b"jwt-secret", &claims);
         let auth = format!("Bearer {jwt_token}");
 
@@ -45394,11 +45431,11 @@ first body
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
             http_allow_localhost_unauthenticated: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let jwt_token = hs256_token(b"jwt-secret", &claims);
         let auth = format!("Bearer {jwt_token}");
 
@@ -45418,9 +45455,9 @@ first body
     }
 
     #[test]
-    fn localhost_bypass_allows_unauthenticated_when_enabled() {
-        // When http_allow_localhost_unauthenticated=true and request is from
-        // localhost (127.0.0.1), no auth should be required.
+    fn legacy_localhost_bypass_does_not_authenticate_loopback() {
+        // The legacy flag cannot grant authentication, even in directly
+        // constructed state that bypasses startup configuration validation.
         let config = mcp_agent_mail_core::Config {
             http_bearer_token: Some("secret-token".to_string()),
             http_jwt_enabled: false,
@@ -45430,14 +45467,13 @@ first body
         };
         let state = build_state(config);
 
-        let json_rpc = JsonRpcRequest::new("tools/list", None, 1);
         let local_peer = SocketAddr::from(([127, 0, 0, 1], 1234));
 
         // Request without any Authorization header
         let req = make_request_with_peer_addr(Http1Method::Post, "/api/", &[], Some(local_peer));
-        let resp = block_on(state.check_rbac_and_rate_limit(&req, &json_rpc));
+        let resp = block_on(state.check_bearer_auth(&req));
         write_jwt_artifact(
-            "localhost_bypass_allows_unauthenticated_when_enabled",
+            "legacy_localhost_bypass_does_not_authenticate_loopback",
             &serde_json::json!({
                 "config": {
                     "http_allow_localhost_unauthenticated": true,
@@ -45449,14 +45485,11 @@ first body
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
         );
-        assert!(
-            resp.is_none(),
-            "localhost bypass should allow unauthenticated requests from 127.0.0.1"
-        );
+        assert_unauthorized(&resp.expect("loopback must authenticate"));
     }
 
     #[test]
-    fn localhost_bypass_allows_unauthenticated_when_jwt_enabled() {
+    fn legacy_localhost_bypass_does_not_authenticate_with_jwt_enabled() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-secret".to_string()),
@@ -45476,27 +45509,27 @@ first body
 
         let resp = block_on(state.handle(req));
         assert_eq!(
-            resp.status, 200,
-            "localhost bypass must allow unauthenticated requests even when JWT auth is enabled"
+            resp.status, 401,
+            "legacy localhost bypass must not authenticate requests"
         );
     }
 
     #[test]
-    fn localhost_bypass_preserves_valid_jwt_sub_for_rate_limit_identity() {
+    fn loopback_valid_jwt_sub_is_used_for_rate_limit_identity() {
         let config = mcp_agent_mail_core::Config {
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
-            http_allow_localhost_unauthenticated: true,
+            http_allow_localhost_unauthenticated: false,
             http_rbac_enabled: false,
             http_rate_limit_enabled: true,
             http_rate_limit_tools_per_minute: 1,
             http_rate_limit_tools_burst: 1,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let claims_a = serde_json::json!({ "sub": "local-user-a", "role": "writer" });
-        let claims_b = serde_json::json!({ "sub": "local-user-b", "role": "writer" });
+        let claims_a = scoped_jwt_claims("local-user-a", "writer");
+        let claims_b = scoped_jwt_claims("local-user-b", "writer");
         let auth_a = format!("Bearer {}", hs256_token(b"secret", &claims_a));
         let auth_b = format!("Bearer {}", hs256_token(b"secret", &claims_b));
         let json_rpc = JsonRpcRequest::new(
@@ -45583,10 +45616,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "writer" });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45620,10 +45653,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "mystery" });
+        let claims = scoped_jwt_claims("user-123", "mystery");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45662,17 +45695,13 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
         let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,  // valid expiry
-            "iat": now,
-            "nbf": now + 300,  // not valid for another 5 minutes
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["nbf"] = serde_json::json!(now + 60);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45690,7 +45719,7 @@ first body
             &serde_json::json!({
                 "claims": claims,
                 "now": now,
-                "nbf": now + 300,
+                "nbf": now + 60,
                 "result": if resp.is_none() { "allow" } else { "deny" },
                 "deny_status": resp.as_ref().map(|r| r.status),
             }),
@@ -45707,10 +45736,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45744,10 +45773,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45780,10 +45809,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45810,10 +45839,10 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
-        let claims = serde_json::json!({ "sub": "user-123", "role": "reader" });
+        let claims = scoped_jwt_claims("user-123", "reader");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45848,16 +45877,11 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
-        let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,
-            "iat": now,
-        });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"jwt-secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45893,17 +45917,12 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("jwt-secret".to_string()),
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
         // Token signed with wrong secret
-        let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,
-            "iat": now,
-        });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"wrong-secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45941,17 +45960,12 @@ first body
             http_jwt_secret: Some("secret".to_string()),
             http_jwt_algorithms: vec!["RS256".to_string()], // only RS256 allowed
             http_rbac_enabled: false,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
 
         // Sign with HS256 but config only allows RS256
-        let now = chrono::Utc::now().timestamp();
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "exp": now + 3600,
-            "iat": now,
-        });
+        let claims = scoped_jwt_claims("user-123", "writer");
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
@@ -45986,14 +46000,12 @@ first body
             http_jwt_enabled: true,
             http_jwt_secret: Some("secret".to_string()),
             http_rbac_enabled: true,
-            ..Default::default()
+            ..scoped_jwt_test_config()
         };
         let state = build_state(config);
         // Multiple roles as array
-        let claims = serde_json::json!({
-            "sub": "user-123",
-            "role": ["reader", "writer", "auditor"]
-        });
+        let mut claims = scoped_jwt_claims("user-123", "writer");
+        claims["role"] = serde_json::json!(["reader", "writer", "auditor"]);
         let token = hs256_token(b"secret", &claims);
         let auth = format!("Bearer {token}");
 
