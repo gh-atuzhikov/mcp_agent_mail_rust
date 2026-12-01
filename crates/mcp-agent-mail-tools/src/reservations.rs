@@ -8699,12 +8699,19 @@ mod tests {
                     |_| {
                         run_async(|cx| async move {
                             let pool = get_db_pool().expect("real mailbox pool");
-                            let project =
-                                ensure_project(&cx, &pool, "/tmp/release-replay-cancellation")
-                                    .await;
+                            let project = ensure_project(
+                                &cx,
+                                &pool,
+                                &approved_project("release-replay-cancellation"),
+                            )
+                            .await;
                             let project_id = project.id.unwrap();
-                            let holder = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                            let healthy = McpContext::new(cx.clone(), 1);
+                            let healthy = McpContext::with_state(
+                                cx.clone(),
+                                1,
+                                fastmcp_core::SessionState::new(),
+                            );
+                            let holder = register_actor(&healthy, &pool, &project, "BlueLake").await;
                             let grants = keyed_reservation_response(
                                 &healthy,
                                 &project.human_key,
@@ -8796,7 +8803,11 @@ mod tests {
                             );
 
                             let request_cx = Cx::for_testing();
-                            let ctx = McpContext::new(request_cx.clone(), 2);
+                            let ctx = McpContext::with_state(
+                                request_cx.clone(),
+                                2,
+                                healthy.session_state().expect("retained actor session").clone(),
+                            );
                             let cancel = || {
                                 if request_token {
                                     assert!(ctx.request_cancellation().cancel());
