@@ -14132,11 +14132,12 @@ impl HttpState {
 
         // Browser cookies never authorize MCP endpoints or substitute for an
         // explicitly supplied invalid Authorization header.
-        if is_mail_route
-            && header_value(req, "authorization").is_none()
-            && self.browser_roles(req).is_some()
-        {
-            return None;
+        if is_mail_route && header_value(req, "authorization").is_none() {
+            match self.browser_roles(cx, req).await {
+                Ok(Some(_)) => return None,
+                Ok(None) => {}
+                Err(_) => return Some(self.error_response(req, 503, "Session unavailable")),
+            }
         }
 
         // When JWT auth is enabled, validate bearer tokens here as an auth gate
@@ -14216,18 +14217,30 @@ impl HttpState {
         matches.next().is_none().then_some(value)
     }
 
-    fn browser_roles(&self, req: &Http1Request) -> Option<Vec<String>> {
+    async fn browser_roles(
+        &self,
+        cx: &Cx,
+        req: &Http1Request,
+    ) -> Result<Option<Vec<String>>, asupersync::sync::LockError> {
         let (path, _) = split_path_query(&req.uri);
         if path != "/mail" && !path.starts_with("/mail/") {
-            return None;
+            return Ok(None);
         }
-        let now_unix = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000).ok()?;
-        self.browser_sessions.lookup(
-            self.browser_cookie(req)?,
-            self.browser_authority(),
-            Instant::now(),
-            now_unix,
-        )
+        let (Some(cookie), Ok(now_unix)) = (
+            self.browser_cookie(req),
+            u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000),
+        ) else {
+            return Ok(None);
+        };
+        self.browser_sessions
+            .lookup(
+                cx,
+                cookie,
+                self.browser_authority(),
+                Instant::now(),
+                now_unix,
+            )
+            .await
     }
 
     fn browser_cookie_secure(&self, req: &Http1Request) -> Option<bool> {
@@ -14265,8 +14278,10 @@ impl HttpState {
             );
         };
         let (cookie, max_age) = if path == "/mail/auth/logout" {
-            if let Some(token) = self.browser_cookie(req) {
-                self.browser_sessions.terminate(token);
+            if let Some(token) = self.browser_cookie(req)
+                && self.browser_sessions.terminate(cx, token).await.is_err()
+            {
+                return self.error_response(req, 503, "Session unavailable");
             }
             (String::new(), 0)
         } else {
@@ -14293,13 +14308,18 @@ impl HttpState {
             let Ok(now_unix) = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000) else {
                 return self.error_response(req, 503, "Session unavailable");
             };
-            let Some(token) = self.browser_sessions.create(
-                identity.roles,
-                self.browser_authority(),
-                identity.expires_unix,
-                Instant::now(),
-                now_unix,
-            ) else {
+            let Ok(Some(token)) = self
+                .browser_sessions
+                .create(
+                    cx,
+                    identity.roles,
+                    self.browser_authority(),
+                    identity.expires_unix,
+                    Instant::now(),
+                    now_unix,
+                )
+                .await
+            else {
                 return self.error_response(req, 503, "Session unavailable");
             };
             let max_age = identity
@@ -14790,7 +14810,7 @@ document.getElementById('login').addEventListener('submit', async event => {
     ) -> Result<(Vec<String>, Option<String>), ()> {
         if allow_browser_session
             && header_value(req, "authorization").is_none()
-            && let Some(roles) = self.browser_roles(req)
+            && let Some(roles) = self.browser_roles(cx, req).await.map_err(|_| ())?
         {
             return Ok((roles, None));
         }
