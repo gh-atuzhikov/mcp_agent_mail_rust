@@ -26424,6 +26424,7 @@ first body
         let mut env_overrides = vec![
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root_str.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
         ];
         env_overrides.extend_from_slice(overrides);
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(&env_overrides, || {
