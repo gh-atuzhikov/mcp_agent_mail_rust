@@ -40,7 +40,46 @@ Main-branch protection was configured and read back on 2026-11-30: strict
 freshness, both native platform checks and the qualified advisory check are
 required, including for administrators. Force pushes and branch deletion are
 disabled. This verifies configuration, not successful execution of those
-checks; PR #9 targets main and contains the complete candidate.
+checks. PR #9 targets main; PR #10 carries the subsequent authenticated CLI
+and native-regression corrections. Qualification applies to the combined head,
+not an intermediate review slice.
+
+Native evidence update, 2026-12-01: at `ebaea3e7`, both Linux and macOS passed
+locked production, portable and all-target compilation, strict clippy,
+formatting, installer-boundary acceptance and the isolated real-process
+stdio/HTTP security probe. The probe covers real registration/self-send,
+takeover denial, retained ownership proof, startup refusal before mailbox
+admission, separate operator authority, reader/writer roles, browser-cookie
+isolation, Origin/query-credential rejection and logout. These are synthetic
+private mailboxes over actual binaries, not browser-engine or TLS-proxy proof.
+Run `46589878464` repeated those gates successfully on both platforms at
+`87c9605e`; neither revision qualifies subsequent source changes.
+
+The Linux full-suite job in run `46581023970` received a runner shutdown signal
+after 3,656 of 22,154 tests: 3,606 passed, 49 failed and one timed out; 18,498
+were not run because of the signal. This is neither a full pass nor an
+infrastructure explanation for the preceding test failures. Corrections cover
+real CLI ownership proof, pre-write service authentication, health-error
+privacy, Windows checkpoint replacement, guarded diagnostic fallback and
+unique recovery counts, alongside fixtures migrated to the actual security
+contract. Their full native validation remains pending. The original per-test
+watchdogs and performance thresholds remain enforced.
+
+Two pre-existing test-oracle corrections are deliberately narrow. The doctor
+round-trip permits exactly one mandatory retained original inode, checking its
+device/inode, bytes, full mode and link count before and after undo; unrelated
+additions and original-path drift still fail. The CLI JSON snapshot permits
+only zsh/bash label variation after exact successful private-binary resolution;
+wrong paths, failure statuses and unknown shells remain failures. Neither
+correction changes production authority or regenerates a golden corpus.
+
+Separate checkpoint testing in run `46589886129` passed 192 selected Linux
+tests. Windows passed 185 of 193, with eight real replacement failures that
+motivated the source fix and require rerunning on NTFS. Filesystem batch-p95
+gates failed on tmpfs, XFS and both ext4 modes; Btrfs passed. No matched baseline
+establishes attribution. APFS stopped during compilation without a verdict.
+These results remain visible and do not establish durability/performance
+closure or Windows ACL isolation.
 
 The Linux native job for `c87cd21c` passed locked production, portable and
 all-target compilation, strict clippy, formatting, real binary builds and the
