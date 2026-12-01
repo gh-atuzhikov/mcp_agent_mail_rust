@@ -241,6 +241,17 @@ message pages. The existing message-page index and no-sort assertions remain.
 Native execution through all those gates is still required; this source review
 does not establish a performance result.
 
+The Linux `d350da3d` nextest run `46617526378` reported 19 server TUI golden
+mismatches. Those snapshot files are byte-identical between fork baseline
+`c1744975` and `d350da3d`. Upstream commit `62d5b58d9ad4e0853e557406b88e9eb061fb4319`
+(stop decorative search-bar animation, `br-drvoq`) had already removed the
+spinner and decorative wave bars from the baseline renderer. The observed diffs
+are two header/telemetry lines in nine message snapshots and one title line in
+ten search snapshots, including resulting width truncation. This is verified
+pre-existing snapshot drift, not an observed security-rendering change. The
+19 baselines remain unchanged and failing; this classification neither repairs
+that separate corpus nor qualifies native server rendering.
+
 Legacy optional console/TUI, archive and API-parity shell adapters still contain
 startup fixtures that the hardened server rejects. Their non-strict adapter
 results or missing terminal-tool skips cannot qualify those live surfaces.
