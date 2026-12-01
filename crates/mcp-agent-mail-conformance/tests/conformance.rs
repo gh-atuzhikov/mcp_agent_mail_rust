@@ -1510,10 +1510,15 @@ fn setup_fixture_env() -> FixtureEnv {
         );
         let captured_uid = <sha1::Sha1 as sha1::Digest>::digest(captured.as_bytes());
         let actual_uid = <sha1::Sha1 as sha1::Digest>::digest(actual.as_bytes());
-        tokens.insert(
-            format!("{captured_uid:x}")[..20].to_string(),
-            format!("{actual_uid:x}")[..20].to_string(),
-        );
+        let short_uid = |digest: &[u8]| {
+            use std::fmt::Write as _;
+            let mut hex = String::with_capacity(20);
+            for byte in &digest[..10] {
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            hex
+        };
+        tokens.insert(short_uid(&captured_uid), short_uid(&actual_uid));
     }
     tokens.insert(
         "/data/projects/mcp_agent_mail_rust/abs-path-backend".to_string(),
