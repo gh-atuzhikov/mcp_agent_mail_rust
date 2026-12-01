@@ -163,7 +163,8 @@ metadata, or a loopback TLS proxy with an explicitly allowed exact public HTTPS
 origin and `X-Forwarded-Proto: https`. The proxy must overwrite forwarded metadata
 and prevent direct access to its backend. Remote plaintext sign-in is refused.
 Set `APP_ENVIRONMENT=production` for deployments behind TLS. Remote JWKS requires
-HTTPS; the development HTTP exception is limited to loopback JWKS endpoints.
+HTTPS and key retrieval refuses redirects; configure the final key URL. The
+development HTTP exception is limited to loopback JWKS endpoints.
 
 Plain HTTP loopback browser sessions trust other local listeners: cookies are
 not scoped by port, so another process serving the same hostname and `/mail`

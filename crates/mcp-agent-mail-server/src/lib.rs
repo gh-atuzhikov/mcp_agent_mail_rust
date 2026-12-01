@@ -12987,7 +12987,9 @@ impl HttpState {
             rate_limit_redis: Mutex::new(rate_limit_redis),
             request_timeout_secs: mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS / 1_000,
             handler,
-            jwks_http_client: HttpClient::new(),
+            // An HTTPS key authority must not redirect key retrieval to HTTP
+            // or a different authority. Operators configure its final URL.
+            jwks_http_client: HttpClient::builder().no_redirects().build(),
             jwks_cache: Mutex::new(None),
             jwks_refreshing: AtomicBool::new(false),
             web_root,
@@ -35501,6 +35503,61 @@ first body
             ..Default::default()
         };
         build_state(config)
+    }
+
+    #[test]
+    fn security_jwks_client_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+
+        // Exercise the actual configured client against a real redirect. This
+        // HTTP fixture proves redirect refusal, not TLS certificate validation.
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        target.set_nonblocking(true).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+        let location = format!("http://{}/keys", target.local_addr().unwrap());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "JWKS client never connected");
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("redirect fixture accept: {error}"),
+                    }
+                };
+                stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                write!(
+                    stream,
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+            });
+            let state = build_jwt_state_with_url(&url);
+            let runtime = build_http_runtime().expect("real HTTP runtime");
+            let response = runtime.block_on(async {
+                let cx = Cx::current().expect("owned runtime context");
+                timeout(
+                    wall_now(),
+                    Duration::from_secs(2),
+                    state.jwks_http_client.send_get(&cx, &url),
+                )
+                .await
+                .expect("redirect response timed out")
+                .expect("redirect response")
+            });
+            assert_eq!(response.status, 302);
+            assert!(matches!(
+                target.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ));
+        });
     }
 
     /// Mini TCP server returning a configurable HTTP status code.
