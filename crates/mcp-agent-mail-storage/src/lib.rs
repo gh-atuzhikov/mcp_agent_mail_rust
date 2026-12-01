@@ -11885,6 +11885,12 @@ fn ensure_dir(dir: &Path) -> std::io::Result<()> {
     // Usable preparation returned above without waiting behind a draining
     // batch. Missing preparation needs a real mutation window (br-kp1in.13).
     let _mutation = ArchiveMutationGuard::begin_at(dir);
+    create_private_directory_tree(dir)
+}
+
+// Archive callers enter their mutation window above. Notification hints live
+// outside archive publication and share only the private, symlink-safe creation.
+fn create_private_directory_tree(dir: &Path) -> std::io::Result<()> {
     if path_existing_prefix_has_symlink(dir)? {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -16351,7 +16357,9 @@ pub fn emit_notification_signal(
         return SignalEmitOutcome::InvalidTarget;
     };
     let parent = signal_path.parent().unwrap_or(Path::new("."));
-    if path_existing_prefix_has_symlink(parent).unwrap_or(true) || ensure_dir(parent).is_err() {
+    if path_existing_prefix_has_symlink(parent).unwrap_or(true)
+        || create_private_directory_tree(parent).is_err()
+    {
         return SignalEmitOutcome::WriteFailed;
     }
     let Ok(_guard) = lock_notification_signal(&signal_path, SIGNAL_EMIT_LOCK_WAIT) else {
@@ -22078,6 +22086,17 @@ mod tests {
         );
         assert_eq!(emitted, SignalEmitOutcome::Emitted);
         assert!(!signal.exists(), "the enabled clear removed the signal");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let cold_parent = root.join("signals/projects/cold-project/agents");
+            assert_eq!(
+                fs::metadata(cold_parent).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "cold notification directories stay private outside the archive fence"
+            );
+        }
         assert!(
             mutation_waited,
             "a real archive mutation waits for the held fence"
