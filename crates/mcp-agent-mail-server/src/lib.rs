@@ -352,36 +352,38 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
         let result_preview = result_preview_from_mcpresult(&out);
         let (queries, query_time_ms, per_table) = query_delta(&qt_before, &qt_after);
         if let Ok(contents) = &out {
-            for event in derive_domain_events_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            ) {
-                emit_tui_event(event);
-            }
-            record_atc_message_observations_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            );
-            record_atc_build_slot_observations_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            );
-            record_atc_message_outcomes_from_tool_contents(
-                self.tool_name,
-                Some(&call_arguments),
-                contents,
-                project.as_deref(),
-                agent.as_deref(),
-            );
+            fastmcp_core::runtime::with_caller_context(ctx.cx(), || {
+                for event in derive_domain_events_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                ) {
+                    emit_tui_event(event);
+                }
+                record_atc_message_observations_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                );
+                record_atc_build_slot_observations_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                );
+                record_atc_message_outcomes_from_tool_contents(
+                    self.tool_name,
+                    Some(&call_arguments),
+                    contents,
+                    project.as_deref(),
+                    agent.as_deref(),
+                );
+            });
         }
         emit_tui_event(tui_events::MailEvent::tool_call_end(
             self.tool_name,
@@ -487,36 +489,38 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
             let result_preview = result_preview_from_outcome(&out);
             let (queries, query_time_ms, per_table) = query_delta(&qt_before, &qt_after);
             if let fastmcp_core::Outcome::Ok(contents) = &out {
-                for event in derive_domain_events_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                ) {
-                    emit_tui_event(event);
-                }
-                record_atc_message_observations_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                );
-                record_atc_build_slot_observations_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                );
-                record_atc_message_outcomes_from_tool_contents(
-                    self.tool_name,
-                    Some(&call_arguments),
-                    contents,
-                    project.as_deref(),
-                    agent.as_deref(),
-                );
+                fastmcp_core::runtime::with_caller_context(ctx.cx(), || {
+                    for event in derive_domain_events_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    ) {
+                        emit_tui_event(event);
+                    }
+                    record_atc_message_observations_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    );
+                    record_atc_build_slot_observations_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    );
+                    record_atc_message_outcomes_from_tool_contents(
+                        self.tool_name,
+                        Some(&call_arguments),
+                        contents,
+                        project.as_deref(),
+                        agent.as_deref(),
+                    );
+                });
             }
             emit_tui_event(tui_events::MailEvent::tool_call_end(
                 self.tool_name,
@@ -8574,6 +8578,7 @@ fn build_atc_experience_row(effect: &atc::AtcEffectPlan) -> Result<ExperienceRow
 }
 
 fn append_atc_experience_for_effect(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     effect: &atc::AtcEffectPlan,
     decision_row: Result<ExperienceRow, String>,
@@ -8601,10 +8606,10 @@ fn append_atc_experience_for_effect(
     };
     let stratum_key = atc_experience_stratum_key(&row);
     let feature_vector_size = atc_feature_vector_size(&row);
-    let cx = runtime_request_cx(Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::queries::append_atc_experience(
-        &cx, pool, &row,
-    )) {
+    match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::append_atc_experience(cx, pool, &row),
+    ) {
         asupersync::Outcome::Ok(value) => {
             let latency_micros = atc_elapsed_micros(started_at);
             mcp_agent_mail_core::global_metrics()
@@ -8827,6 +8832,7 @@ fn atc_execution_context_patch(
 /// Capture the execution result for an ATC experience row by transitioning
 /// its lifecycle state in the database.
 fn capture_atc_execution_result(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     experience_id: Option<u64>,
     execution_mode: &str,
@@ -8853,16 +8859,18 @@ fn capture_atc_execution_result(
     // Validate and persist Planned → Dispatched → execution result atomically.
     // A rejected context or reason must not leave an intermediate state behind.
     let context_patch = atc_execution_context_patch(&capture, execution_mode, status, ts_micros);
-    let cx = runtime_request_cx(Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::queries::record_atc_execution_outcome(
-        &cx,
-        pool,
-        exp_id,
-        capture.state,
-        ts_micros,
-        capture.non_execution_reason.as_ref(),
-        Some(&context_patch),
-    )) {
+    match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::record_atc_execution_outcome(
+            cx,
+            pool,
+            exp_id,
+            capture.state,
+            ts_micros,
+            capture.non_execution_reason.as_ref(),
+            Some(&context_patch),
+        ),
+    ) {
         asupersync::Outcome::Ok(()) => {
             tracing::debug!(
                 event = "atc.resolve_experience",
@@ -8986,6 +8994,7 @@ fn atc_resolution_content_is_valid(
 }
 
 fn promote_executed_experience_to_open_for_resolution(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     experience_id: u64,
     state: ExperienceState,
@@ -9002,7 +9011,7 @@ fn promote_executed_experience_to_open_for_resolution(
 
     // Reached from tool-handler post-processing (message outcomes) as well as
     // the operator sweep, so it must not nest a bridge (br-3es3d).
-    match atc_ledger_block_on(|cx| async move {
+    match atc_ledger_block_on(cx, |cx| async move {
         mcp_agent_mail_db::queries::transition_atc_experience(
             &cx,
             pool,
@@ -9059,11 +9068,13 @@ fn promote_executed_experience_to_open_for_resolution(
 /// This function is designed to run periodically (every N ticks) to amortize
 /// the query cost across tick budgets.
 fn sweep_open_experiences_for_resolution(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     now_micros: i64,
     resolution_window_micros: i64,
 ) {
     sweep_open_experiences_with_before_message_mutation(
+        cx,
         pool,
         now_micros,
         resolution_window_micros,
@@ -9072,6 +9083,7 @@ fn sweep_open_experiences_for_resolution(
 }
 
 fn sweep_open_experiences_with_before_message_mutation(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     now_micros: i64,
     resolution_window_micros: i64,
@@ -9087,7 +9099,6 @@ fn sweep_open_experiences_with_before_message_mutation(
         return;
     }
 
-    let cx = runtime_request_cx(Budget::INFINITE);
     let started_at = Instant::now();
     let mut rows_resolved = 0_u64;
     let mut ack_overdue_rows_resolved = 0_u64;
@@ -9095,9 +9106,10 @@ fn sweep_open_experiences_with_before_message_mutation(
     let shadow_mode = config.atc_write_mode.is_shadow();
 
     // Fetch up to 50 open experiences per sweep to bound query cost.
-    let open_experiences = match block_on(mcp_agent_mail_db::queries::fetch_open_atc_experiences(
-        &cx, pool, None, 50,
-    )) {
+    let open_experiences = match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::fetch_open_atc_experiences(cx, pool, None, 50),
+    ) {
         asupersync::Outcome::Ok(rows) => rows,
         asupersync::Outcome::Err(error) => {
             mcp_agent_mail_core::global_metrics()
@@ -9161,12 +9173,15 @@ fn sweep_open_experiences_with_before_message_mutation(
                 continue;
             }
             before_message_mutation(experience);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_message_outcome(
-                &cx,
-                pool,
-                experience.experience_id,
-                &outcome,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::resolve_atc_message_outcome(
+                    &cx,
+                    pool,
+                    experience.experience_id,
+                    &outcome,
+                ),
+            ) {
                 asupersync::Outcome::Ok(AtcMessageOutcomeUpdate::Resolved) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     ack_overdue_rows_resolved = ack_overdue_rows_resolved.saturating_add(1);
@@ -9234,13 +9249,16 @@ fn sweep_open_experiences_with_before_message_mutation(
         // this intervention. A failed read leaves the experience unchanged.
         let agent_active_since =
             if !reservation_related && let Some(project_key) = experience.project_key.as_deref() {
-                match block_on(mcp_agent_mail_db::queries::get_atc_agent_activity(
-                    &cx,
-                    pool,
-                    project_key,
-                    &experience.subject,
-                    experience.created_ts_micros,
-                )) {
+                match fastmcp_core::runtime::poll_on_cx(
+                    cx,
+                    mcp_agent_mail_db::queries::get_atc_agent_activity(
+                        &cx,
+                        pool,
+                        project_key,
+                        &experience.subject,
+                        experience.created_ts_micros,
+                    ),
+                ) {
                     asupersync::Outcome::Ok(activity) => activity.unwrap_or(0),
                     asupersync::Outcome::Err(error) => {
                         mcp_agent_mail_core::global_metrics()
@@ -9274,6 +9292,7 @@ fn sweep_open_experiences_with_before_message_mutation(
         if reservation_outcome.is_none()
             && activity_outcome.is_none()
             && !promote_executed_experience_to_open_for_resolution(
+                cx,
                 pool,
                 experience.experience_id,
                 experience.state,
@@ -9288,13 +9307,15 @@ fn sweep_open_experiences_with_before_message_mutation(
         // log for release/conflict/force-release events that followed this
         // experience's creation (br-bn0vb.10).
         if let Some(outcome) = reservation_outcome {
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
-                &cx,
-                pool,
-                experience.experience_id,
-                &outcome,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                    cx,
+                    pool,
+                    experience.experience_id,
+                    &outcome,
+                ),
+            ) {
                 asupersync::Outcome::Ok(()) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     let stratum_key = atc_experience_stratum_key(experience);
@@ -9330,13 +9351,15 @@ fn sweep_open_experiences_with_before_message_mutation(
         if let Some(outcome) = activity_outcome {
             // Positive resolution: the agent showed activity after the
             // advisory/probe, indicating the decision was correct.
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
-                &cx,
-                pool,
-                experience.experience_id,
-                &outcome,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                    cx,
+                    pool,
+                    experience.experience_id,
+                    &outcome,
+                ),
+            ) {
                 asupersync::Outcome::Ok(()) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     let stratum_key = atc_experience_stratum_key(experience);
@@ -9370,16 +9393,18 @@ fn sweep_open_experiences_with_before_message_mutation(
             }
         } else if age_micros > resolution_window_micros {
             // Resolution window elapsed without activity signal → expire.
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::queries::transition_atc_experience(
-                &cx,
-                pool,
-                experience.experience_id,
-                ExperienceState::Expired,
-                now_micros,
-                None,
-                None,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::queries::transition_atc_experience(
+                    cx,
+                    pool,
+                    experience.experience_id,
+                    ExperienceState::Expired,
+                    now_micros,
+                    None,
+                    None,
+                ),
+            ) {
                 asupersync::Outcome::Ok(()) => {
                     rows_resolved = rows_resolved.saturating_add(1);
                     let stratum_key = atc_experience_stratum_key(experience);
@@ -9444,11 +9469,12 @@ fn sweep_open_experiences_with_before_message_mutation(
 
 #[doc(hidden)]
 pub fn run_atc_resolution_sweep_for_integration_test(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     now_micros: i64,
     resolution_window_micros: i64,
 ) {
-    sweep_open_experiences_for_resolution(pool, now_micros, resolution_window_micros);
+    sweep_open_experiences_for_resolution(cx, pool, now_micros, resolution_window_micros);
 }
 
 #[allow(dead_code)]
@@ -9504,6 +9530,7 @@ fn atc_project_keys_match(left: &str, right: &str) -> bool {
 /// open experiences per call.
 #[allow(dead_code)]
 pub(crate) fn resolve_conflict_experiences_on_reservation_event(
+    cx: &Cx,
     pool: &mcp_agent_mail_db::DbPool,
     agent: &str,
     project: &str,
@@ -9516,15 +9543,12 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
     }
 
     let now_micros = mcp_agent_mail_db::now_micros();
-    let cx = runtime_request_cx(Budget::INFINITE);
 
     // Fetch up to 20 open conflict experiences for this agent.
-    let open_experiences = match block_on(mcp_agent_mail_db::queries::fetch_open_atc_experiences(
-        &cx,
-        pool,
-        Some(agent),
-        20,
-    )) {
+    let open_experiences = match fastmcp_core::runtime::poll_on_cx(
+        cx,
+        mcp_agent_mail_db::queries::fetch_open_atc_experiences(cx, pool, Some(agent), 20),
+    ) {
         asupersync::Outcome::Ok(rows) => rows,
         asupersync::Outcome::Err(error) => {
             tracing::debug!(
@@ -9565,15 +9589,15 @@ pub(crate) fn resolve_conflict_experiences_on_reservation_event(
         if !atc_resolution_content_is_valid(experience, &outcome, "reservation_event") {
             continue;
         }
-        let cx2 = runtime_request_cx(Budget::INFINITE);
-        if let asupersync::Outcome::Err(error) =
-            block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
-                &cx2,
+        if let asupersync::Outcome::Err(error) = fastmcp_core::runtime::poll_on_cx(
+            cx,
+            mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                cx,
                 pool,
                 experience.experience_id,
                 &outcome,
-            ))
-        {
+            ),
+        ) {
             tracing::warn!(
                 experience_id = experience.experience_id,
                 %error,
@@ -9978,7 +10002,12 @@ fn maybe_emit_atc_summary_log(state: &tui_bridge::TuiSharedState, snapshot: &Atc
     ));
 }
 
-fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBool>) {
+fn run_atc_operator_loop(
+    cx: &Cx,
+    runtime: &Runtime,
+    config: mcp_agent_mail_core::Config,
+    stop: Arc<AtomicBool>,
+) {
     let atc_config = atc::AtcEngine::config_from_env(&config);
     let tick_interval = Duration::from_micros(
         u64::try_from(atc_config.probe_interval_micros.max(250_000)).unwrap_or(250_000),
@@ -9986,27 +10015,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     .max(ATC_OPERATOR_MIN_TICK_INTERVAL);
     let summary_interval_micros = atc_config.summary_interval_micros.max(1);
     let executor_mode = AtcExecutorMode::from_env();
-    let executor_runtime = executor_mode
-        .requires_runtime()
-        .then(|| {
-            // Explicitly use epoll to avoid io_uring hangs (handle_reserve_ticket D-state).
-            // The HTTP runtime already defaults to epoll; this runtime must match.
-            #[cfg(target_os = "linux")]
-            {
-                let reactor =
-                    Arc::new(EpollReactor::new().expect("epoll reactor for ATC operator"));
-                RuntimeBuilder::current_thread()
-                    .with_reactor(reactor as Arc<dyn Reactor>)
-                    .build()
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                RuntimeBuilder::current_thread().build()
-            }
-        })
-        .transpose()
-        .ok()
-        .flatten();
+    let executor_runtime = executor_mode.requires_runtime().then_some(runtime);
     let atc_db_pool =
         mcp_agent_mail_db::pool::get_or_reuse_compatible_memory_pool(&DbPoolConfig::from_env())
             .ok();
@@ -10042,7 +10051,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
 
     set_atc_operator_snapshot(AtcOperatorSnapshot::warming_up(true));
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.load(Ordering::Relaxed) && !cx.is_cancel_requested() {
         atc::refresh_kill_switch();
         let durable_writes_enabled = atc_durable_writes_enabled(
             config.atc_write_mode,
@@ -10122,6 +10131,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                             && let Some(pool) = atc_db_pool.as_ref()
                         {
                             capture_atc_execution_result(
+                                cx,
                                 pool,
                                 dropped.experience_id,
                                 executor_mode.as_str(),
@@ -10178,7 +10188,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                         && let Some(row) = decision_row
                     {
                         append_attempted = true;
-                        match append_atc_experience_for_effect(pool, &effect, row) {
+                        match append_atc_experience_for_effect(cx, pool, &effect, row) {
                             Ok(experience) => effect.experience_id = Some(experience.experience_id),
                             Err(error) => tracing::warn!(
                                 decision_id = effect.decision_id,
@@ -10188,7 +10198,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                         }
                     }
                     execute_atc_effect(
-                        executor_runtime.as_ref(),
+                        executor_runtime,
                         executor_mode,
                         &mut executor_registered_projects,
                         &effect,
@@ -10201,6 +10211,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                 && let Some(pool) = atc_db_pool.as_ref()
             {
                 capture_atc_execution_result(
+                    cx,
                     pool,
                     effect.experience_id,
                     executor_mode.as_str(),
@@ -10227,20 +10238,22 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
         atc_resolution_tick_counter = atc_resolution_tick_counter.wrapping_add(1);
         if atc_resolution_tick_counter % 10 == 0 {
             if let Some(pool) = atc_db_pool.as_ref() {
-                sweep_open_experiences_for_resolution(pool, now_micros, 600_000_000);
+                sweep_open_experiences_for_resolution(cx, pool, now_micros, 600_000_000);
             }
         }
         if durable_writes_enabled
             && let Some(pool) = atc_db_pool.as_ref()
             && now_micros >= next_rollup_refresh_micros
         {
-            let cx = runtime_request_cx(Budget::INFINITE);
-            match block_on(mcp_agent_mail_db::atc_queries::refresh_rollups(
-                &cx,
-                pool,
-                now_micros,
-                ATC_ROLLUP_REFRESH_LOOKBACK_MICROS,
-            )) {
+            match fastmcp_core::runtime::poll_on_cx(
+                cx,
+                mcp_agent_mail_db::atc_queries::refresh_rollups(
+                    cx,
+                    pool,
+                    now_micros,
+                    ATC_ROLLUP_REFRESH_LOOKBACK_MICROS,
+                ),
+            ) {
                 asupersync::Outcome::Ok(summary) => {
                     tracing::debug!(
                         event = "atc.rollup.tick_refresh_complete",
@@ -10341,7 +10354,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     }
 }
 
-fn start_atc_operator_runtime(config: &mcp_agent_mail_core::Config) {
+fn start_atc_operator_runtime(config: &mcp_agent_mail_core::Config, runtime: &Runtime) {
     stop_atc_operator_runtime();
     if !config.atc_enabled {
         set_atc_operator_snapshot(AtcOperatorSnapshot::disabled());
@@ -10353,11 +10366,16 @@ fn start_atc_operator_runtime(config: &mcp_agent_mail_core::Config) {
     let stop = Arc::new(AtomicBool::new(false));
     let config = config.clone();
     let stop_for_thread = Arc::clone(&stop);
+    let runtime = runtime.clone();
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
     let join = match std::thread::Builder::new()
         .name("atc-operator".to_string())
         .stack_size(mcp_agent_mail_core::worker_stack_size())
-        .spawn(move || run_atc_operator_loop(config, stop_for_thread))
-    {
+        .spawn(move || {
+            fastmcp_core::runtime::with_caller_context(&cx, || {
+                run_atc_operator_loop(&cx, &runtime, config, stop_for_thread);
+            });
+        }) {
         Ok(join) => join,
         Err(error) => {
             tracing::error!(%error, "failed to spawn ATC operator thread");
@@ -15265,36 +15283,38 @@ document.getElementById('login').addEventListener('submit', async event => {
                 };
                 let mut value = serde_json::to_value(out).map_err(McpError::from)?;
 
-                for event in derive_domain_events_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                ) {
-                    emit_tui_event(event);
-                }
-                record_atc_message_observations_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                );
-                record_atc_build_slot_observations_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                );
-                record_atc_message_outcomes_from_tool_result(
-                    &tool_name,
-                    call_arguments.as_ref(),
-                    &value,
-                    project_hint.as_deref(),
-                    agent_hint.as_deref(),
-                );
+                fastmcp_core::runtime::with_caller_context(cx, || {
+                    for event in derive_domain_events_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    ) {
+                        emit_tui_event(event);
+                    }
+                    record_atc_message_observations_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    );
+                    record_atc_build_slot_observations_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    );
+                    record_atc_message_outcomes_from_tool_result(
+                        &tool_name,
+                        call_arguments.as_ref(),
+                        &value,
+                        project_hint.as_deref(),
+                        agent_hint.as_deref(),
+                    );
+                });
 
                 record_atc_liveness_from_tool_result(
                     &self.config,
@@ -15981,20 +16001,26 @@ fn reset_atc_build_slot_observation_cache_for_test() {
 /// nested `block_on` panics ("nested fastmcp_core::runtime::block_on is not
 /// supported"): with ATC live writes enabled every `send_message` failed with an
 /// internal error (br-3es3d). Build and drive the future on a scoped worker
-/// thread instead, as `dispatch` does for the same constraint. The context is
-/// minted on that worker so its timers and I/O belong to the runtime the
-/// worker drives, not to the caller's runtime, which is parked in `join`.
-fn atc_ledger_block_on<T, F>(make_future: impl FnOnce(Cx) -> F + Send) -> T
+/// thread instead, as `dispatch` does for the same constraint. Retain the
+/// actual caller context, including its runtime, cancellation, budget and
+/// capability restrictions, when polling on that scoped worker.
+fn atc_ledger_block_on<T, F>(cx: &Cx, make_future: impl FnOnce(Cx) -> F + Send) -> T
 where
     F: std::future::Future<Output = T>,
     T: Send,
 {
+    let caller_cx = fastmcp_core::runtime::with_caller_context(cx, || {
+        Cx::current().expect("explicit ATC caller context is installed")
+    });
+    let cx = &caller_cx;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("atc-ledger".into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
             .spawn_scoped(scope, || {
-                block_on(make_future(runtime_request_cx(Budget::INFINITE)))
+                fastmcp_core::runtime::with_caller_context(cx, || {
+                    fastmcp_core::runtime::poll_on_cx(cx, make_future(cx.clone()))
+                })
             })
             .expect("spawn ATC ledger thread")
             .join()
@@ -16010,10 +16036,14 @@ fn append_atc_hot_path_observation_row(
     if !atc_durable_experience_store_writable(pool) {
         return;
     }
+    let Some(cx) = Cx::current() else {
+        tracing::warn!("ATC observation requires the actual caller context");
+        return;
+    };
     let started_at = Instant::now();
     let stratum_key = atc_experience_stratum_key(row);
     let feature_vector_size = atc_feature_vector_size(row);
-    match atc_ledger_block_on(|cx| async move {
+    match atc_ledger_block_on(&cx, |cx| async move {
         mcp_agent_mail_db::queries::append_atc_experience(&cx, pool, row).await
     }) {
         asupersync::Outcome::Ok(stored) => {
@@ -17020,8 +17050,12 @@ fn record_atc_message_outcome_with_before_mutation(
 
     let started_at = Instant::now();
     let mut experience = None;
+    let Some(cx) = Cx::current() else {
+        tracing::warn!("ATC outcome capture requires the actual caller context");
+        return;
+    };
     for attempt in 1..=2_u8 {
-        match atc_ledger_block_on(|cx| async move {
+        match atc_ledger_block_on(&cx, |cx| async move {
             mcp_agent_mail_db::queries::fetch_message_sent_atc_experience(&cx, pool, message_id)
                 .await
         }) {
@@ -17082,7 +17116,7 @@ fn record_atc_message_outcome_with_before_mutation(
     }
 
     let Some(experience) = experience else {
-        match atc_ledger_block_on(|cx| async move {
+        match atc_ledger_block_on(&cx, |cx| async move {
             mcp_agent_mail_db::queries::get_message(&cx, pool, message_id).await
         }) {
             asupersync::Outcome::Ok(_) => {
@@ -17147,7 +17181,7 @@ fn record_atc_message_outcome_with_before_mutation(
     // transaction, so the DB chooses resolution, ACK upgrade, or no-op from
     // the current stored outcome while holding the write transaction.
     before_mutation(&experience);
-    match atc_ledger_block_on(|cx| {
+    match atc_ledger_block_on(&cx, |cx| {
         let outcome = &outcome;
         async move {
             mcp_agent_mail_db::queries::resolve_atc_message_outcome(
@@ -17448,7 +17482,8 @@ fn resolve_atc_reservation_project(project_key: &str) -> Option<String> {
     // creating a project from observation post-processing. A slug and its full
     // path must enter the same exact-keyed conflict graph.
     let pool = mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env())?;
-    atc_ledger_block_on(|cx| async move {
+    let cx = Cx::current()?;
+    atc_ledger_block_on(&cx, |cx| async move {
         let ctx = McpContext::new(cx, 0);
         mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, project_key).await
     })
@@ -20278,6 +20313,34 @@ mod tests {
     static TUI_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
     static TOOL_DISPATCH_ENV_TEST_LOCK: Mutex<()> = Mutex::new(());
     static HEALTH_ROUTE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn atc_ledger_worker_keeps_caller_identity_budget_cancellation_and_host_ceiling() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        let runtime = RuntimeBuilder::current_thread()
+            .build()
+            .expect("caller runtime");
+        let budget = Budget::INFINITE.with_deadline(asupersync::Time::from_secs(30));
+        let cx = runtime.request_cx_with_budget(budget);
+        cx.set_cancel_requested(true);
+        let _current = Cx::set_current(Some(cx.clone()));
+        let _restriction = Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
+        let task_id = cx.task_id();
+        let observed = atc_ledger_block_on(&cx, |worker| async move {
+            let ambient = Cx::current().expect("worker installs actual caller");
+            assert_eq!(ambient.task_id(), worker.task_id());
+            assert!(!worker.capabilities().io);
+            assert!(!ambient.capabilities().io);
+            assert!(worker.timer_driver().is_some());
+            (
+                worker.task_id(),
+                worker.budget().deadline,
+                worker.is_cancel_requested(),
+            )
+        });
+        assert_eq!(observed, (task_id, budget.deadline, true));
+    }
 
     /// Await one timer registered on `cx`'s own timer driver (not the ambient
     /// one), completing only when that driver fires it.
@@ -28398,7 +28461,7 @@ first body
                         })
                         .collect::<std::collections::BTreeMap<_, _>>()
                 };
-                sweep_open_experiences_for_resolution(&pool, created + 400, 600_000_000);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 400, 600_000_000);
                 let stored = stored_outcomes();
                 assert_eq!(stored.len(), 11);
                 for (id, (state, outcome)) in &stored {
@@ -28423,7 +28486,7 @@ first body
                 ))
                 .expect("observe original project's agent");
                 drop(conn);
-                sweep_open_experiences_for_resolution(&pool, created + 600, 600_000_000);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 600, 600_000_000);
                 let stored = stored_outcomes();
                 for id in [1, 2] {
                     assert_eq!(stored[&id].0, "resolved");
@@ -28451,7 +28514,7 @@ first body
                 conn.execute_raw("UPDATE projects SET created_at = 'unreadable' WHERE id = 1")
                     .expect("make identity authority unreadable");
                 drop(conn);
-                sweep_open_experiences_for_resolution(&pool, created + 700, 0);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 700, 0);
                 let stored = stored_outcomes();
                 assert_eq!(stored[&12].0, "executed");
                 assert!(stored[&12].1.is_none());
@@ -28461,7 +28524,7 @@ first body
                 ))
                 .expect("restore identity authority");
                 drop(conn);
-                sweep_open_experiences_for_resolution(&pool, created + 800, 0);
+                sweep_open_experiences_for_resolution(&cx, &pool, created + 800, 0);
                 assert_eq!(stored_outcomes()[&12].0, "resolved");
                 atc::reset_global_atc_state_for_test(&config);
             },
@@ -28750,6 +28813,7 @@ first body
         .expect("append conflict experience");
 
         resolve_conflict_experiences_on_reservation_event(
+            &cx,
             &pool,
             "AlphaAgent",
             "/tmp/project-a",
@@ -28858,6 +28922,7 @@ first body
         .expect("append planned experience");
 
         capture_atc_execution_result(
+            &cx,
             &pool,
             Some(stored.experience_id),
             "live",
@@ -29218,6 +29283,7 @@ first body
                     ),
                 ] {
                     resolve_conflict_experiences_on_reservation_event(
+                        &cx,
                         &pool,
                         &stored_conflict.subject,
                         stored_conflict.project_key.as_deref().unwrap(),
@@ -29231,6 +29297,7 @@ first body
                     );
                 }
                 resolve_conflict_experiences_on_reservation_event(
+                    &cx,
                     &pool,
                     &stored_conflict.subject,
                     stored_conflict.project_key.as_deref().unwrap(),
@@ -29250,6 +29317,7 @@ first body
                 .expect("append planned execution fixture");
                 let before_execution = reopened_atc_content_snapshot(&db_path_str);
                 capture_atc_execution_result(
+                    &cx,
                     &pool,
                     Some(stored_planned.experience_id),
                     "canary",
@@ -29261,6 +29329,7 @@ first body
                     "rejected execution context left a dispatched row behind"
                 );
                 capture_atc_execution_result(
+                    &cx,
                     &pool,
                     Some(stored_planned.experience_id),
                     "canary",
@@ -42118,7 +42187,12 @@ first body
                             assert_eq!(prefetched.state, initial_state);
                             assert!(competing_snapshot.is_none(), "race hook must run once");
                             if competing == "ack_overdue" {
-                                sweep_open_experiences_for_resolution(&pool, now, i64::MAX / 4);
+                                sweep_open_experiences_for_resolution(
+                                    &cx,
+                                    &pool,
+                                    now,
+                                    i64::MAX / 4,
+                                );
                             } else {
                                 let tool = if competing == "read" {
                                     "mark_message_read"
@@ -42139,6 +42213,7 @@ first body
                         };
                         if incoming == "ack_overdue" {
                             sweep_open_experiences_with_before_message_mutation(
+                                &cx,
                                 &pool,
                                 now,
                                 i64::MAX / 4,
@@ -42204,7 +42279,7 @@ first body
                                 Some(&pool),
                             );
                         }
-                        sweep_open_experiences_for_resolution(&pool, now, i64::MAX / 4);
+                        sweep_open_experiences_for_resolution(&cx, &pool, now, i64::MAX / 4);
                         assert!(
                             reopened_atc_content_snapshot(&db_path_str) == acknowledged_snapshot,
                             "replayed feedback must preserve persisted rows and rollups"
@@ -42407,6 +42482,7 @@ first body
                 .expect("send row should exist before sweep");
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -42477,6 +42553,7 @@ first body
                 .expect("non-ack row should exist before sweep");
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -42545,6 +42622,7 @@ first body
                 assert_eq!(before.state, ExperienceState::Executed);
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -42623,6 +42701,7 @@ first body
                 .expect("late-ack row should exist before sweep");
 
                 sweep_open_experiences_for_resolution(
+                    &cx,
                     &pool,
                     before.created_ts_micros + ACK_OVERDUE_WINDOW_URGENT_MICROS + 1,
                     i64::MAX / 4,
@@ -43091,7 +43170,7 @@ first body
             0,
             "release by slug must clear conflicts observed through the full path"
         );
-        sweep_open_experiences_for_resolution(&pool, activity_at, 600_000_000);
+        sweep_open_experiences_for_resolution(&cx, &pool, activity_at, 600_000_000);
         let sidecar = mcp_agent_mail_db::pool::atc_sidecar_sqlite_path(pool.sqlite_path());
         let verify = mcp_agent_mail_db::CanonicalDbConn::open_file(&sidecar)
             .expect("independent sidecar reopen");

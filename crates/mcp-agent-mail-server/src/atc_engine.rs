@@ -12859,23 +12859,26 @@ pub fn atc_sync_population_from_db(
     let recency_cutoff = now.saturating_sub(recency_micros);
     let population_limit = mcp_agent_mail_core::config::atc_population_limit();
 
-    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE);
-    let agents =
-        match fastmcp_core::block_on(mcp_agent_mail_db::queries::list_atc_population_snapshot(
+    let cx = asupersync::Cx::current()
+        .ok_or_else(|| "ATC population sync requires the actual caller context".to_string())?;
+    let agents = match fastmcp_core::runtime::poll_on_cx(
+        &cx,
+        mcp_agent_mail_db::queries::list_atc_population_snapshot(
             &cx,
             pool,
             recency_cutoff,
             population_limit,
-        )) {
-            asupersync::Outcome::Ok(rows) => rows,
-            asupersync::Outcome::Err(error) => return Err(error.to_string()),
-            asupersync::Outcome::Cancelled(reason) => {
-                return Err(format!("cancelled: {reason:?}"));
-            }
-            asupersync::Outcome::Panicked(payload) => {
-                return Err(format!("panicked: {}", payload.message()));
-            }
-        };
+        ),
+    ) {
+        asupersync::Outcome::Ok(rows) => rows,
+        asupersync::Outcome::Err(error) => return Err(error.to_string()),
+        asupersync::Outcome::Cancelled(reason) => {
+            return Err(format!("cancelled: {reason:?}"));
+        }
+        asupersync::Outcome::Panicked(payload) => {
+            return Err(format!("panicked: {}", payload.message()));
+        }
+    };
 
     let mut stats = AtcPopulationSyncStats::default();
     let mut projects = HashSet::new();
@@ -15046,7 +15049,9 @@ mod alien_enhancement_tests {
         let query_tracker = std::sync::Arc::new(mcp_agent_mail_db::QueryTracker::new());
         query_tracker.enable(None);
         let _query_guard = mcp_agent_mail_db::tracking::set_active_tracker(query_tracker.clone());
-        let stats = atc_sync_population_from_db(&pool).expect("sync population");
+        let stats =
+            fastmcp_core::runtime::with_caller_context(&cx, || atc_sync_population_from_db(&pool))
+                .expect("sync population");
         assert_eq!(stats.projects, 1);
         assert_eq!(stats.agents, 1);
         assert_eq!(stats.active_agents, 1);
@@ -15075,7 +15080,10 @@ mod alien_enhancement_tests {
 
         const REPEATED_REFRESHES: u64 = 256;
         for _ in 0..REPEATED_REFRESHES {
-            let repeated = atc_sync_population_from_db(&pool).expect("repeat population sync");
+            let repeated = fastmcp_core::runtime::with_caller_context(&cx, || {
+                atc_sync_population_from_db(&pool)
+            })
+            .expect("repeat population sync");
             assert_eq!(repeated, stats);
         }
         assert_eq!(
@@ -15174,7 +15182,10 @@ mod alien_enhancement_tests {
                         other => panic!("register agent: {other:?}"),
                     };
 
-                let stats = atc_sync_population_from_db(&pool).expect("sync population");
+                let stats = fastmcp_core::runtime::with_caller_context(&cx, || {
+                    atc_sync_population_from_db(&pool)
+                })
+                .expect("sync population");
                 assert_eq!(stats.projects, 1);
                 assert_eq!(stats.agents, 1);
                 assert_eq!(stats.active_agents, 1);

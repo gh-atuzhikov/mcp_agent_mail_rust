@@ -546,13 +546,17 @@ pub fn atc_sync_population_from_db(
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1_000_000);
         let population_limit = mcp_agent_mail_core::config::atc_population_limit();
-        let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE);
-        match fastmcp_core::block_on(mcp_agent_mail_db::queries::list_atc_population_snapshot(
+        let cx = asupersync::Cx::current()
+            .ok_or_else(|| "ATC population sync requires the actual caller context".to_string())?;
+        match fastmcp_core::runtime::poll_on_cx(
             &cx,
-            pool,
-            now.saturating_sub(recency_micros),
-            population_limit,
-        )) {
+            mcp_agent_mail_db::queries::list_atc_population_snapshot(
+                &cx,
+                pool,
+                now.saturating_sub(recency_micros),
+                population_limit,
+            ),
+        ) {
             asupersync::Outcome::Ok(rows) => Ok(rows),
             asupersync::Outcome::Err(error) => Err(error.to_string()),
             asupersync::Outcome::Cancelled(reason) => Err(format!("cancelled: {reason:?}")),
@@ -1825,7 +1829,12 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(atc_sync_population_from_db(&pool).unwrap().agents, 1);
+        assert_eq!(
+            fastmcp_core::runtime::with_caller_context(&cx, || atc_sync_population_from_db(&pool))
+                .unwrap()
+                .agents,
+            1
+        );
         let queued = engine::planned_release_for_test("HydratedAgent0000", "/hydration", now);
         assert!(!hydration().lock().unwrap().resume_pending);
         assert_eq!(super::super::atc_release_capacity_admission(), Ok(()));
@@ -1847,7 +1856,7 @@ mod tests {
         .unwrap();
 
         assert!(
-            atc_sync_population_from_db(&pool)
+            fastmcp_core::runtime::with_caller_context(&cx, || atc_sync_population_from_db(&pool))
                 .unwrap_err()
                 .contains("coverage is incomplete")
         );
@@ -1896,7 +1905,12 @@ mod tests {
             now + 10
         ))
         .unwrap();
-        assert_eq!(atc_sync_population_from_db(&pool).unwrap().agents, 1);
+        assert_eq!(
+            fastmcp_core::runtime::with_caller_context(&cx, || atc_sync_population_from_db(&pool))
+                .unwrap()
+                .agents,
+            1
+        );
         assert!(!atc_population_hydration_stats().refresh_failed);
         assert_eq!(
             super::super::atc_release_capacity_admission(),
