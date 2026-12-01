@@ -323,6 +323,9 @@ pub struct Config {
     pub worktrees_enabled: bool,
     pub project_identity_mode: ProjectIdentityMode,
     pub project_identity_remote: String,
+    /// Operator-approved project directories. Project-local `.env` files cannot
+    /// expand this authority; an empty list denies project operations.
+    pub project_allowed_roots: Vec<PathBuf>,
 
     // Database
     pub database_url: String,
@@ -527,10 +530,9 @@ pub struct Config {
     pub messaging_auto_handshake_on_block: bool,
     /// Opt-in fail-closed profile for `send_message`.
     ///
-    /// When enabled, `send_message` requires a stored, matching sender
-    /// registration token, never auto-registers unknown recipients, and emits
-    /// a receipt that omits message payload fields. This remains opt-in so the
-    /// default MCP/Python-parity send contract is unchanged.
+    /// Enabled by default: `send_message` requires a stored matching sender
+    /// token or an owned session identity, never auto-registers unknown
+    /// recipients, and omits message payload fields from its receipt.
     pub messaging_fail_closed_send_profile: bool,
     /// Opt-in MCP session-bound agent identity (GH#279,
     /// `MESSAGING_SESSION_IDENTITY`).
@@ -541,8 +543,7 @@ pub struct Config {
     /// `register_agent` that created the agent). A bound agent is a verified
     /// sender in that session without a `sender_token` in the transcript, and
     /// a session that holds an identity in a project cannot act as another
-    /// agent of that project by naming it. Off by default: the trusted-local,
-    /// stateless contract is unchanged.
+    /// agent of that project by naming it. Enabled by default in this fork.
     pub messaging_session_identity: bool,
 
     // Message size limits (bytes). 0 = unlimited.
@@ -1634,6 +1635,7 @@ impl Default for Config {
             worktrees_enabled: false,
             project_identity_mode: ProjectIdentityMode::Dir,
             project_identity_remote: "origin".to_string(),
+            project_allowed_roots: Vec::new(),
 
             // Database
             // Match legacy Python default (SQLAlchemy async URL).
@@ -1794,8 +1796,8 @@ impl Default for Config {
             contact_auto_ttl_seconds: 86400, // 24 hours
             messaging_auto_register_recipients: true,
             messaging_auto_handshake_on_block: true,
-            messaging_fail_closed_send_profile: false,
-            messaging_session_identity: false,
+            messaging_fail_closed_send_profile: true,
+            messaging_session_identity: true,
 
             // Message size limits
             max_message_body_bytes: 1_048_576,   // 1 MiB
@@ -2168,6 +2170,9 @@ impl Config {
         }
         if let Some(v) = env_value("PROJECT_IDENTITY_REMOTE") {
             config.project_identity_remote = v;
+        }
+        if let Some(v) = infra_env_value("PROJECT_ALLOWED_ROOTS") {
+            config.project_allowed_roots = parse_csv(&v).into_iter().map(PathBuf::from).collect();
         }
 
         // Database
@@ -2564,14 +2569,15 @@ impl Config {
             "MESSAGING_AUTO_HANDSHAKE_ON_BLOCK",
             config.messaging_auto_handshake_on_block,
         );
-        config.messaging_fail_closed_send_profile = env_bool(
-            "MESSAGING_FAIL_CLOSED_SEND_PROFILE",
-            config.messaging_fail_closed_send_profile,
-        );
-        config.messaging_session_identity = env_bool(
-            "MESSAGING_SESSION_IDENTITY",
-            config.messaging_session_identity,
-        );
+        config.messaging_fail_closed_send_profile =
+            infra_env_value("MESSAGING_FAIL_CLOSED_SEND_PROFILE")
+                .map_or(config.messaging_fail_closed_send_profile, |value| {
+                    parse_bool(&value, config.messaging_fail_closed_send_profile)
+                });
+        config.messaging_session_identity = infra_env_value("MESSAGING_SESSION_IDENTITY")
+            .map_or(config.messaging_session_identity, |value| {
+                parse_bool(&value, config.messaging_session_identity)
+            });
 
         // Message size limits
         config.max_message_body_bytes =
@@ -3222,6 +3228,49 @@ impl Config {
                     error.clone(),
                 ))
             })
+    }
+
+    /// Resolve an existing project directory within operator-owned authority.
+    /// Validate every configured root before granting access, so a malformed
+    /// entry cannot be hidden behind an earlier matching root.
+    pub fn authorize_project_path(&self, path: &Path) -> io::Result<PathBuf> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project directory must be absolute",
+            ));
+        }
+        let candidate = crate::disk::simplify_verbatim_path(&path.canonicalize()?);
+        if candidate.parent().is_none() || !candidate.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project directory must be a non-root directory",
+            ));
+        }
+        let mut approved = false;
+        for root in &self.project_allowed_roots {
+            if !root.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PROJECT_ALLOWED_ROOTS entries must be absolute directories",
+                ));
+            }
+            let root = crate::disk::simplify_verbatim_path(&root.canonicalize()?);
+            if root.parent().is_none() || !root.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "PROJECT_ALLOWED_ROOTS must not authorize a filesystem root",
+                ));
+            }
+            approved |= crate::disk::path_starts_with_normalized(&candidate, &root);
+        }
+        if !approved {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "project directory is outside PROJECT_ALLOWED_ROOTS",
+            ));
+        }
+        Ok(candidate)
     }
 
     /// Returns whether running in production mode
@@ -4870,15 +4919,64 @@ mod tests {
             "sqlite+aiosqlite:///./storage.sqlite3".to_string()
         );
         assert!(config.contact_enforcement_enabled);
-        assert!(!config.messaging_fail_closed_send_profile);
+        assert!(config.messaging_fail_closed_send_profile);
+        assert!(config.messaging_session_identity);
+        assert!(config.project_allowed_roots.is_empty());
         assert!(!config.allow_absolute_attachment_paths);
         assert!(!config.allow_ephemeral_projects_in_default_storage);
     }
 
     #[test]
-    fn fail_closed_send_profile_is_opt_in_and_env_configurable() {
+    fn fail_closed_send_profile_is_enabled_by_default() {
         let _env = TestEnvOverrideGuard::set(&[("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true")]);
         assert!(Config::from_env().messaging_fail_closed_send_profile);
+    }
+
+    #[test]
+    fn project_roots_require_explicit_canonical_authority() {
+        let workspace = tempfile::tempdir().unwrap();
+        let approved = workspace.path().join("approved");
+        let sibling = workspace.path().join("approved-other");
+        let child = approved.join("project");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let mut config = Config::default();
+        assert!(config.authorize_project_path(&child).is_err());
+        config.project_allowed_roots = vec![approved];
+        assert_eq!(
+            config.authorize_project_path(&child).unwrap(),
+            crate::disk::simplify_verbatim_path(&child.canonicalize().unwrap())
+        );
+        assert!(config.authorize_project_path(&sibling).is_err());
+        assert!(
+            config
+                .authorize_project_path(Path::new("relative"))
+                .is_err()
+        );
+        config.project_allowed_roots.push(PathBuf::from("relative"));
+        assert!(config.authorize_project_path(&child).is_err());
+        config.project_allowed_roots = vec![child.ancestors().last().unwrap().to_path_buf()];
+        assert!(config.authorize_project_path(&child).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_roots_reject_symlink_escape() {
+        let workspace = tempfile::tempdir().unwrap();
+        let approved = workspace.path().join("approved");
+        let outside = workspace.path().join("outside");
+        fs::create_dir_all(&approved).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, approved.join("escape")).unwrap();
+        let config = Config {
+            project_allowed_roots: vec![approved.clone()],
+            ..Config::default()
+        };
+        assert!(
+            config
+                .authorize_project_path(&approved.join("escape"))
+                .is_err()
+        );
     }
 
     #[test]

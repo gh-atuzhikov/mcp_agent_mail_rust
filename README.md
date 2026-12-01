@@ -700,10 +700,18 @@ This controls CLI token selection; it does not establish MCP session ownership
 or isolate hostile processes sharing the same OS account. Server-side verified
 send enforcement remains `MESSAGING_FAIL_CLOSED_SEND_PROFILE=true`.
 
-#### Session-bound agent identity (opt-in)
+#### Session-bound agent identity
+
+Set `PROJECT_ALLOWED_ROOTS` to a comma-separated list of existing absolute
+project directories in the process environment or the operator's global
+configuration. An empty list grants no project authority. Project-local `.env`
+files cannot expand this list or disable the messaging security defaults.
+Filesystem roots are not accepted; projects and attachment sources must remain
+within an approved canonical directory.
 
 Available since v0.3.39 (see [CHANGELOG.md](CHANGELOG.md)).
-Set `MESSAGING_SESSION_IDENTITY=true` on the server to let an MCP session act as
+This fork enables `MESSAGING_SESSION_IDENTITY=true` and
+`MESSAGING_FAIL_CLOSED_SEND_PROFILE=true` by default. An MCP session acts as
 the identities it established without a registration token in the model-visible
 transcript:
 

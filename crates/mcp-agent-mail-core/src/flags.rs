@@ -822,7 +822,7 @@ pub const FLAG_REGISTRY: &[FlagDefinition] = &[
         name: "MESSAGING_FAIL_CLOSED_SEND_PROFILE",
         env_var: "MESSAGING_FAIL_CLOSED_SEND_PROFILE",
         kind: FlagKind::Bool,
-        default_value: "false",
+        default_value: "true",
         doc: "Fail-closed send profile: send_message requires a stored, matching sender \
               registration token, never auto-registers unknown recipients, and omits \
               payload fields from its receipt.",
@@ -832,8 +832,8 @@ pub const FLAG_REGISTRY: &[FlagDefinition] = &[
         dynamic_toggle: false,
         restart_required: true,
         notes: Some(
-            "Server processes read this at startup. Opt-in; the default keeps the \
-                     trusted-local send contract.",
+            "Server processes read this at startup. Enabled by default; an owned \
+                     session identity may also establish sender proof.",
         ),
         resolve_value: current_messaging_fail_closed_send_profile,
         resolve_source: |config| {
@@ -844,7 +844,7 @@ pub const FLAG_REGISTRY: &[FlagDefinition] = &[
         name: "MESSAGING_SESSION_IDENTITY",
         env_var: "MESSAGING_SESSION_IDENTITY",
         kind: FlagKind::Bool,
-        default_value: "false",
+        default_value: "true",
         doc: "Bind agent identities to the MCP session that established them: a bound \
               session sends without a sender_token and cannot act as another agent of \
               that project (SESSION_IDENTITY_MISMATCH).",
@@ -1147,26 +1147,31 @@ mod tests {
     use crate::AtcWriteMode;
 
     #[test]
-    fn messaging_security_opt_ins_are_registered_and_read_from_config() {
+    fn messaging_security_defaults_are_registered_and_read_from_config() {
         // README advertises both switches; `am flags list` must show them with
-        // the value the server actually runs with, default off.
+        // the value the server actually runs with, default on.
         for (name, set) in [
             (
                 "MESSAGING_FAIL_CLOSED_SEND_PROFILE",
-                (|config: &mut Config| config.messaging_fail_closed_send_profile = true)
+                (|config: &mut Config| config.messaging_fail_closed_send_profile = false)
                     as fn(&mut Config),
             ),
             (
                 "MESSAGING_SESSION_IDENTITY",
-                (|config: &mut Config| config.messaging_session_identity = true) as fn(&mut Config),
+                (|config: &mut Config| config.messaging_session_identity = false)
+                    as fn(&mut Config),
             ),
         ] {
             let flag = find_flag(name).unwrap_or_else(|| panic!("{name} is not registered"));
-            assert_eq!(flag.default_value, "false", "{name} must default off");
+            assert_eq!(flag.default_value, "true", "{name} must default on");
             let mut config = Config::default();
-            assert_eq!(flag.current_value(&config), "false", "{name} default value");
+            assert_eq!(flag.current_value(&config), "true", "{name} default value");
             set(&mut config);
-            assert_eq!(flag.current_value(&config), "true", "{name} follows Config");
+            assert_eq!(
+                flag.current_value(&config),
+                "false",
+                "{name} follows Config"
+            );
         }
     }
 
