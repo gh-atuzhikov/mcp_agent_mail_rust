@@ -5461,6 +5461,31 @@ mod tests {
     }
 
     #[test]
+    fn disabled_session_binding_still_requires_existing_registration_token() {
+        with_process_env_overrides_for_test(&[("MESSAGING_SESSION_IDENTITY", "false")], || {
+            Config::reset_cached();
+            let (_, agent) = lifecycle_auth_fixture();
+            let ctx =
+                McpContext::with_state(Cx::for_testing(), 1, fastmcp_core::SessionState::new());
+            crate::session_identity::bind(&ctx, &agent);
+            assert!(crate::session_identity::session_bindings(&ctx).is_empty());
+            for missing in [None, Some("")] {
+                let error = authorize_agent_registration(&ctx, &agent, missing)
+                    .expect_err("disabling binding never grants ownership");
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+            }
+            assert!(
+                authorize_agent_registration(&ctx, &agent, agent.registration_token.as_deref())
+                    .expect("a current token remains independent of session binding")
+            );
+            Config::reset_cached();
+        });
+    }
+
+    #[test]
     fn lifecycle_preflight_retains_supplied_bearer_on_every_transport() {
         let (project, agent) = lifecycle_auth_fixture();
         let token = agent.registration_token.as_deref().unwrap();

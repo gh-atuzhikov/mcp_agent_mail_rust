@@ -53,6 +53,7 @@ where
     let env: Vec<(&str, &str)> = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
     ];
     with_process_env_overrides_for_test(&env, || {
         Config::reset_cached();
@@ -152,7 +153,7 @@ async fn assert_lifecycle_discovery(ctx: &McpContext, project_key: &str, name: &
 #[test]
 fn http_pane_context_without_token_is_refused_with_guidance() {
     run_with_fresh_state(|cx, project_key| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -209,7 +210,7 @@ fn http_pane_context_without_token_is_refused_with_guidance() {
 #[test]
 fn http_with_valid_token_is_allowed_for_every_lifecycle_tool() {
     run_with_fresh_state(|cx, project_key| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -268,14 +269,15 @@ fn http_with_valid_token_is_allowed_for_every_lifecycle_tool() {
 fn authorized_lifecycle_transitions_revoke_new_reservations_but_allow_release_and_replay() {
     run_with_fresh_state(|_cx, project_key| async move {
         let cx = Cx::current().expect("runtime context for reservation writes");
-        let lifecycle_ctx = McpContext::new(cx.clone(), 1);
-        // Use a separate, unbound trusted-local caller so lifecycle enforcement
-        // cannot accidentally be supplied only by session-identity eviction.
-        let reservation_ctx = McpContext::new(cx, 2);
+        let lifecycle_ctx =
+            McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        // Keep the owning reservation session separate from the token-authorized
+        // lifecycle caller, so lifecycle refusal cannot come from lost binding.
+        let reservation_ctx = McpContext::with_state(cx, 2, fastmcp_core::SessionState::new());
         ensure_project(&lifecycle_ctx, project_key.clone(), None)
             .await
             .expect("project");
-        let token = register(&lifecycle_ctx, &project_key, "GreenCastle").await;
+        let token = register(&reservation_ctx, &project_key, "GreenCastle").await;
         mcp_agent_mail_storage::wbq_flush();
         mcp_agent_mail_storage::flush_async_commits();
 
@@ -431,7 +433,7 @@ fn authorized_lifecycle_transitions_revoke_new_reservations_but_allow_release_an
 #[test]
 fn stdio_token_path_is_unchanged_and_wrong_tokens_stay_loud_everywhere() {
     run_with_fresh_state(|cx, project_key| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -504,7 +506,7 @@ fn stdio_token_path_is_unchanged_and_wrong_tokens_stay_loud_everywhere() {
 #[test]
 fn malformed_call_transport_is_a_typed_argument_refusal() {
     run_with_fresh_state(|cx, project_key| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");

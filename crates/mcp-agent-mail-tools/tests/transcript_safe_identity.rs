@@ -65,9 +65,11 @@ where
     let suffix = unique_suffix();
     let database_url = format!("sqlite:///tmp/transcript-safe-{suffix}.sqlite3");
     let storage_root = format!("/tmp/transcript-safe-storage-{suffix}");
+    let projects = tempfile::tempdir().expect("private authorized projects");
     let mut env: Vec<(&str, &str)> = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
     ];
     env.extend_from_slice(overrides);
     with_process_env_overrides_for_test(&env, || {
@@ -89,8 +91,8 @@ fn parse(json_text: &str) -> Value {
 #[test]
 fn token_echoed_by_default() {
     run_isolated(|cx| async move {
-        let ctx = McpContext::new(cx, 1);
-        let project_key = "/tmp/transcript-safe-default".to_string();
+        let ctx = McpContext::with_state(cx, 1, SessionState::new());
+        let project_key = crate::project_fixture("transcript-safe-default");
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -129,8 +131,8 @@ fn token_echoed_by_default() {
 #[test]
 fn token_omitted_on_opt_out_but_persisted() {
     run_isolated(|cx| async move {
-        let ctx = McpContext::new(cx, 1);
-        let project_key = "/tmp/transcript-safe-optout".to_string();
+        let ctx = McpContext::with_state(cx, 1, SessionState::new());
+        let project_key = crate::project_fixture("transcript-safe-optout");
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -194,8 +196,8 @@ fn token_omitted_on_opt_out_but_persisted() {
 #[test]
 fn dispatch_accepts_return_registration_token_false() {
     run_isolated(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = "/tmp/transcript-safe-dispatch".to_string();
+        let ctx = McpContext::with_state(cx.clone(), 1, SessionState::new());
+        let project_key = crate::project_fixture("transcript-safe-dispatch");
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -214,7 +216,7 @@ fn dispatch_accepts_return_registration_token_false() {
             })),
             meta: None,
         };
-        let request_ctx = McpContext::new(cx, 2);
+        let request_ctx = McpContext::with_state(cx, 2, SessionState::new());
         let result = router
             .handle_tools_call(&request_ctx, params, SessionState::new(), None, None)
             .await;
@@ -236,8 +238,9 @@ fn dispatch_accepts_return_registration_token_false() {
 #[allow(clippy::too_many_lines)]
 fn send_message_null_auto_contact_contract() {
     run_isolated(|cx| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = "/tmp/transcript-safe-null-send".to_string();
+        let state = SessionState::new();
+        let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+        let project_key = crate::project_fixture("transcript-safe-null-send");
         ensure_project(&ctx, project_key.clone(), None)
             .await
             .expect("ensure_project");
@@ -278,9 +281,9 @@ fn send_message_null_auto_contact_contract() {
             })),
             meta: None,
         };
-        let request_ctx = McpContext::new(cx.clone(), 2);
+        let request_ctx = McpContext::with_state(cx.clone(), 2, state.clone());
         let call_result = router
-            .handle_tools_call(&request_ctx, params, SessionState::new(), None, None)
+            .handle_tools_call(&request_ctx, params, state.clone(), None, None)
             .await
             .expect(
                 "explicit null auto_contact_if_blocked must be accepted: fastmcp \
@@ -308,15 +311,9 @@ fn send_message_null_auto_contact_contract() {
             })),
             meta: None,
         };
-        let request_ctx2 = McpContext::new(cx.clone(), 3);
+        let request_ctx2 = McpContext::with_state(cx.clone(), 3, state.clone());
         let call_result = router
-            .handle_tools_call(
-                &request_ctx2,
-                params_omitted,
-                SessionState::new(),
-                None,
-                None,
-            )
+            .handle_tools_call(&request_ctx2, params_omitted, state, None, None)
             .await
             .expect("send_message with omitted auto_contact_if_blocked must succeed");
         let text = tool_result_text(&call_result.content);
@@ -331,7 +328,7 @@ fn send_message_null_auto_contact_contract() {
         // takes the server-default path.
         let direct = send_message(
             &ctx,
-            "/tmp/transcript-safe-null-send".to_string(),
+            project_key,
             "GreenCastle".to_string(),
             vec!["BlueLake".to_string()],
             "direct none".to_string(),
@@ -359,8 +356,9 @@ fn send_message_null_auto_contact_contract() {
 #[test]
 fn register_dispatch_can_suppress_token_on_creation_and_update() {
     run_isolated(|cx| async move {
-        let ctx = McpContext::new(cx, 1);
-        let project = "/tmp/transcript-safe-register";
+        let ctx = McpContext::with_state(cx, 1, SessionState::new());
+        let project_path = crate::project_fixture("transcript-safe-register");
+        let project = project_path.as_str();
         ensure_project(&ctx, project.to_string(), None)
             .await
             .unwrap();
@@ -379,6 +377,7 @@ fn register_dispatch_can_suppress_token_on_creation_and_update() {
                             "project_key": project, "name": "BlueLake",
                             "program": "codex-cli", "model": "gpt-5",
                             "return_registration_token": echo,
+                            "registration_token": previous.as_deref(),
                         })),
                         meta: None,
                     },
@@ -483,8 +482,9 @@ fn bearer_rotation_and_revocation_reject_stale_cache_without_revoking_sessions()
         ],
         |cx| async move {
             let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
-            let plain = McpContext::new(cx, 2);
-            let project = "/tmp/bearer-lifecycle";
+            let plain = McpContext::with_state(cx, 2, SessionState::new());
+            let project_path = crate::project_fixture("bearer-lifecycle");
+            let project = project_path.as_str();
             ensure_project(&plain, project.to_string(), None)
                 .await
                 .unwrap();
@@ -666,10 +666,10 @@ fn bearer_rotation_and_revocation_reject_stale_cache_without_revoking_sessions()
                 .unwrap();
             assert_eq!(session_send["verified_sender"], true);
             assert_eq!(session_send["sender_verification"], "session");
-            let trusted_local = credential_test_send(&plain, project, None, None)
-                .await
-                .unwrap();
-            assert_eq!(trusted_local["verified_sender"], false);
+            assert_eq!(
+                credential_test_send(&plain, project, None, None).await,
+                Err("SESSION_IDENTITY_MISMATCH".to_string())
+            );
             let durable = mcp_agent_mail_db::queries::get_agent_by_id_fresh(
                 owner.cx(),
                 &pool,
@@ -687,8 +687,9 @@ fn bearer_rotation_and_revocation_reject_stale_cache_without_revoking_sessions()
 #[test]
 fn credential_tools_dispatch_require_current_token_and_hide_replacements() {
     run_isolated(|cx| async move {
-        let ctx = McpContext::new(cx, 1);
-        let project = "/tmp/credential-tool-dispatch";
+        let ctx = McpContext::with_state(cx, 1, SessionState::new());
+        let project_path = crate::project_fixture("credential-tool-dispatch");
+        let project = project_path.as_str();
         ensure_project(&ctx, project.to_string(), None)
             .await
             .unwrap();

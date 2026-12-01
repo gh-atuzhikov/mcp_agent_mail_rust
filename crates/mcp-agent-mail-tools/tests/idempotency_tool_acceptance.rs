@@ -62,9 +62,11 @@ where
     let db_path = format!("/tmp/idem-tool-{suffix}.sqlite3");
     let database_url = format!("sqlite://{db_path}");
     let storage_root = format!("/tmp/idem-tool-storage-{suffix}");
+    std::fs::create_dir_all(&storage_root).expect("private mailbox fixture");
     let mut env = vec![
         ("DATABASE_URL", database_url.as_str()),
         ("STORAGE_ROOT", storage_root.as_str()),
+        ("PROJECT_ALLOWED_ROOTS", storage_root.as_str()),
     ];
     env.extend_from_slice(extra_env);
     with_process_env_overrides_for_test(&env, || {
@@ -351,7 +353,11 @@ where
             .build()
             .expect("retry runtime");
         let result = runtime.block_on(async {
-            let ctx = McpContext::new(Cx::current().expect("retry context"), 2);
+            let ctx = McpContext::with_state(
+                Cx::current().expect("retry context"),
+                2,
+                fastmcp_core::SessionState::new(),
+            );
             f(ctx).await
         });
         assert!(done_tx.send(result).is_ok(), "return retry result");
@@ -429,7 +435,7 @@ async fn delivery_counts(ctx: &McpContext) -> (i64, i64, i64) {
 #[allow(clippy::too_many_lines)]
 fn reply_message_idempotency_preserves_omitted_option_semantics() {
     run_with_storage(|cx, storage_root| async move {
-        let ctx = McpContext::new(cx, 1);
+        let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
         let project_key = format!("{storage_root}/workspace");
         std::fs::create_dir_all(&project_key).unwrap();
         for agent in ["GreenCastle", "BlueLake", "RedFox"] {
@@ -565,7 +571,7 @@ fn reply_message_idempotency_preserves_omitted_option_semantics() {
 
 #[allow(clippy::too_many_lines)]
 async fn attachment_replay_case(cx: Cx, storage_root: String, is_reply: bool) {
-    let ctx = McpContext::new(cx, 1);
+    let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
     let project_key = format!("{storage_root}/workspace");
     std::fs::create_dir_all(&project_key).unwrap();
     for agent in ["GreenCastle", "BlueLake", "RedFox"] {
@@ -737,7 +743,7 @@ async fn attachment_list_request(
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
 async fn attachment_list_boundaries_case(cx: Cx, storage_root: String, is_reply: bool) {
-    let ctx = McpContext::new(cx, 1);
+    let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
     let project_key = format!("{storage_root}/workspace");
     std::fs::create_dir_all(&project_key).unwrap();
     for agent in ["GreenCastle", "BlueLake"] {
@@ -855,7 +861,7 @@ fn attachment_replays_require_current_sender_proof_during_recovery() {
     run_with_storage_env(
         &[("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "1")],
         |cx, storage_root| async move {
-            let ctx = McpContext::new(cx, 1);
+            let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
             let project_key = format!("{storage_root}/workspace");
             std::fs::create_dir_all(&project_key).unwrap();
             let token = setup_project_and_agent(&ctx, &project_key, "GreenCastle").await;
@@ -955,8 +961,8 @@ fn attachment_replays_require_current_sender_proof_during_recovery() {
 #[test]
 fn send_message_replay_is_exactly_once_and_archive_at_most_once() {
     run_with_storage(|cx, storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/idem-send-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key = crate::project_fixture(&format!("idem-send-{}", unique_suffix()));
         setup_project_and_agent(&ctx, &project_key, "GreenCastle").await;
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
@@ -1051,8 +1057,8 @@ fn send_message_replay_is_exactly_once_and_archive_at_most_once() {
 #[test]
 fn send_message_without_key_preserves_default_behavior() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/idem-nokey-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key = crate::project_fixture(&format!("idem-nokey-{}", unique_suffix()));
         setup_project_and_agent(&ctx, &project_key, "GreenCastle").await;
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 
@@ -1095,8 +1101,8 @@ fn send_message_without_key_preserves_default_behavior() {
 #[test]
 fn acknowledge_message_replay_and_conflict() {
     run_with_storage(|cx, _storage_root| async move {
-        let ctx = McpContext::new(cx.clone(), 1);
-        let project_key = format!("/tmp/idem-ack-{}", unique_suffix());
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        let project_key = crate::project_fixture(&format!("idem-ack-{}", unique_suffix()));
         setup_project_and_agent(&ctx, &project_key, "GreenCastle").await;
         setup_project_and_agent(&ctx, &project_key, "BlueLake").await;
 

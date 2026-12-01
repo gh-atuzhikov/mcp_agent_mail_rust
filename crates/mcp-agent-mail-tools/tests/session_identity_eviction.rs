@@ -38,6 +38,7 @@ where
         &[
             ("DATABASE_URL", database.as_str()),
             ("STORAGE_ROOT", archive.as_str()),
+            ("PROJECT_ALLOWED_ROOTS", temp.path().to_str().unwrap()),
             ("WORKTREES_ENABLED", "0"),
             ("MESSAGING_SESSION_IDENTITY", "true"),
             // A token-profile refusal must not mask the eviction regression.
@@ -166,6 +167,7 @@ async fn evicted_fixture(cx: &Cx, root: &std::path::Path) -> EvictedFixture {
     let first_project = root.join("first-project").to_string_lossy().into_owned();
     let second_project = root.join("second-project").to_string_lossy().into_owned();
     for project in [&first_project, &second_project] {
+        std::fs::create_dir_all(project).expect("materialize authorized project");
         ensure_project(&actor, project.clone(), None)
             .await
             .expect("ensure project");
@@ -309,9 +311,8 @@ fn shared_session_with_no_remaining_proofs_keeps_its_evicted_project_restricted(
         assert_eq!(
             inbox(&fresh, &fixture.first_project, &fixture.victim)
                 .await
-                .expect("a genuinely fresh session keeps trusted-local behavior")
-                .len(),
-            1
+                .expect_err("a fresh session has no actor proof"),
+            "SESSION_IDENTITY_MISMATCH"
         );
         let new_owner = create_identity(&followup, &fixture.first_project).await;
         let sent = send_as(
@@ -393,6 +394,7 @@ fn auto_accept_preflights_evicted_target_before_any_handshake_writes() {
         let before = handshake_counts(&cx).await;
         assert_eq!(before[2], 0, "the fixture has no contact links");
         let absent_source = root.join("new-source").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&absent_source).expect("existing directory without project row");
         for (source, requester, register) in [
             (
                 fixture.second_project.as_str(),
@@ -418,10 +420,9 @@ fn auto_accept_preflights_evicted_target_before_any_handshake_writes() {
                 "refusal must not create a project, requester, link, intro, welcome or delivery"
             );
         }
-        // Positive control: no global disablement of contact workflows, and
-        // no accidental restriction on a genuinely fresh trusted-local session.
+        // A fresh session cannot bypass the same actor admission boundary.
         let fresh = McpContext::with_state(cx.clone(), 4, SessionState::new());
-        let result = handshake(
+        let error = handshake(
             &fresh,
             &fixture.second_project,
             &fixture.retained,
@@ -430,10 +431,9 @@ fn auto_accept_preflights_evicted_target_before_any_handshake_writes() {
             false,
         )
         .await
-        .expect("fresh unbound session can complete the same real handshake");
-        assert_eq!(result["response"]["approved"], true);
-        assert!(result["welcome_message"].is_object());
-        assert_eq!(handshake_counts(&cx).await[2], before[2] + 1);
+        .expect_err("fresh unbound session cannot borrow either actor");
+        assert_eq!(error, "SESSION_IDENTITY_MISMATCH");
+        assert_eq!(handshake_counts(&cx).await, before);
     });
 }
 
@@ -443,6 +443,7 @@ fn saturated_eviction_history_refuses_new_source_before_creating_its_project() {
         let actor = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let peer = McpContext::with_state(cx.clone(), 2, SessionState::new());
         let target_project = root.join("target").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&target_project).expect("target directory");
         ensure_project(&peer, target_project.clone(), None)
             .await
             .unwrap();
@@ -453,6 +454,7 @@ fn saturated_eviction_history_refuses_new_source_before_creating_its_project() {
         for ordinal in 0..65 {
             let project = root.join(format!("history-{ordinal}"));
             let project = project.to_string_lossy().into_owned();
+            std::fs::create_dir_all(&project).expect("history project directory");
             ensure_project(&actor, project.clone(), None).await.unwrap();
             create_identity(&actor, &project).await;
         }
@@ -476,6 +478,7 @@ fn saturated_eviction_history_refuses_new_source_before_creating_its_project() {
 
         let before = handshake_counts(&cx).await;
         let source = root.join("never-created").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&source).expect("existing directory without project row");
         assert_eq!(
             handshake(&actor, &source, "BlueLake", &target_project, &target, true)
                 .await
@@ -488,10 +491,10 @@ fn saturated_eviction_history_refuses_new_source_before_creating_its_project() {
             "even the source project must not be created before saturated admission refuses"
         );
         let fresh = McpContext::with_state(cx.clone(), 3, SessionState::new());
-        let result = handshake(&fresh, &source, "BlueLake", &target_project, &target, true)
+        let error = handshake(&fresh, &source, "BlueLake", &target_project, &target, true)
             .await
-            .expect("fresh session retains implicit registration on the same new-project path");
-        assert_eq!(result["response"]["approved"], true);
-        assert_eq!(handshake_counts(&cx).await[0], before[0] + 1);
+            .expect_err("a fresh session also needs explicit requester ownership");
+        assert_eq!(error, "SESSION_IDENTITY_MISMATCH");
+        assert_eq!(handshake_counts(&cx).await, before);
     });
 }
