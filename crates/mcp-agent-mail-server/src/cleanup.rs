@@ -2991,14 +2991,37 @@ mod tests {
 
     #[test]
     fn cleanup_cycle_refuses_invalid_or_unreadable_generation_before_releasing() {
-        for sql in [
-            "INSERT INTO db_identity (singleton, generation_id) VALUES (0, '')",
-            "INSERT INTO db_identity (singleton, generation_id) VALUES (0, '../foreign')",
-            "ALTER TABLE db_identity RENAME COLUMN generation_id TO unreadable_generation",
+        for (sql, malformed_generation) in [
+            (
+                "UPDATE db_identity SET generation_id = '' WHERE singleton = 0",
+                Some(""),
+            ),
+            (
+                "UPDATE db_identity SET generation_id = '../foreign' WHERE singleton = 0",
+                Some("../foreign"),
+            ),
+            (
+                "ALTER TABLE db_identity RENAME COLUMN generation_id TO unreadable_generation",
+                None,
+            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let (pool, cx, project_id, _, reservation_id, _, _) = seed_active_reservation(&tmp);
             cleanup_fixture_sql(&pool, &cx, sql);
+            if let Some(expected) = malformed_generation {
+                let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
+                let rows = conn
+                    .query_sync(
+                        "SELECT generation_id FROM db_identity WHERE singleton = 0",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 1, "corrupt the actual initialized identity");
+                assert_eq!(
+                    rows[0].get_named::<String>("generation_id").unwrap(),
+                    expected
+                );
+            }
             let config = stale_cleanup_test_config(&tmp);
             let error = run_cleanup_cycle(&config, &pool)
                 .expect_err("unreadable generation is not permission for a legacy release");
