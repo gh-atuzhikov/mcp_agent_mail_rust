@@ -9252,8 +9252,10 @@ mod resource_shape_tests {
             || {
                 run_async(|cx| async move {
                     let pool = seed_pool();
-                    let home = ensure_project(&cx, &pool, "/outbox-source").await;
-                    let target = ensure_project(&cx, &pool, "/outbox-target").await;
+                    let home_key = crate::test_support::project_key("outbox-source");
+                    let target_key = crate::test_support::project_key("outbox-target");
+                    let home = ensure_project(&cx, &pool, &home_key).await;
+                    let target = ensure_project(&cx, &pool, &target_key).await;
                     let home_id = home.id.unwrap();
                     let target_id = target.id.unwrap();
                     let sender = register_agent(&cx, &pool, home_id, "BlueLake").await;
@@ -9556,7 +9558,8 @@ mod resource_shape_tests {
             || {
                 run_async(|cx| async move {
                     let pool = seed_pool();
-                    let project = ensure_project(&cx, &pool, "/shared resource parity").await;
+                    let project_key = crate::test_support::project_key("shared-resource-parity");
+                    let project = ensure_project(&cx, &pool, &project_key).await;
                     let project_id = project.id.unwrap();
                     let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
                     let reader = register_agent(&cx, &pool, project_id, "RedPeak").await;
@@ -9714,7 +9717,8 @@ mod resource_shape_tests {
                 run_async(|cx| async move {
                     crate::test_support::prepare_mailbox_before_outage(&cx).await;
                     let pool = seed_pool();
-                    let project = ensure_project(&cx, &pool, "/priority inbox resource").await;
+                    let project_key = crate::test_support::project_key("priority-inbox-resource");
+                    let project = ensure_project(&cx, &pool, &project_key).await;
                     let project_id = project.id.expect("project id");
                     let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
                     let sender = register_agent(&cx, &pool, project_id, "RedPeak").await;
@@ -10013,7 +10017,8 @@ mod resource_shape_tests {
                 run_async(|cx| async move {
                     crate::test_support::prepare_mailbox_before_outage(&cx).await;
                     let pool = seed_pool();
-                    let project = ensure_project(&cx, &pool, "/retired-priority-history").await;
+                    let project_key = crate::test_support::project_key("retired-priority-history");
+                    let project = ensure_project(&cx, &pool, &project_key).await;
                     let project_id = project.id.unwrap();
                     let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
                     let sender = register_agent(&cx, &pool, project_id, "RedPeak").await;
@@ -10164,8 +10169,9 @@ mod resource_shape_tests {
                     run_async(|cx| async move {
                         crate::test_support::prepare_mailbox_before_outage(&cx).await;
                         let pool = seed_pool();
-                        let project =
-                            ensure_project(&cx, &pool, "/resource-session-identity").await;
+                        let project_key =
+                            crate::test_support::project_key("resource-session-identity");
+                        let project = ensure_project(&cx, &pool, &project_key).await;
                         let project_id = project.id.expect("project id");
                         let own = register_agent(&cx, &pool, project_id, "BlueLake").await;
                         let other = register_agent(&cx, &pool, project_id, "RedPeak").await;
@@ -10257,7 +10263,8 @@ mod resource_shape_tests {
         with_serialized_resources_env(&[("MESSAGING_SESSION_IDENTITY", "true")], || {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project = ensure_project(&cx, &pool, "/resource-renamed-identity").await;
+                let project_key = crate::test_support::project_key("resource-renamed-identity");
+                let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap();
                 let own = register_agent(&cx, &pool, project_id, "BlueLake").await;
                 let own_id = own.id.unwrap();
@@ -12752,8 +12759,10 @@ mod resource_shape_tests {
         with_serialized_resources(|| {
             run_async(|cx| async move {
                 let pool = seed_pool();
-                let project = ensure_project(&cx, &pool, "/resource-thread-window").await;
-                let other = ensure_project(&cx, &pool, "/resource-thread-window-other").await;
+                let project_key = crate::test_support::project_key("resource-thread-window");
+                let other_key = crate::test_support::project_key("resource-thread-window-other");
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let other = ensure_project(&cx, &pool, &other_key).await;
                 let project_id = project.id.unwrap();
                 let other_id = other.id.unwrap();
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
