@@ -35163,8 +35163,7 @@ mod tests {
         ] {
             // This calls the inner promotion boundary directly; supply the
             // canonical paths established by its public entrypoint.
-            let dir =
-                tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
+            let dir = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
             let primary = dir.path().join("handoff.sqlite3");
             let candidate = dir.path().join("candidate.sqlite3");
             let storage = dir.path().join("archive");
@@ -42211,12 +42210,16 @@ mod tests {
             "---json\n{not json\n---\n",
         )
         .unwrap();
+        let bytes_before = std::fs::read(&primary).unwrap();
+        let identity_before = primary_identity(&primary);
         let outcome = crate::reconstruct::apply_archive_ahead_delta(&primary, &storage_root, 64)
             .expect("apply");
         assert!(
-            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r.contains("failed to parse")),
+            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r == "1 archive message file(s) or directory entries could not be read or parsed; a partial delta must not be applied"),
             "{outcome:?}"
         );
+        assert_eq!(std::fs::read(&primary).unwrap(), bytes_before);
+        assert_eq!(primary_identity(&primary), identity_before);
         assert_eq!(
             count_messages(&primary),
             1,
