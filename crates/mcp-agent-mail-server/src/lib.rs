@@ -43998,6 +43998,8 @@ first body
                     format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
                 )
                 .env("STORAGE_ROOT", dir.path().join("archive"))
+                .env("PROJECT_ALLOWED_ROOTS", dir.path().join("project-alpha"))
+                .env("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1")
                 .env("AM_ATC_ENABLED", "true")
                 .env("AM_ATC_WRITE_MODE", "live")
                 .env("AM_ATC_EXECUTOR_MODE", "shadow")
@@ -44025,8 +44027,8 @@ first body
             // across the independent tool calls below.
             (*request_pool).clone()
         };
-        let cx = Cx::for_testing();
-        let ctx = McpContext::new(cx.clone(), 1);
+        let cx = Cx::current().expect("owned ATC fixture caller");
+        let ctx = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let project_key = std::env::current_dir()
             .expect("fixture directory")
             .join("project-alpha")
@@ -44039,20 +44041,22 @@ first body
         ))
         .into_result()
         .expect("project");
-        let project_id = project.id.expect("project ID");
         for (name, path) in [("BlueLake", "src/a.rs"), ("RedFox", "src/b.rs")] {
-            block_on(mcp_agent_mail_db::queries::register_agent(
-                &cx,
-                &pool,
-                project_id,
-                name,
-                "codex-cli",
-                "test",
+            block_on(mcp_agent_mail_tools::register_agent(
+                &ctx,
+                project_key.clone(),
+                "codex-cli".to_string(),
+                "test".to_string(),
+                Some(name.to_string()),
                 None,
                 None,
+                None,
+                None,
+                None,
+                None,
+                Some(false),
                 None,
             ))
-            .into_result()
             .expect("registered owner");
             let granted = block_on(mcp_agent_mail_tools::reservations::file_reservation_paths(
                 &ctx,
@@ -44282,6 +44286,7 @@ first body
                     format!("sqlite:///{}", dir.path().join("mail.sqlite3").display()),
                 )
                 .env("STORAGE_ROOT", dir.path().join("archive"))
+                .env("PROJECT_ALLOWED_ROOTS", dir.path().join("project-alpha"))
                 .env("AM_ATC_ENABLED", "true")
                 .env("AM_ATC_WRITE_MODE", "live")
                 .env("AM_ATC_EXECUTOR_MODE", "shadow")
@@ -44308,14 +44313,15 @@ first body
             return;
         }
 
+        let _caller = atc_test_caller();
         let config = mcp_agent_mail_core::Config::get();
         atc::init_global_atc(&config);
         let pool = {
             let request_pool = mcp_agent_mail_tools::tool_util::get_db_pool().unwrap();
             (*request_pool).clone()
         };
-        let cx = Cx::for_testing();
-        let ctx = McpContext::new(cx.clone(), 1);
+        let cx = Cx::current().expect("owned ATC fixture caller");
+        let ctx = McpContext::with_state(cx.clone(), 1, SessionState::new());
         let root = std::env::current_dir().unwrap();
         let project_key = root.join("project-alpha").to_string_lossy().into_owned();
         let project = block_on(mcp_agent_mail_db::queries::ensure_project(
