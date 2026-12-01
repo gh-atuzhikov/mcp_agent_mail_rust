@@ -3476,6 +3476,14 @@ Check that all parameters have valid values."
     } else {
         None
     };
+    if registration_token.is_some() && existing_before.is_none() {
+        return Err(legacy_tool_error(
+            "AUTHENTICATION_REQUIRED",
+            "A supplied registration_token can only authorize an existing agent. It cannot create or recreate a missing identity.",
+            false,
+            json!({ "agent_name": explicit_name, "reason": "identity_missing" }),
+        ));
+    }
     let mut token_authorized = if let Some(existing) = &existing_before {
         authorize_agent_registration(ctx, existing, registration_token.as_deref())?
     } else {
@@ -5038,6 +5046,162 @@ mod tests {
                             .join(imported.slug)
                             .exists()
                     );
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn supplied_registration_token_cannot_create_an_identity() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let project_root = tempfile::tempdir().expect("approved project directory");
+        let project_key = project_root.path().to_str().unwrap();
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "registration proof needs an existing identity",
+            &[("PROJECT_ALLOWED_ROOTS", project_key), ("TMUX_PANE", "")],
+            |_| {
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                runtime.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    let project: serde_json::Value = serde_json::from_str(
+                        &ensure_project(&ctx, project_key.to_string(), None)
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    let project_id = project["id"].as_i64().unwrap();
+                    for (name, token) in [
+                        (Some("BlueLake"), "unrecognized-credential"),
+                        (Some("BlueLake"), ""),
+                        (None, "unrecognized-credential"),
+                    ] {
+                        let error = register_agent(
+                            &ctx,
+                            project_key.to_string(),
+                            "codex".to_string(),
+                            "test".to_string(),
+                            name.map(str::to_string),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(true),
+                            Some(token.to_string()),
+                        )
+                        .await
+                        .expect_err("a supplied proof cannot create a missing identity");
+                        assert_eq!(
+                            crate::tool_error_code(&error),
+                            Some("AUTHENTICATION_REQUIRED")
+                        );
+                        let pool = get_db_pool().unwrap();
+                        let names: Vec<_> =
+                            mcp_agent_mail_db::queries::list_agents(&cx, &pool, project_id)
+                                .await
+                                .into_result()
+                                .unwrap()
+                                .into_iter()
+                                .map(|row| row.name)
+                                .collect();
+                        assert_eq!(names, Vec::<String>::new());
+                        assert_eq!(
+                            crate::session_identity::session_bindings(&ctx),
+                            [] as [crate::session_identity::SessionBinding; 0]
+                        );
+                    }
+                    let created: serde_json::Value = serde_json::from_str(
+                        &register_race_agent(
+                            &ctx,
+                            project_key,
+                            "BlueLake",
+                            "first-owner",
+                            TokenPolicy::Rotate,
+                        )
+                        .await
+                        .expect("first registration without a token remains supported"),
+                    )
+                    .unwrap();
+                    let reconnect =
+                        McpContext::with_state(cx, 2, fastmcp_core::SessionState::new());
+                    let renewed: serde_json::Value = serde_json::from_str(
+                        &register_agent(
+                            &reconnect,
+                            project_key.to_string(),
+                            "codex".to_string(),
+                            "test".to_string(),
+                            Some("BlueLake".to_string()),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(true),
+                            Some(created["registration_token"].as_str().unwrap().to_string()),
+                        )
+                        .await
+                        .expect("retained canonical proof reconnects the existing identity"),
+                    )
+                    .unwrap();
+                    assert_eq!(renewed["id"], created["id"]);
+                    assert_ne!(renewed["registration_token"], created["registration_token"]);
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn supplied_registration_token_cannot_recreate_a_disappearing_identity() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let project_root = tempfile::tempdir().expect("approved project directory");
+        let project_key = project_root.path().to_str().unwrap();
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "registration disappearance after fresh authorization",
+            &[("PROJECT_ALLOWED_ROOTS", project_key), ("TMUX_PANE", "")],
+            |_| {
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                runtime.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let owner = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    ensure_project(&owner, project_key.to_string(), None).await.unwrap();
+                    let created: serde_json::Value = serde_json::from_str(
+                        &register_race_agent(&owner, project_key, "BlueLake", "original", TokenPolicy::Rotate)
+                            .await.unwrap(),
+                    ).unwrap();
+                    let agent_id = created["id"].as_i64().unwrap();
+                    let project_id = created["project_id"].as_i64().unwrap();
+                    let hook = RegistrationPreflightHook::install(move || {
+                        std::thread::spawn(move || {
+                            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                            runtime.block_on(async {
+                                let cx = Cx::current().unwrap();
+                                let pool = get_db_pool().unwrap();
+                                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                                conn.execute_sync("DELETE FROM agents WHERE id = ?", &[
+                                    mcp_agent_mail_db::sqlmodel::Value::BigInt(agent_id),
+                                ]).expect("fixture removes the row after its fresh authorization snapshot");
+                            });
+                        }).join().unwrap();
+                    });
+                    let reconnect = McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
+                    let error = register_agent(
+                        &reconnect, project_key.to_string(), "must-not-persist".to_string(), "test".to_string(),
+                        Some("BlueLake".to_string()), None, None, None, None, None, None, Some(true),
+                        Some(created["registration_token"].as_str().unwrap().to_string()),
+                    ).await.expect_err("writer admission must refuse the disappeared identity");
+                    drop(hook);
+                    assert_eq!(crate::tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
+                    let pool = get_db_pool().unwrap();
+                    let names: Vec<_> = mcp_agent_mail_db::queries::list_agents(&cx, &pool, project_id)
+                        .await.into_result().unwrap().into_iter().map(|row| row.name).collect();
+                    assert_eq!(names, Vec::<String>::new());
+                    assert_eq!(crate::session_identity::session_bindings(&reconnect), [] as [crate::session_identity::SessionBinding; 0]);
                 });
             },
         );
