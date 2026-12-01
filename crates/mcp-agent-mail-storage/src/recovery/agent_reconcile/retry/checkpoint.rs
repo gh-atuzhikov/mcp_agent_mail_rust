@@ -1673,7 +1673,7 @@ mod tests {
             .unwrap();
             let cx = Cx::for_testing();
             let conn = outcome(block_on(pool.acquire(&cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', '/project', 1)").unwrap();
+            conn.execute_sync("INSERT INTO projects(id, slug, human_key, created_at) VALUES(101, 'project', ?, 1)", &[mcp_agent_mail_db::sqlmodel_core::Value::Text(crate::recovery::agent_reconcile::tests::project_key(&config, "project"))]).unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts, registration_token) VALUES(101, 101, 'BlueLake', 'test', 'test', 'checkpoint', 1000000, 2000000, 'never-checkpoint-this-token')").unwrap();
             drop(conn);
             test(&cx, &pool, &config, temp.path());

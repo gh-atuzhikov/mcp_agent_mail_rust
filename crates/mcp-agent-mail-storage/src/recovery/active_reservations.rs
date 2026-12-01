@@ -1283,7 +1283,11 @@ mod tests {
             .unwrap();
             let cx = Cx::for_testing();
             let conn = outcome(block_on(pool.acquire(&cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'project', '/project', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'project', ?, 1)",
+                &[SqlValue::Text(project_key(&config, "project"))],
+            )
+            .unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(81, 71, 'BlueLake', 'test', 'test', 1, 1)").unwrap();
             conn.execute_raw(
                 "INSERT OR REPLACE INTO db_identity(singleton, generation_id) VALUES(0, 'aabb')",
@@ -1294,6 +1298,12 @@ mod tests {
             drop(conn);
             test(&cx, &pool, &config);
         });
+    }
+
+    pub(super) fn project_key(config: &Config, label: &str) -> String {
+        let path = config.storage_root.parent().unwrap().join(label);
+        fs::create_dir_all(&path).unwrap();
+        path.canonicalize().unwrap().to_str().unwrap().to_string()
     }
 
     fn target(config: &Config) -> std::path::PathBuf {
@@ -1329,7 +1339,7 @@ mod tests {
                 &[expires.into()],
             )
             .unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', '/other-project', 1)").unwrap();
+            conn.execute_sync("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', ?, 1)", &[SqlValue::Text(project_key(config, "other-project"))]).unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(82, 72, 'RedFox', 'test', 'test', 1, 1)").unwrap();
             conn.execute_raw("BEGIN IMMEDIATE").unwrap();
             for start in (1_000..3_048).step_by(128) {
@@ -1368,7 +1378,7 @@ mod tests {
             assert_eq!(
                 source.artifact,
                 json!({
-                    "id": 401, "project": "/project", "agent": "BlueLake",
+                    "id": 401, "project": project_key(config, "project"), "agent": "BlueLake",
                     "path_pattern": "src/*.rs", "exclusive": true, "reason": "active-test", "revision": 0,
                     "created_ts": mcp_agent_mail_db::micros_to_iso(1_000_000),
                     "expires_ts": mcp_agent_mail_db::micros_to_iso(expires),
@@ -1395,8 +1405,16 @@ mod tests {
             // Account for every projected source byte independently of the
             // SQL expression. A multibyte prefix distinguishes BLOB length
             // from character count at the exact inclusive boundary.
+            let key = project_key(config, "project");
             let fixed_bytes = [
-                "src/*.rs", "project", "/project", "BlueLake", "1000000", "1", "aabb", "0",
+                "src/*.rs",
+                "project",
+                key.as_str(),
+                "BlueLake",
+                "1000000",
+                "1",
+                "aabb",
+                "0",
             ]
             .into_iter()
             .map(str::len)
@@ -1432,7 +1450,7 @@ mod tests {
 
             // The agent exists, but belongs to another project. Neither the
             // old nor new join can authorize it as this reservation's holder.
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', '/other-project', 1)").unwrap();
+            conn.execute_sync("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other-project', ?, 1)", &[SqlValue::Text(project_key(config, "other-project"))]).unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(82, 72, 'RedFox', 'test', 'test', 1, 1)").unwrap();
             conn.execute_raw("UPDATE file_reservations SET agent_id = 82 WHERE id = 401")
                 .unwrap();
@@ -2066,7 +2084,7 @@ mod tests {
                         value[field] = json!(timestamp(&source.artifact[field]).unwrap() + 1)
                     }
                     "db_generation" => value[field] = json!("ccdd"),
-                    "project" => value[field] = json!("/other-project"),
+                    "project" => value[field] = json!(project_key(config, "other-project")),
                     "agent" | "agent_name" => value[field] = json!("RedFox"),
                     "path_pattern" => value[field] = json!("other/*.rs"),
                     "created_ts" => value[field] = json!(2_000_000),
@@ -2691,7 +2709,11 @@ mod tests {
     fn busy_project_does_not_strand_other_leases_or_resurrect_a_later_release() {
         fixture(|cx, pool, config| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other', '/other', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(72, 'other', ?, 1)",
+                &[SqlValue::Text(project_key(config, "other"))],
+            )
+            .unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(82, 72, 'GreenStone', 'test', 'test', 1, 1)").unwrap();
             conn.execute_raw("INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) SELECT 501, 72, 82, 'other.rs', 1, 'other lease', created_ts, expires_ts, NULL FROM file_reservations WHERE id=401").unwrap();
             drop(conn);

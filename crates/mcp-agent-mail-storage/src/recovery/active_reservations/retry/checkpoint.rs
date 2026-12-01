@@ -1037,7 +1037,13 @@ mod tests {
             .unwrap();
             let cx = Cx::for_testing();
             let conn = outcome(block_on(pool.acquire(&cx))).unwrap();
-            conn.execute_raw("INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'project', '/project', 1)").unwrap();
+            conn.execute_sync(
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES(71, 'project', ?, 1)",
+                &[mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                    crate::recovery::active_reservations::tests::project_key(&config, "project"),
+                )],
+            )
+            .unwrap();
             conn.execute_raw("INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES(81, 71, 'BlueLake', 'test', 'test', 1, 1)").unwrap();
             conn.execute_raw(
                 "INSERT OR REPLACE INTO db_identity(singleton, generation_id) VALUES(0, 'aabb')",
