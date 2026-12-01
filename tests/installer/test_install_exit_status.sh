@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Exit-status regressions for GH#327. Run with the host's stock Bash.
-# --unit needs no network or release binaries. The default also exercises the
-# complete signed-release installer; unit fault injection alone cannot prove
-# that a real installed release succeeds through its final EXIT trap.
+# --unit needs no network or release binaries. The default also checks the
+# original file/stdin invocations against the fork's source-only refusal policy.
+# Neither mode qualifies a successful pinned source build.
 set -euo pipefail
 
 case "${1:-}" in
@@ -14,7 +14,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 INSTALL_SH="${AM_INSTALLER_EXIT_SOURCE:-$REPO_ROOT/install.sh}"
 VERSION="${AM_INSTALLER_EXIT_VERSION:-v0.3.36}"
-ARTIFACT_DIR="${AM_INSTALLER_EXIT_ARTIFACT_DIR:-$REPO_ROOT/tests/artifacts/installer-exit}"
+ARTIFACT_DIR="${AM_INSTALLER_EXIT_ARTIFACT_DIR:-$REPO_ROOT/.slop/installer-exit}"
 mkdir -p "$ARTIFACT_DIR"
 ARTIFACT_DIR="$(cd "$ARTIFACT_DIR" && pwd -P)"
 [ -f "$INSTALL_SH" ] || { echo "Missing installer: $INSTALL_SH" >&2; exit 2; }
@@ -22,7 +22,7 @@ ARTIFACT_DIR="$(cd "$ARTIFACT_DIR" && pwd -P)"
 # Resolve macOS /var and /tmp aliases before giving paths to the installer.
 # Its anti-symlink destination checks must remain enabled, not be worked around
 # with --no-verify or a mocked path validator.
-scratch="$(mktemp -d)"
+scratch="$(mktemp -d "$ARTIFACT_DIR/tmp.XXXXXXXX")"
 scratch="$(cd "$scratch" && pwd -P)"
 printf 'Bash: %s\nScratch: %s\nVersion: %s\n' "$BASH_VERSION" "$scratch" "$VERSION"
 failures=0
@@ -47,7 +47,7 @@ for fn in info ok warn err error_support_hint init_verbose_log verbose \
     handle_binary_transaction_signal ensure_rust update_mcp_configs configure_mcp_clients \
     configure_mcp_clients_for_install path_resolves_within_directory \
     config_target_is_hardlink_aliased mcp_config_must_skip_shell_write \
-    setup_claude_code_mcp_via_cli setup_mcp_configs resolve_setup_http_bearer_token; do
+    setup_claude_code_mcp_via_cli setup_mcp_configs generate_bearer_token resolve_setup_http_bearer_token; do
     extract_function "$fn" >> "$unit_library" \
         || { echo "Cannot extract installer function: $fn" >&2; exit 2; }
 done
@@ -175,7 +175,7 @@ case "$mode" in
 if [ -e /dev/fd/7 ] || [ -e /dev/fd/8 ]; then exit 94; fi
 case "$*" in
     'setup --help') exit 0 ;;
-    'setup run --yes --no-hooks')
+    'setup run --yes --no-hooks'|'setup run --agent codex --yes --no-hooks')
         printf 'No coding agents detected. Use --agent to specify agents manually.\n'
         exit 0 ;;
     *) exit 93 ;;
@@ -416,6 +416,40 @@ else
     failures=$((failures + 1))
 fi
 
+# The fork rejects binary and unpinned source installation before destination
+# admission. These real entrypoint negatives must not install or fetch anything.
+policy_cases=0
+for delivery in file stdin; do
+for mode in binary force unpinned short latest; do
+    case_root="$scratch/policy-$delivery-$mode"
+    mkdir -p "$case_root/home"
+    policy_args=(--yes --no-gum --no-service --dest "$case_root/destination")
+    case "$mode" in
+        binary) policy_args+=(--version "$VERSION") ;;
+        force) policy_args+=(--version "$VERSION" --force) ;;
+        unpinned) policy_args+=(--from-source --version "$VERSION") ;;
+        short) policy_args+=(--from-source --version "$VERSION" --source-revision 01234567) ;;
+        latest) policy_args+=(--from-source --version latest --source-revision 0123456789abcdef0123456789abcdef01234567) ;;
+    esac
+    output="$ARTIFACT_DIR/policy-$delivery-$mode.log"
+    rc=0
+    if [ "$delivery" = file ]; then
+        env -i HOME="$case_root/home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C TERM=dumb \
+            "$BASH" "$INSTALL_SH" "${policy_args[@]}" < /dev/null > "$output" 2>&1 || rc=$?
+    else
+        env -i HOME="$case_root/home" PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C TERM=dumb \
+            "$BASH" -s -- "${policy_args[@]}" < "$INSTALL_SH" > "$output" 2>&1 || rc=$?
+    fi
+    policy_cases=$((policy_cases + 1))
+    if [ "$rc" -ne 2 ] || [ -e "$case_root/destination" ] || \
+       ! grep -Fq 'binary installation is disabled' "$output"; then
+        failures=$((failures + 1))
+        printf 'FAIL: source-only policy %s %s exit=%s\n' "$delivery" "$mode" "$rc" >&2
+        tail -n 20 "$output" >&2
+    fi
+done
+done
+
 # A regular-file destination must be refused before any lock/state write.
 # Leftover PID records in the old global location are preserved, including a
 # PID that is alive again: they are no longer permission to remove or block it.
@@ -442,7 +476,10 @@ for ownership in free busy; do
         mkdir "${expected_lock}.d"
         printf '%s\n' "$$" > "${expected_lock}.d/pid"
     fi
-    installer_args=(--version "$VERSION" --yes --no-gum --no-easy --no-service
+    # This syntactic revision admits the lock probe only. No source build is
+    # reached, and these cases do not qualify a reviewed source installation.
+    installer_args=(--from-source --source-revision 0123456789abcdef0123456789abcdef01234567
+        --version "$VERSION" --yes --no-gum --no-easy --no-service
         --offline --force --dest "$case_root/destination")
     output="$ARTIFACT_DIR/lock-$delivery-$location-$ownership.log"
     rc=0
@@ -476,9 +513,9 @@ done
 done
 
 # Run two complete installers with distinct temporary roots. The first pauses
-# at the download boundary while holding its real locks. Network substitution
-# controls that interleaving only; the signed installations below remain the
-# real dependency positives. A shared destination must refuse the contender
+# at the source-retrieval boundary while holding its real locks. Network substitution
+# controls that interleaving only; successful pinned-source installation remains
+# unqualified by this suite. A shared destination must refuse the contender
 # before recovery, while unrelated destinations can make progress.
 destination_cases=0
 for delivery in file stdin; do
@@ -514,6 +551,13 @@ fi
 exit 22
 """)
 curl.chmod(0o755)
+# Source-only admission reaches git rather than the disabled binary download.
+# Keep all network commands synthetic; the real destination locks are decisive.
+git = root / "bin/git"
+git.write_text(curl.read_text().replace(
+    "#!/bin/bash\n", "#!/bin/bash\nif [ \"${1:-}\" = --version ]; then\n"
+    "  printf 'git version 2.50.0\\n'\n  exit 0\nfi\n", 1))
+git.chmod(0o755)
 prefix = "destination-" + delivery + "-" + sharing
 
 def assert_locked(path, expected, primary=True):
@@ -544,7 +588,10 @@ def launch(role, destination):
     if role == "first" and sharing == "alias":
         # Distinct spellings of one lock directory must not self-contend.
         env["AM_INSTALL_LOCK_FILE"] = str(destination) + f"/./.mcp-agent-mail-install.lock.{os.geteuid()}"
-    args = ["--version", version, "--dest", str(destination), "--yes",
+    # Admit the real lock path under the fork's source-only policy. The curl
+    # interleaving below fails before source retrieval or build qualification.
+    args = ["--from-source", "--source-revision", "0123456789abcdef0123456789abcdef01234567",
+            "--version", version, "--dest", str(destination), "--yes",
             "--no-gum", "--no-service", "--no-migrate"]
     log = Path(artifacts) / (prefix + "-" + role + ".log")
     with log.open("wb") as output:
@@ -1787,18 +1834,16 @@ else
 fi
 
 printf 'Installer boundary regressions: %s exit cases, %s lock cases, %s destination cases, %s identity cases, %s kernel cases, %s capture cases, %s config guard cases, %s native cases, %s failure(s)\n' "$unit_cases" "$lock_cases" "$destination_cases" "$identity_cases" "$kernel_cases" "$capture_cases" "$config_guard_cases" "$native_cases" "$failures"
+printf 'Source-only policy regressions: %s cases\n' "$policy_cases"
 if [ "${1:-}" = --unit ]; then
     [ "$failures" -eq 0 ]
     exit $?
 fi
 [ "$failures" -eq 0 ] || exit 1
-minisign_bin=$(command -v minisign) || { echo 'The signed-release tests require minisign; use --unit for offline coverage.' >&2; exit 2; }
 # A clean HOME is insufficient when PATH still exposes the caller's Codex or
 # OMP binary: their presence intentionally requires successful client setup.
-# Keep real system tools and the real signature verifier, but no ambient agents.
-mkdir "$scratch/bin"
-ln -s "$minisign_bin" "$scratch/bin/minisign"
-install_test_path="$scratch/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+# Keep real system tools but no ambient agents. No release binary is permitted.
+install_test_path="/usr/bin:/bin:/usr/sbin:/sbin"
 install_test_shell=/bin/bash
 if [ "$(uname -s)" = Darwin ]; then
     # Bash still runs the installer; SHELL selects the user's startup files.
@@ -1843,30 +1888,22 @@ for mode in file stdin file-default stdin-default; do
         esac
     ) > "$trace" 2>&1 || rc=$?
     printf '%s installer exit=%s\n' "$mode" "$rc" | tee "$ARTIFACT_DIR/$mode.status.txt"
-    if [ "$rc" -ne 0 ]; then
+    if [ "$rc" -ne 2 ] || ! grep -Fq 'binary installation is disabled' "$trace"; then
         failures=$((failures + 1))
         tail -n 100 "$trace" >&2
     fi
-    # Inspect the installed binaries even on failure: GH#327 specifically had
-    # working, authenticated binaries and an erroneous installer exit status.
+    # An authenticated upstream binary still does not contain fork hardening.
     for binary in am mcp-agent-mail; do
         installed="$case_root/home/.local/bin/$binary"
-        if [ -x "$installed" ] && [ "$("$installed" --version)" = "$binary ${VERSION#v}" ]; then
-            printf '%s %s: exact installed version verified\n' "$mode" "$binary"
-        else
-            printf '%s %s: missing or wrong installed version\n' "$mode" "$binary" >&2
+        if [ -e "$installed" ]; then
+            printf '%s %s: forbidden release binary installed\n' "$mode" "$binary" >&2
             failures=$((failures + 1))
         fi
     done
-    for witness in 'verify_minisign:ok' 'verify_checksum:ok' \
-        'update_mcp_configs:result rc=0' \
-        'update_mcp_configs:output No coding agents detected.' \
-        'install:complete rc=0'; do
-        if ! grep -Fq "$witness" "$verbose_log"; then
-            printf '%s: missing real-path witness: %s\n' "$mode" "$witness" >&2
-            failures=$((failures + 1))
-        fi
-    done
+    if grep -Fq 'install:complete rc=0' "$verbose_log" 2>/dev/null; then
+        printf '%s: refused release installation reported completion\n' "$mode" >&2
+        failures=$((failures + 1))
+    fi
     unexpected_error=0
     if grep -q '^++* on_error ' "$trace"; then
         unexpected_error=1
@@ -1882,7 +1919,7 @@ for mode in file stdin file-default stdin-default; do
             ;;
     esac
     if [ "$unexpected_error" -ne 0 ]; then
-        echo "$mode: ERR handler ran on the successful-install path" >&2
+        echo "$mode: ERR handler ran on the deliberate refusal path" >&2
         failures=$((failures + 1))
     fi
 done
