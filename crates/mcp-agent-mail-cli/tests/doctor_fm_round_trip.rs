@@ -478,6 +478,7 @@ fn round_trip_missing_or_malformed_project_json_op_write_file() {
     fs::set_permissions(&project_json, fs::Permissions::from_mode(0o644)).expect("0o644");
 
     let pre_fix = snapshot_tree(td.path(), true);
+    let original = fs::symlink_metadata(&project_json).expect("original file identity");
 
     // Build a synthetic report with one InvalidProjectMetadata
     // entry whose `canonical_human_key` is Some(absolute) — the
@@ -531,6 +532,46 @@ fn round_trip_missing_or_malformed_project_json_op_write_file() {
         "auto-fix produces clean canonical shape; sibling junk is dropped"
     );
 
+    // Publication deliberately retains the exchanged original inode under
+    // the no-deletion contract. Admit only that verified witness; every
+    // other new path and every original byte/mode remain part of the oracle.
+    let post_fix = snapshot_tree(td.path(), true);
+    let added: Vec<_> = post_fix
+        .iter()
+        .filter(|(path, _, _)| !pre_fix.iter().any(|(before, _, _)| before == path))
+        .collect();
+    assert_eq!(added.len(), 1, "exactly one retained publication witness");
+    let retained = added[0];
+    assert_eq!(retained.0.components().count(), 1);
+    let name = retained.0.to_str().expect("retained artifact name");
+    assert!(name.starts_with(".malformed_project.json."));
+    assert!(name.ends_with(".replaced"));
+    let retained_path = td.path().join(&retained.0);
+    let assert_retained = || {
+        let observed = fs::symlink_metadata(&retained_path).expect("retained original inode");
+        assert!(observed.file_type().is_file());
+        assert_eq!(
+            (observed.dev(), observed.ino()),
+            (original.dev(), original.ino())
+        );
+        assert_eq!(observed.mode(), original.mode());
+        assert_eq!(observed.nlink(), original.nlink());
+        assert_eq!(fs::read(&retained_path).unwrap(), malformed.as_bytes());
+        let mut entries: Vec<_> = fs::read_dir(td.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name != ".doctor" && name != ".malformed_project.json.doctor-lock")
+            .collect();
+        entries.sort();
+        let mut expected = vec![
+            project_json.file_name().unwrap().to_os_string(),
+            retained_path.file_name().unwrap().to_os_string(),
+        ];
+        expected.sort();
+        assert_eq!(entries, expected, "no other new paths are permitted");
+    };
+    assert_retained();
+
     drop(ctx);
 
     let summary = run_undo(td.path(), run_id, false, true).expect("run_undo");
@@ -540,8 +581,12 @@ fn round_trip_missing_or_malformed_project_json_op_write_file() {
         summary.failures
     );
 
+    assert_retained();
+    let mut expected = pre_fix.clone();
+    expected.push(retained.clone());
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
     let post_undo = snapshot_tree(td.path(), true);
-    assert_byte_identical("missing_or_malformed_project_json", &pre_fix, &post_undo);
+    assert_byte_identical("missing_or_malformed_project_json", &expected, &post_undo);
 }
 
 /// Pass-35CL: FM `fm-identity_contacts_state-build-slot-lease-expired`
