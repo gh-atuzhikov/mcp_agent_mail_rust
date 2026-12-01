@@ -22932,6 +22932,19 @@ fn owned_session_header(headers: &[(String, String)]) -> CliResult<String> {
     Ok(value.clone())
 }
 
+fn validate_owned_session_echo(headers: &[(String, String)], expected: &str) -> CliResult<()> {
+    // The session is assigned on initialize. Subsequent responses need not
+    // repeat it; an explicit echo must still name exactly the admitted session.
+    if headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"))
+        && owned_session_header(headers)? != expected
+    {
+        return Err(owned_proxy_error());
+    }
+    Ok(())
+}
+
 impl<'a> OwnedAgentHttpSession<'a> {
     async fn open(
         cx: &'a asupersync::Cx,
@@ -23010,8 +23023,9 @@ impl<'a> OwnedAgentHttpSession<'a> {
             Ok(response)
                 if response.status == 202
                     && response.body.is_empty()
-                    && owned_session_header(&response.headers).ok().as_ref()
-                        == session.id.as_ref() =>
+                    && session.id.as_deref().is_some_and(|id| {
+                        validate_owned_session_echo(&response.headers, id).is_ok()
+                    }) =>
             {
                 Ok(Some(session))
             }
@@ -23069,11 +23083,13 @@ impl<'a> OwnedAgentHttpSession<'a> {
             .exchange(asupersync::http::h1::Method::Post, Some(&request))
             .await
             .map_err(|_| owned_proxy_error())?;
-        if response.status != 200
-            || self.id.as_ref() != Some(&owned_session_header(&response.headers)?)
-        {
+        if response.status != 200 {
             return Err(owned_proxy_error());
         }
+        validate_owned_session_echo(
+            &response.headers,
+            self.id.as_deref().ok_or_else(owned_proxy_error)?,
+        )?;
         let payload: serde_json::Value =
             serde_json::from_slice(&response.body).map_err(|_| owned_proxy_error())?;
         if payload["id"] != id || payload.get("error").is_some() {
@@ -81430,6 +81446,44 @@ startup_timeout_sec = 42
             .is_err()
         );
         assert!(owned_session_header(&[("Mcp-Session-Id".into(), "safe-session".into())]).is_ok());
+    }
+
+    #[test]
+    fn owned_proxy_post_initialize_echo_is_optional_but_must_match_if_present() {
+        assert!(validate_owned_session_echo(&[], "safe-session").is_ok());
+        assert!(
+            validate_owned_session_echo(
+                &[("Mcp-Session-Id".into(), "safe-session".into())],
+                "safe-session",
+            )
+            .is_ok()
+        );
+        for value in [
+            "other-session".to_string(),
+            String::new(),
+            "with space".into(),
+            "line\r\nbreak".into(),
+            "x".repeat(129),
+        ] {
+            assert!(
+                validate_owned_session_echo(&[("Mcp-Session-Id".into(), value)], "safe-session")
+                    .is_err()
+            );
+        }
+        assert!(
+            validate_owned_session_echo(
+                &[
+                    ("Mcp-Session-Id".into(), "safe-session".into()),
+                    ("mcp-session-id".into(), "safe-session".into()),
+                ],
+                "safe-session",
+            )
+            .is_err()
+        );
+        assert!(
+            owned_session_header(&[]).is_err(),
+            "initialize still requires a session id"
+        );
     }
 
     #[test]
