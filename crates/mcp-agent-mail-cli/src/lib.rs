@@ -47307,6 +47307,16 @@ fn handle_service_install(host: Option<String>, port: Option<u16>, no_auth: bool
     // refuse before trying the existing managed-service recovery source.
     let mut config = Config::from_env();
     config.validate_user_env_authority()?;
+    if config.http_jwt_enabled {
+        return Err(CliError::InvalidArgument(
+            "managed service installation does not support JWT authentication; use foreground serve-http with reviewed JWT configuration".to_string(),
+        ));
+    }
+    if config.http_operator_bearer_token.is_some() {
+        return Err(CliError::InvalidArgument(
+            "managed service installation does not support operator bearer credentials; use foreground serve-http with reviewed operator configuration".to_string(),
+        ));
+    }
     if config.http_bearer_token.is_none() {
         config.http_bearer_token = managed_service_bearer_token()?;
     }
@@ -47321,14 +47331,56 @@ fn handle_service_install(host: Option<String>, port: Option<u16>, no_auth: bool
         ));
     }
     mcp_agent_mail_server::validate_http_security(&config)?;
+    let scope = service_install_scope(&config)?;
 
     let am_bin = resolve_am_binary_path()?;
     let backend = detect_service_backend()?;
 
     match backend {
-        ServiceBackend::Systemd => service_install_systemd(&am_bin, &config, host, port, no_auth),
-        ServiceBackend::Launchd => service_install_launchd(&am_bin, &config, host, port, no_auth),
+        ServiceBackend::Systemd => {
+            service_install_systemd(&am_bin, &config, &scope, host, port, no_auth)
+        }
+        ServiceBackend::Launchd => {
+            service_install_launchd(&am_bin, &config, &scope, host, port, no_auth)
+        }
     }
+}
+
+struct ServiceInstallScope {
+    xdg_config_home: String,
+    project_allowed_roots: String,
+}
+
+fn service_install_scope(config: &Config) -> CliResult<ServiceInstallScope> {
+    let config_path = canonical_setup_config_env_path()?;
+    let xdg_config_home = config_path.parent().and_then(Path::parent).ok_or_else(|| {
+        CliError::InvalidArgument(
+            "managed service configuration needs an absolute XDG scope".to_string(),
+        )
+    })?;
+    let xdg_text = xdg_config_home.to_str().filter(|value| {
+        xdg_config_home.is_absolute()
+            && !xdg_config_home.components().any(|part| matches!(part, std::path::Component::ParentDir))
+            && !value.chars().any(char::is_control)
+    }).ok_or_else(|| CliError::InvalidArgument(
+        "managed service XDG scope must be absolute UTF-8 without control characters or parent traversal".to_string(),
+    ))?;
+    let mut roots = Vec::with_capacity(config.project_allowed_roots.len());
+    for root in &config.project_allowed_roots {
+        let root = config.authorize_project_path(root)?;
+        let text = root.to_str().filter(|value| {
+            value.trim() == *value
+                && !value.contains(',')
+                && !value.chars().any(char::is_control)
+        }).ok_or_else(|| CliError::InvalidArgument(
+            "managed service project roots must be UTF-8 without commas, control characters, or surrounding whitespace".to_string(),
+        ))?;
+        roots.push(text.to_string());
+    }
+    Ok(ServiceInstallScope {
+        xdg_config_home: xdg_text.to_string(),
+        project_allowed_roots: roots.join(","),
+    })
 }
 
 fn validate_service_bind_addr(host: &str, port: u16) -> CliResult<()> {
@@ -47491,6 +47543,7 @@ fn build_systemd_unit_content(
     http_port: u16,
     http_path: &str,
     http_bearer_token_file: Option<&Path>,
+    scope: &ServiceInstallScope,
 ) -> String {
     // StartLimit* + longer RestartSec: if WorkingDirectory is missing or the
     // binary is broken, systemd would otherwise hammer the journal in a tight
@@ -47500,6 +47553,11 @@ fn build_systemd_unit_content(
     let mut env_lines = vec![
         systemd_environment_line("RUST_LOG", "info"),
         systemd_environment_line("HOME", home),
+        systemd_environment_line("XDG_CONFIG_HOME", &scope.xdg_config_home),
+        systemd_environment_line("PROJECT_ALLOWED_ROOTS", &scope.project_allowed_roots),
+        systemd_environment_line("HTTP_JWT_ENABLED", "0"),
+        systemd_environment_line("HTTP_RBAC_ENABLED", "1"),
+        systemd_environment_line("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
         systemd_environment_line("DATABASE_URL", database_url),
         systemd_environment_line("STORAGE_ROOT", &storage_root.display().to_string()),
         systemd_environment_line("HTTP_HOST", http_host),
@@ -47595,6 +47653,7 @@ fn prepare_service_token_file(config: &Config) -> CliResult<Option<PathBuf>> {
 fn service_install_systemd(
     am_bin: &Path,
     config: &Config,
+    scope: &ServiceInstallScope,
     host: Option<String>,
     port: Option<u16>,
     no_auth: bool,
@@ -47648,6 +47707,7 @@ fn service_install_systemd(
         listen_port,
         &config.http_path,
         token_file.as_deref(),
+        scope,
     );
 
     setup::transform_config_atomic(
@@ -47691,6 +47751,7 @@ fn build_launchd_plist_content(
     http_port: u16,
     http_path: &str,
     http_bearer_token_file: Option<&Path>,
+    scope: &ServiceInstallScope,
 ) -> String {
     // ThrottleInterval=30 mirrors the systemd unit's RestartSec=30 so a
     // crash-looping process doesn't hammer the logs on both macOS and Linux
@@ -47701,6 +47762,11 @@ fn build_launchd_plist_content(
     let mut env_entries = vec![
         launchd_env_entry("RUST_LOG", "info"),
         launchd_env_entry("HOME", home),
+        launchd_env_entry("XDG_CONFIG_HOME", &scope.xdg_config_home),
+        launchd_env_entry("PROJECT_ALLOWED_ROOTS", &scope.project_allowed_roots),
+        launchd_env_entry("HTTP_JWT_ENABLED", "0"),
+        launchd_env_entry("HTTP_RBAC_ENABLED", "1"),
+        launchd_env_entry("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
         launchd_env_entry("DATABASE_URL", database_url),
         launchd_env_entry("STORAGE_ROOT", &storage_root.display().to_string()),
         launchd_env_entry("HTTP_HOST", http_host),
@@ -47762,6 +47828,7 @@ fn build_launchd_plist_content(
 fn service_install_launchd(
     am_bin: &Path,
     config: &Config,
+    scope: &ServiceInstallScope,
     host: Option<String>,
     port: Option<u16>,
     no_auth: bool,
@@ -47813,6 +47880,7 @@ fn service_install_launchd(
         listen_port,
         &config.http_path,
         token_file.as_deref(),
+        scope,
     );
 
     setup::transform_config_atomic(&plist_path, 0o600, false, false, |_| {
@@ -50101,6 +50169,13 @@ mod tests {
         );
     }
 
+    fn service_scope_fixture() -> ServiceInstallScope {
+        ServiceInstallScope {
+            xdg_config_home: "/home/user/config & <private>".to_string(),
+            project_allowed_roots: "/work/project one,/work/project-two".to_string(),
+        }
+    }
+
     #[test]
     fn build_systemd_unit_content_includes_absolute_paths() {
         let unit = build_systemd_unit_content(
@@ -50113,7 +50188,25 @@ mod tests {
             8765,
             "/mcp/",
             Some(Path::new("/home/user/.config/mcp-agent-mail/service-token")),
+            &service_scope_fixture(),
         );
+        for (key, expected) in [
+            ("XDG_CONFIG_HOME", "/home/user/config & <private>"),
+            (
+                "PROJECT_ALLOWED_ROOTS",
+                "/work/project one,/work/project-two",
+            ),
+            ("HTTP_JWT_ENABLED", "0"),
+            ("HTTP_RBAC_ENABLED", "1"),
+            ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
+        ] {
+            assert_eq!(
+                parse_systemd_environment_value(&unit, key)
+                    .unwrap()
+                    .as_deref(),
+                Some(expected)
+            );
+        }
         assert!(
             unit.contains("WorkingDirectory=/home/user/projects/myapp"),
             "unit must contain absolute WorkingDirectory"
@@ -50239,6 +50332,16 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/",
             None,
+            &ServiceInstallScope {
+                project_allowed_roots: String::new(),
+                ..service_scope_fixture()
+            },
+        );
+        assert_eq!(
+            parse_systemd_environment_value(&unit, "PROJECT_ALLOWED_ROOTS")
+                .unwrap()
+                .as_deref(),
+            Some("")
         );
         assert!(
             unit.contains("StartLimitBurst=5"),
@@ -50277,6 +50380,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/?x=<y>",
             Some(Path::new("/home/user name/100%/service-token")),
+            &service_scope_fixture(),
         );
         assert!(
             unit.contains("Environment=\"HOME=/home/user name\""),
@@ -50367,7 +50471,17 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/",
             Some(Path::new("/Users/dev/.config/mcp-agent-mail/service-token")),
+            &service_scope_fixture(),
         );
+        for expected in [
+            "<key>XDG_CONFIG_HOME</key>\n        <string>/home/user/config &amp; &lt;private&gt;</string>",
+            "<key>PROJECT_ALLOWED_ROOTS</key>\n        <string>/work/project one,/work/project-two</string>",
+            "<key>HTTP_JWT_ENABLED</key>\n        <string>0</string>",
+            "<key>HTTP_RBAC_ENABLED</key>\n        <string>1</string>",
+            "<key>HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED</key>\n        <string>0</string>",
+        ] {
+            assert!(plist.contains(expected), "{plist}");
+        }
         assert!(
             plist.contains("<key>WorkingDirectory</key>"),
             "plist must contain WorkingDirectory key"
@@ -50434,6 +50548,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/",
             None,
+            &service_scope_fixture(),
         );
         // Check the key+value pair together so an unrelated `<integer>30</integer>`
         // elsewhere (e.g. a future StartInterval) can't silently mask a
@@ -50461,6 +50576,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             8765,
             "/mcp/?x=<y>",
             Some(Path::new("/Users/dev/config & <private>/service-token")),
+            &service_scope_fixture(),
         );
         assert!(
             plist.contains("<string>/Users/dev/home &lt;dir&gt;</string>"),

@@ -115,6 +115,14 @@ use `DB_MAINTENANCE_ENABLED=false`; checks and backups still run. These settings
 take effect when the server starts. Existing service overrides remain an
 operator decision; inspect them before changing a deployment.
 
+Managed service installation supports a primary bearer credential, retained in
+the private `service-token` file. JWT-enabled and operator-bearer configurations
+must use foreground `am serve-http`; installation refuses those modes before
+writing service files. Installed definitions retain the selected absolute
+`XDG_CONFIG_HOME` and canonical `PROJECT_ALLOWED_ROOTS`, and explicitly keep JWT
+disabled, RBAC enabled, and unauthenticated loopback access disabled. Empty roots
+grant no project authority. Reinstall after changing the admitted project roots.
+
 ### Inspect a managed service from scripts [read-only]
 
 Use the native service manager for a status report that does not open the

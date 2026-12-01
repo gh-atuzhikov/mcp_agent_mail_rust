@@ -11989,6 +11989,9 @@ fn doctor_repair_dry_run_exits_zero() {
 #[test]
 fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
     let env = TestEnv::new();
+    // The install process overrides this reviewed user setting. The rendered
+    // manager must retain that effective choice rather than re-enable JWT.
+    env.write_user_config_env("HTTP_JWT_ENABLED=true\n");
     let fake_bin = env.tmp.path().join("fake-bin");
     std::fs::create_dir_all(&fake_bin).expect("create fake bin dir");
     let systemctl_log = env.tmp.path().join("systemctl.log");
@@ -12023,6 +12026,7 @@ fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
         ),
         ("AM_INTERFACE_MODE".to_string(), "cli".to_string()),
         ("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()),
+        ("HTTP_JWT_ENABLED".to_string(), "0".to_string()),
     ]);
     let unit_path = env.home_dir.join(".config/systemd/user/agent-mail.service");
     let install = || {
@@ -12041,6 +12045,9 @@ fn service_install_renders_descriptor_limit_and_upgrades_an_older_unit() {
     };
 
     let fresh = install();
+    assert!(fresh.contains("Environment=HTTP_JWT_ENABLED=0\n"));
+    assert!(fresh.contains("Environment=HTTP_RBAC_ENABLED=1\n"));
+    assert!(fresh.contains("Environment=HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0\n"));
     assert_eq!(
         fresh.matches("\nLimitNOFILE=65536\n").count(),
         1,
@@ -12173,6 +12180,11 @@ fn service_install_keeps_tokens_private_and_repairs_legacy_permissions() {
         );
         let unit = std::fs::read_to_string(&unit_path).expect("read installed unit");
         assert!(!unit.contains(token), "unit disclosed bearer");
+        assert!(unit.contains(&format!("XDG_CONFIG_HOME={}", xdg.display())));
+        assert!(unit.contains(&format!(
+            "PROJECT_ALLOWED_ROOTS={}",
+            env.tmp.path().canonicalize().unwrap().display()
+        )));
         assert!(
             !unit.contains("HTTP_BEARER_TOKEN="),
             "unit embeds direct bearer environment"
@@ -12231,6 +12243,100 @@ fn service_install_keeps_tokens_private_and_repairs_legacy_permissions() {
             .exists(),
         "custom XDG install must not leave a second credential under HOME"
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_rejects_unreproducible_auth_before_side_effects() {
+    for case in ["jwt-only", "jwt-with-bearer", "operator", "empty-operator"] {
+        let env = TestEnv::new();
+        let (mut vars, calls_path) = private_service_test_environment(&env);
+        if case != "jwt-only" {
+            vars.push(("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()));
+        }
+        let expected = if case.starts_with("jwt") {
+            vars.extend([
+                ("HTTP_JWT_ENABLED".to_string(), "1".to_string()),
+                (
+                    "HTTP_JWT_ISSUER".to_string(),
+                    "private-test-issuer".to_string(),
+                ),
+                (
+                    "HTTP_JWT_AUDIENCE".to_string(),
+                    "private-test-audience".to_string(),
+                ),
+                ("HTTP_JWT_SECRET".to_string(), env.http_token.clone()),
+            ]);
+            "managed service installation does not support JWT authentication"
+        } else {
+            vars.push((
+                "HTTP_OPERATOR_BEARER_TOKEN".to_string(),
+                if case == "empty-operator" {
+                    String::new()
+                } else {
+                    mcp_agent_mail_core::setup::generate_token().unwrap()
+                },
+            ));
+            "managed service installation does not support operator bearer credentials"
+        };
+        let before_home = snapshot_tree(&env.home_dir);
+        let before_storage = snapshot_tree(&env.storage_root);
+        let output = run_am_hermetic(&vars, Some(env.tmp.path()), &["service", "install"]);
+        assert!(!output.status.success(), "{case} unexpectedly installed");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+        for (key, secret) in &vars {
+            if !secret.is_empty()
+                && matches!(
+                    key.as_str(),
+                    "HTTP_BEARER_TOKEN" | "HTTP_OPERATOR_BEARER_TOKEN" | "HTTP_JWT_SECRET"
+                )
+            {
+                assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+                assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+            }
+        }
+        assert!(!calls_path.exists());
+        assert!(!env.home_dir.join(".config/systemd/user").exists());
+        assert_eq!(snapshot_tree(&env.home_dir), before_home);
+        assert_eq!(snapshot_tree(&env.storage_root), before_storage);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn service_install_rejects_unrepresentable_canonical_roots_without_side_effects() {
+    use std::os::unix::{ffi::OsStringExt as _, fs::symlink};
+    for case in ["comma", "control", "trailing-space", "non-utf8"] {
+        let env = TestEnv::new();
+        let (mut vars, calls_path) = private_service_test_environment(&env);
+        let target = env.tmp.path().join(match case {
+            "comma" => std::ffi::OsString::from("root,with-comma"),
+            "control" => std::ffi::OsString::from("root\nwith-control"),
+            "trailing-space" => std::ffi::OsString::from("root-with-space "),
+            _ => std::ffi::OsString::from_vec(b"root-\xff".to_vec()),
+        });
+        std::fs::create_dir(&target).unwrap();
+        let alias = env.tmp.path().join("approved-root-alias");
+        symlink(&target, &alias).unwrap();
+        vars.extend([
+            ("HTTP_BEARER_TOKEN".to_string(), env.http_token.clone()),
+            (
+                "PROJECT_ALLOWED_ROOTS".to_string(),
+                alias.display().to_string(),
+            ),
+        ]);
+        let before_home = snapshot_tree(&env.home_dir);
+        let before_storage = snapshot_tree(&env.storage_root);
+        let output = run_am_hermetic(&vars, Some(env.tmp.path()), &["service", "install"]);
+        assert!(!output.status.success(), "{case} unexpectedly installed");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(
+            "managed service project roots must be UTF-8 without commas, control characters, or surrounding whitespace"
+        ));
+        assert!(!calls_path.exists());
+        assert!(!env.home_dir.join(".config/systemd/user").exists());
+        assert_eq!(snapshot_tree(&env.home_dir), before_home);
+        assert_eq!(snapshot_tree(&env.storage_root), before_storage);
+    }
 }
 
 #[cfg(target_os = "linux")]
