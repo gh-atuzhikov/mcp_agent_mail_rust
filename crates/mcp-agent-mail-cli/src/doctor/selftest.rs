@@ -549,7 +549,7 @@ fn run_selftest_sequence_in_process(project_key: &str) -> WriteSelftestReport {
     let project_key = project_key.to_string();
     let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
     rt.block_on(async move {
-        let ctx = McpContext::new(cx, 1);
+        let ctx = McpContext::with_state(cx, 1, fastmcp_core::SessionState::new());
         let mut steps: Vec<StepResult> = Vec::new();
 
         // 1: ensure_project
@@ -575,6 +575,7 @@ fn run_selftest_sequence_in_process(project_key: &str) -> WriteSelftestReport {
             None,
             None,
             None,
+            None,
         )
         .await
         {
@@ -593,6 +594,7 @@ fn run_selftest_sequence_in_process(project_key: &str) -> WriteSelftestReport {
             "selftest".to_string(),
             Some(RECIPIENT.to_string()),
             Some("doctor write-selftest recipient".to_string()),
+            None,
             None,
             None,
             None,

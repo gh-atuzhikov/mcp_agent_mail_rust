@@ -120,6 +120,7 @@ async fn register_explicit(
         None,
         None,
         None,
+        None,
     )
     .await
     .expect("explicit register_agent should succeed");
@@ -352,6 +353,7 @@ fn register_agent_without_name_never_reuses_existing_row() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect("no-name register_agent should succeed"),
@@ -451,6 +453,7 @@ fn identity_tools_work_after_full_short_name_exhaustion() {
                 "opus-4.5".to_string(),
                 None,
                 Some("fresh registration".to_string()),
+                None,
                 None,
                 None,
                 None,

@@ -8028,6 +8028,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .expect("register sender");
@@ -8040,6 +8041,7 @@ mod tests {
                     Some("GreenStone".to_string()),
                     Some("recipient".to_string()),
                     Some("auto".to_string()),
+                    None,
                     None,
                     None,
                     None,
@@ -8394,6 +8396,7 @@ mod tests {
                                     None,
                                     None,
                                     None,
+                                    None,
                                 )
                                 .await
                             }
@@ -8602,6 +8605,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
                 )
                 .await
                 .expect("register sender");
@@ -8613,6 +8617,7 @@ mod tests {
                     Some("GreenStone".to_string()),
                     Some("stable recipient".to_string()),
                     Some("auto".to_string()),
+                    None,
                     None,
                     None,
                     None,
@@ -8632,6 +8637,7 @@ mod tests {
                     Some("AzureCanyon".to_string()),
                     Some("recipient before replacement".to_string()),
                     Some("auto".to_string()),
+                    None,
                     None,
                     None,
                     None,
@@ -8659,6 +8665,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    initial["registration_token"].as_str().map(str::to_owned),
                 )
                 .await
                 .expect("idempotent recipient refresh");
@@ -8705,6 +8712,7 @@ mod tests {
                     None,
                     None,
                     None,
+                    refreshed["registration_token"].as_str().map(str::to_owned),
                 )
                 .await
                 .expect("idempotent replacement registration");
@@ -8789,6 +8797,7 @@ mod tests {
                         "gpt-5".to_string(),
                         Some(name.to_string()),
                         Some("contact lookup".to_string()),
+                        None,
                         None,
                         None,
                         None,
@@ -9819,6 +9828,7 @@ mod tests {
                         "gpt-5".to_string(),
                         Some(name.to_string()),
                         Some("repeated request".to_string()),
+                        None,
                         None,
                         None,
                         None,
