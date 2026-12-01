@@ -27,11 +27,12 @@ def require(condition, message):
 
 
 @contextlib.contextmanager
-def child(command, env, cwd, log):
-    with log.open("w") as stderr:
+def child(command, env, cwd, log, stdout_log=None, input_stream=subprocess.PIPE):
+    with log.open("w") as stderr, contextlib.ExitStack() as outputs:
+        stdout = outputs.enter_context(stdout_log.open("wb")) if stdout_log else subprocess.PIPE
         process = subprocess.Popen(
-            command, env=env, cwd=cwd, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=stderr,
+            command, env=env, cwd=cwd, stdin=input_stream,
+            stdout=stdout, stderr=stderr,
         )
         try:
             yield process
@@ -236,16 +237,20 @@ def run(args):
             connection.close()
 
     with child([binary, "serve", "--no-tui", "--host", "127.0.0.1", "--port", str(port)],
-               env, work, work / "http.log") as process:
+               env, work, work / "http.log", stdout_log=work / "http.stdout.log",
+               input_stream=subprocess.DEVNULL) as process:
         deadline = time.monotonic() + 60
+        last_readiness = "no response"
         while True:
             require(process.poll() is None, "HTTP process exited before readiness")
             try:
-                if request("GET", "/health/readiness")[0] == 200:
+                status, _, response_body = request("GET", "/health/readiness")
+                last_readiness = f"HTTP {status}: {response_body[:1024]!r}"
+                if status == 200:
                     break
-            except OSError:
-                pass
-            require(time.monotonic() < deadline, "HTTP readiness timeout")
+            except OSError as error:
+                last_readiness = f"{type(error).__name__}: {error}"
+            require(time.monotonic() < deadline, f"HTTP readiness timeout ({last_readiness})")
             time.sleep(0.1)
         bearer = {"Authorization": f"Bearer {token}"}
         require(request("GET", "/mail/api/unified-inbox")[0] == 401,
