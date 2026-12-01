@@ -26662,7 +26662,7 @@ first body
         ];
         env_overrides.extend_from_slice(overrides);
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(&env_overrides, || {
-            let result = f(project_key);
+            let result = f(project_key.clone());
             // Drain queued archive writes while their storage root still
             // exists. A write that exhausts its retries against the deleted
             // tempdir sets the process-wide durability flag, and every later

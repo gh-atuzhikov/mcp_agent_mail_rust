@@ -45,8 +45,10 @@ fn message_fixture_runtime() -> asupersync::runtime::Runtime {
 /// `asupersync::Budget` deadlines are absolute timestamps in asupersync's
 /// process-relative clock. Request handlers need a fresh relative deadline for
 /// every request, so keep the conversion at this boundary.
+#[cfg(test)]
 struct Budget;
 
+#[cfg(test)]
 impl Budget {
     fn with_deadline_secs(secs: u64) -> asupersync::Budget {
         let deadline = wall_now() + Duration::from_secs(secs);
@@ -61,6 +63,7 @@ impl Budget {
 ///
 /// `method` should be `"GET"` or `"POST"`.
 /// `body` is the raw request body (only relevant for POST requests).
+#[cfg(test)]
 pub fn dispatch(
     path: &str,
     query: &str,
