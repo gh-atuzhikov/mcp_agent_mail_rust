@@ -719,6 +719,16 @@ though credential retention succeeded. Other platforms retain file sync and
 atomic replacement, but directory-entry retention is unqualified. These source
 barriers and filesystem tests do not establish power-loss recovery on any OS.
 
+`macro_start_session` commits registration or credential rotation before its
+nested reservation and inbox operations. A later tool error or lost reply can
+leave the CLI without the new proof to save. Ownership within that request
+does not make the macro atomic or guarantee credential recovery.
+
+Explicit `am agents register` followed by separate owned operations lets the
+CLI save proof before those operations. Losing the registration reply still
+requires a usable retained current proof or trusted operator recovery. Never
+retry registration with only the agent name.
+
 **Troubleshooting:** If the recipient is unknown, confirm the exact agent name
 with `am agents list --project "$PROJECT"`. Do not look for a broadcast flag;
 targeted delivery is the only supported path.
