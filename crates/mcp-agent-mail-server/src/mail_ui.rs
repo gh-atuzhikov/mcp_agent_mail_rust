@@ -12,9 +12,11 @@ use std::path::Path;
 
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
+#[cfg(test)]
 use std::time::Duration;
 
 use asupersync::Cx;
+#[cfg(test)]
 use asupersync::time::wall_now;
 // Tests run outside the HTTP server's async runtime, so `fastmcp_core::block_on`
 // is safe there. Production code uses `spin_block_on` instead (see below).

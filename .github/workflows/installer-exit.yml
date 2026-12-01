@@ -40,6 +40,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: /bin/bash --noprofile --norc -e {0}
         run: /bin/bash tests/installer/test_install_exit_status.sh
+      - name: Package reproduction fixtures without following symlinks
+        if: always()
+        shell: /bin/bash --noprofile --norc -e {0}
+        run: COPYFILE_DISABLE=1 tar -czf .slop/installer-exit-evidence.tar.gz -C .slop installer-exit
       - name: Retain reproduction source and exit traces
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -48,6 +52,6 @@ jobs:
           path: |
             install.sh
             tests/installer/test_install_exit_status.sh
-            .slop/installer-exit/
+            .slop/installer-exit-evidence.tar.gz
           include-hidden-files: true
           retention-days: 7

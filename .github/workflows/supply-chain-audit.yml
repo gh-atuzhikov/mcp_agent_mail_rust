@@ -124,10 +124,10 @@ jobs:
         run: cargo check --locked -p mcp-agent-mail --no-default-features --features portable --bins
 
       - name: Check all workspace targets
-        run: cargo check --locked --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets --keep-going
 
       - name: Enforce workspace clippy
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
 
       - name: Check formatting
         run: cargo fmt --check
@@ -232,9 +232,6 @@ jobs:
           sqlite3 --version
           python3 --version
 
-      - name: Run full native workspace regressions with bounded concurrency
-        run: cargo nextest run --locked --workspace --profile ci --test-threads 2
-
       - name: Run isolated stdio and HTTP security acceptance
         timeout-minutes: 10
         run: >-
@@ -249,6 +246,9 @@ jobs:
           path: .slop/security-e2e/*/receipt.json
           include-hidden-files: true
           if-no-files-found: warn
+
+      - name: Run full native workspace regressions with bounded concurrency
+        run: cargo nextest run --locked --workspace --profile ci --test-threads 2
 
   supply-chain-audit:
     name: Raw audits and reviewed dependency inventory
