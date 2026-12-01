@@ -254,6 +254,8 @@ jobs:
           age-keygen --version
           sqlite3 --version
           python3 --version
+          curl --version
+          openssl version
 
       - name: Run isolated stdio and HTTP security acceptance
         timeout-minutes: 10
@@ -282,7 +284,7 @@ jobs:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           AM_HTTP_HARNESS_SUITE: http
           AM_E2E_HTTP_REQUIRE_PASS: '1'
-          AM_E2E_HTTP_INCLUDE_FOCUSED_SUBSUITES: '0'
+          AM_E2E_HTTP_INCLUDE_FOCUSED_SUBSUITES: '1'
         run: cargo nextest run --locked --workspace --profile ci --test-threads 2
 
   supply-chain-audit:

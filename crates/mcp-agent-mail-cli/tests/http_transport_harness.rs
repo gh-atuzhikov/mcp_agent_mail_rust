@@ -290,6 +290,7 @@ fn native_http_transport_gate() {
             };
             summary["suite"] == "http"
                 && summary["fail"].as_u64() == Some(0)
+                && summary["skip"].as_u64() == Some(0)
                 && summary["pass"].as_u64().is_some_and(|passed| passed > 0)
         });
     let passed = outcome.exit_code == Some(0) && !outcome.timed_out && completed_http;
