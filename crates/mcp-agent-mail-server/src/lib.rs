@@ -9663,7 +9663,7 @@ fn ensure_atc_executor_identity(
     runtime: &Runtime,
     ensured_projects: &mut AtcExecutorProjectCache,
     project_key: &str,
-) -> Result<(), String> {
+) -> Result<McpContext, String> {
     ensured_projects.ensure(project_key, || {
         let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         let ctx = McpContext::new(cx, 1);
@@ -9676,7 +9676,63 @@ fn ensure_atc_executor_identity(
                     .map_err(|error| error.to_string())?;
             register_atc_executor_identity(ctx.cx(), &pool, project.id.unwrap_or(0)).await
         })
-    })
+    })?;
+    // This is a private control-plane session, never an MCP client's session.
+    // A cache hit is not ownership proof: re-read and verify the canonical row
+    // before binding its current incarnation for this one effect.
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = McpContext::with_state(cx, 1, SessionState::new());
+    runtime.block_on(async {
+        let pool =
+            mcp_agent_mail_tools::tool_util::get_db_pool().map_err(|error| error.to_string())?;
+        let project = mcp_agent_mail_tools::tool_util::resolve_project(&ctx, &pool, project_key)
+            .await
+            .map_err(|error| error.to_string())?;
+        let agent = match mcp_agent_mail_db::queries::get_agent(
+            ctx.cx(),
+            &pool,
+            project.id.unwrap_or(0),
+            atc::ATC_AGENT_NAME,
+        )
+        .await
+        {
+            asupersync::Outcome::Ok(agent) => agent,
+            other => return Err(format!("ATC sender lookup failed: {other:?}")),
+        };
+        let agent = match mcp_agent_mail_db::queries::get_agent_by_id_fresh(
+            ctx.cx(),
+            &pool,
+            agent.id.ok_or("ATC sender has no canonical id")?,
+        )
+        .await
+        {
+            asupersync::Outcome::Ok(agent) => agent,
+            other => return Err(format!("ATC sender ownership lookup failed: {other:?}")),
+        };
+        if Some(agent.project_id) != project.id {
+            return Err("ATC sender no longer belongs to the resolved project".to_string());
+        }
+        verify_atc_executor_identity(&agent)?;
+        mcp_agent_mail_tools::session_identity::bind(&ctx, &agent);
+        Ok(())
+    })?;
+    Ok(ctx)
+}
+
+fn verify_atc_executor_identity(agent: &mcp_agent_mail_db::AgentRow) -> Result<(), String> {
+    if agent.name != atc::ATC_AGENT_NAME
+        || agent.program != "mcp-agent-mail"
+        || agent.model != "atc-executor"
+        || agent.task_description != "ATC automated control plane"
+        || agent.registration_token.is_some()
+        || agent.retired_at.is_some()
+    {
+        return Err(
+            "ATC reserved sender collides with a credentialed, retired, or non-system identity"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Register the ATC control plane's own `AirTrafficControl` sender identity.
@@ -9702,7 +9758,7 @@ async fn register_atc_executor_identity(
     )
     .await
     {
-        asupersync::Outcome::Ok(_) => Ok(()),
+        asupersync::Outcome::Ok(agent) => verify_atc_executor_identity(&agent),
         asupersync::Outcome::Err(error) => Err(error.to_string()),
         asupersync::Outcome::Cancelled(_) => {
             Err("cancelled while registering ATC executor identity".to_string())
@@ -9719,9 +9775,7 @@ fn execute_atc_advisory_effect(
     effect: &atc::AtcEffectPlan,
     project_key: &str,
 ) -> Result<(), String> {
-    ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
-    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
-    let ctx = McpContext::new(cx, 1);
+    let ctx = ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
     runtime
         .block_on(async {
             mcp_agent_mail_tools::messaging::send_message(
@@ -9756,9 +9810,7 @@ fn execute_atc_probe_effect(
     effect: &atc::AtcEffectPlan,
     project_key: &str,
 ) -> Result<(), String> {
-    ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
-    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
-    let ctx = McpContext::new(cx, 1);
+    let ctx = ensure_atc_executor_identity(runtime, ensured_projects, project_key)?;
     runtime
         .block_on(async {
             mcp_agent_mail_tools::messaging::send_message(
@@ -28210,6 +28262,201 @@ first body
         assert_eq!(
             execute_atc_effect(None, AtcExecutorMode::Live, &mut ensured_projects, &effect),
             "failed:executor_unavailable"
+        );
+    }
+
+    #[test]
+    fn atc_effect_sends_with_private_system_ownership_and_rejects_replacement_credentials() {
+        let tmp = tempfile::tempdir().expect("private ATC mailbox");
+        let project_root = tmp.path().join("project");
+        std::fs::create_dir_all(&project_root).unwrap();
+        let project_key = project_root
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let database_path = tmp.path().join("mail.sqlite3");
+        let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database_path);
+        let storage_root = tmp.path().join("archive");
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", tmp.path().to_str().unwrap()),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true"),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+            ],
+            || {
+                let runtime = RuntimeBuilder::multi_thread()
+                    .worker_threads(2)
+                    .build()
+                    .unwrap();
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+                let ctx = McpContext::new(cx.clone(), 1);
+                let (pool, project, target) = runtime.block_on(async {
+                    let pool = mcp_agent_mail_tools::tool_util::get_db_pool().unwrap();
+                    let project =
+                        mcp_agent_mail_db::queries::ensure_project(ctx.cx(), &pool, &project_key)
+                            .await
+                            .into_result()
+                            .unwrap();
+                    let target = mcp_agent_mail_db::queries::register_agent(
+                        &cx,
+                        &pool,
+                        project.id.unwrap(),
+                        "BlueLake",
+                        "test",
+                        "test",
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap();
+                    mcp_agent_mail_db::queries::set_agent_contact_policy(
+                        &cx,
+                        &pool,
+                        target.id.unwrap(),
+                        "open",
+                    )
+                    .await
+                    .into_result()
+                    .unwrap();
+                    (pool, project, target)
+                });
+                let mut effect = sample_probe_effect();
+                effect.agent = "BlueLake".to_string();
+                effect.project_key = Some(project_key.clone());
+                let mut cache = AtcExecutorProjectCache::default();
+                let config = mcp_agent_mail_core::Config::get();
+                assert!(config.messaging_session_identity);
+                assert!(config.messaging_fail_closed_send_profile);
+                start_archive_write_queues(&config);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    execute_atc_advisory_effect(&runtime, &mut cache, &effect, &project_key)
+                        .expect("secure default advisory uses owned system sender");
+                    execute_atc_probe_effect(&runtime, &mut cache, &effect, &project_key)
+                        .expect("cached project still establishes private sender ownership");
+                    let inbox = runtime
+                        .block_on(mcp_agent_mail_db::queries::fetch_inbox(
+                            &cx,
+                            &pool,
+                            project.id.unwrap(),
+                            target.id.unwrap(),
+                            false,
+                            None,
+                            10,
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert_eq!(inbox.len(), 2, "both real sends reached the target mailbox");
+                    let owned =
+                        ensure_atc_executor_identity(&runtime, &mut cache, &project_key).unwrap();
+                    let sender = runtime
+                        .block_on(mcp_agent_mail_db::queries::get_agent(
+                            &cx,
+                            &pool,
+                            project.id.unwrap(),
+                            atc::ATC_AGENT_NAME,
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert!(mcp_agent_mail_tools::session_identity::holds(
+                        &owned, &sender
+                    ));
+                    let mut replacement = sender.clone();
+                    replacement.inception_ts += 1;
+                    assert!(!mcp_agent_mail_tools::session_identity::holds(
+                        &owned,
+                        &replacement
+                    ));
+                    let writer =
+                        mcp_agent_mail_db::DbConn::open_file(database_path.to_str().unwrap())
+                            .unwrap();
+                    writer
+                        .execute_sync(
+                            "UPDATE agents SET inception_ts = inception_ts + 1 WHERE id = ?",
+                            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(
+                                sender.id.unwrap(),
+                            )],
+                        )
+                        .unwrap();
+                    let stale_send =
+                        runtime.block_on(mcp_agent_mail_tools::messaging::send_message(
+                            &owned,
+                            project_key.clone(),
+                            atc::ATC_AGENT_NAME.to_string(),
+                            vec!["BlueLake".to_string()],
+                            "stale ATC sender".to_string(),
+                            "must not deliver".to_string(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            Some(false),
+                            None,
+                            None,
+                        ));
+                    assert!(
+                        stale_send.is_err(),
+                        "old session cannot own a replacement incarnation"
+                    );
+                    runtime
+                        .block_on(mcp_agent_mail_db::queries::set_agent_retired_at(
+                            &cx,
+                            &pool,
+                            sender.id.unwrap(),
+                            Some(mcp_agent_mail_db::now_micros()),
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert!(
+                        ensure_atc_executor_identity(&runtime, &mut cache, &project_key).is_err()
+                    );
+                    runtime
+                        .block_on(mcp_agent_mail_db::queries::set_agent_retired_at(
+                            &cx,
+                            &pool,
+                            sender.id.unwrap(),
+                            None,
+                        ))
+                        .into_result()
+                        .unwrap();
+                    runtime
+                        .block_on(mcp_agent_mail_db::queries::update_agent_registration_token(
+                            &cx,
+                            &pool,
+                            sender.id.unwrap(),
+                            "privately-rotated-owner-token",
+                        ))
+                        .into_result()
+                        .unwrap();
+                    assert!(
+                        ensure_atc_executor_identity(&runtime, &mut cache, &project_key).is_err()
+                    );
+                    assert!(
+                        execute_atc_probe_effect(&runtime, &mut cache, &effect, &project_key)
+                            .is_err()
+                    );
+                    replacement = sender.clone();
+                    replacement.retired_at = Some(mcp_agent_mail_db::now_micros());
+                    assert!(verify_atc_executor_identity(&replacement).is_err());
+                    replacement = sender;
+                    replacement.program = "ordinary-client".to_string();
+                    assert!(verify_atc_executor_identity(&replacement).is_err());
+                }));
+                shutdown_archive_write_queues();
+                if let Err(payload) = result {
+                    std::panic::resume_unwind(payload);
+                }
+            },
         );
     }
 
