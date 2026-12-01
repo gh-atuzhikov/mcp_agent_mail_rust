@@ -10050,7 +10050,7 @@ pub fn run_stdio_server(config: &Config) -> std::io::Result<()> {
     runtime.block_on(async {
         let cx = asupersync::Cx::current()
             .ok_or_else(|| std::io::Error::other("stdio runtime did not install a context"))?;
-        mcp_agent_mail_server::run_stdio(&cx, config).await
+        mcp_agent_mail_server::run_stdio(&cx, config, &runtime).await
     })
 }
 
