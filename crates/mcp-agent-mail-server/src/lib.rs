@@ -31029,9 +31029,9 @@ first body
                     let all_read = state.handle(all_read).await;
                     assert_eq!(all_read.status, 200);
                     assert_eq!(snapshot(&cx, &pool).await, (4, 3, 4, 4, "confirmed".to_string()));
-                    let mut send = mail_rbac_post("/mail/p/overseer/send", None, overseer_body);
-                    send.headers.push(("Cookie".into(), operator_cookie.clone()));
-                    let sent = state.handle(send).await;
+                    let mut intervention = mail_rbac_post("/mail/p/overseer/send", None, overseer_body);
+                    intervention.headers.push(("Cookie".into(), operator_cookie.clone()));
+                    let sent = state.handle(intervention).await;
                     assert_eq!(sent.status, 200, "operator cookie can send a HumanOverseer intervention");
                     let sent: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
                     assert_eq!(sent["audit"]["actor"], "HumanOverseer");

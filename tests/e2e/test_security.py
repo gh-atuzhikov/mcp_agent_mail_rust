@@ -345,7 +345,7 @@ def run(args):
                 require(status == 403 and b"operator" in body.lower(),
                         f"{label} mutation failed outside the operator gate: {status}")
         after = inbox(bearer)
-        require(set(after) == set(before) and after[seed_message_id]["recipient_read"]["BlueLake"] is False,
+        require(after == before,
                 "writer refusals changed durable messages or receipt state")
         require(not any(agent["name"] == "HumanOverseer" for agent in roster()),
                 "writer refusal created the privileged system identity")

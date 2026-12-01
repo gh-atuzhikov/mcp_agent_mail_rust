@@ -206,7 +206,7 @@ const BROWSER_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const BROWSER_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct BrowserIdentity {
+pub struct BrowserIdentity {
     pub roles: Vec<String>,
     pub operator: bool,
 }
