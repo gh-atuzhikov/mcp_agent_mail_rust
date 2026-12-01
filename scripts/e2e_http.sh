@@ -37,6 +37,11 @@ for cmd in curl python3; do
 done
 
 FIXTURE_BEARER="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+FIXTURE_OPERATOR="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+if [ "${FIXTURE_OPERATOR}" = "${FIXTURE_BEARER}" ]; then
+    e2e_fail "fixture operator and agent credentials must differ"
+    exit 1
+fi
 AUTHZ="Authorization: Bearer ${FIXTURE_BEARER}"
 
 e2e_fatal() {
@@ -543,7 +548,7 @@ start_server() {
         "HTTP_CORS_ORIGINS="
         "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0"
         "HTTP_BEARER_TOKEN=${FIXTURE_BEARER}"
-        "HTTP_OPERATOR_BEARER_TOKEN="
+        "HTTP_OPERATOR_BEARER_TOKEN=${FIXTURE_OPERATOR}"
         "PROJECT_ALLOWED_ROOTS="
         "AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1"
     )
@@ -579,7 +584,7 @@ start_server() {
         # ~/.mcp_agent_mail/.env (full_env_value() would otherwise pick it up).
         export HTTP_BEARER_TOKEN="${FIXTURE_BEARER}"
         unset HTTP_BEARER_TOKEN_FILE
-        export HTTP_OPERATOR_BEARER_TOKEN=""
+        export HTTP_OPERATOR_BEARER_TOKEN="${FIXTURE_OPERATOR}"
         export PROJECT_ALLOWED_ROOTS=""
         export AM_ALLOW_EPHEMERAL_PROJECT_ROOTS="1"
 
@@ -652,7 +657,7 @@ e2e_case_banner "Unauthenticated HTTP startup is rejected"
 WORK_NO_AUTH="$(e2e_mktemp "e2e_http_no_auth")"
 set +e
 HTTP_BEARER_TOKEN="" HTTP_JWT_ENABLED=0 \
-HTTP_OPERATOR_BEARER_TOKEN="" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
+HTTP_OPERATOR_BEARER_TOKEN="${FIXTURE_OPERATOR}" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
 DATABASE_URL="sqlite:////${WORK_NO_AUTH}/db.sqlite3" \
 STORAGE_ROOT="${WORK_NO_AUTH}/archive" \
     python3 - "${BIN}" "$(pick_port)" <<'PY' \
@@ -682,7 +687,7 @@ e2e_case_banner "Authenticated HTTP startup rejects wildcard CORS"
 WORK_WILDCARD="$(e2e_mktemp "e2e_http_wildcard")"
 set +e
 HTTP_BEARER_TOKEN="${FIXTURE_BEARER}" HTTP_JWT_ENABLED=0 HTTP_RBAC_ENABLED=1 \
-HTTP_OPERATOR_BEARER_TOKEN="" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
+HTTP_OPERATOR_BEARER_TOKEN="${FIXTURE_OPERATOR}" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
 HTTP_CORS_ENABLED=1 HTTP_CORS_ORIGINS='*' \
 DATABASE_URL="sqlite:////${WORK_WILDCARD}/db.sqlite3" \
 STORAGE_ROOT="${WORK_WILDCARD}/archive" \
@@ -1330,6 +1335,9 @@ API7="${URL7}/api/"
 TOKEN7="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
 AUTHZ7="Authorization: Bearer ${TOKEN7}"
 OPERATOR7="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+if [ "${OPERATOR7}" = "${TOKEN7}" ]; then
+    e2e_fatal "run7 operator and agent credentials must differ"
+fi
 OP_AUTHZ7="Authorization: Bearer ${OPERATOR7}"
 
 PID7="$(start_server "run7_seed" "${PORT7}" "${DB7}" "${STORAGE7}" "${BIN}" \

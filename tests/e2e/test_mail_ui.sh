@@ -38,12 +38,17 @@ STORAGE_ROOT="${WORK}/storage_root"
 PROJECT_DIR="$(e2e_mktemp "e2e_mail_ui_project")"
 PROJECT_DIR="$(cd "${PROJECT_DIR}" && pwd -P)"
 TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+OPERATOR_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+if [ "${OPERATOR_TOKEN}" = "${TOKEN}" ]; then
+    e2e_fail "fixture operator and agent credentials must differ"
+    exit 1
+fi
 unset HTTP_BEARER_TOKEN_FILE
 
 if ! e2e_start_server_with_logs "${DB_PATH}" "${STORAGE_ROOT}" "mail_ui" \
     "HTTP_PATH=/api" \
     "HTTP_BEARER_TOKEN=${TOKEN}" \
-    "HTTP_OPERATOR_BEARER_TOKEN=" \
+    "HTTP_OPERATOR_BEARER_TOKEN=${OPERATOR_TOKEN}" \
     "HTTP_JWT_ENABLED=0" \
     "PROJECT_ALLOWED_ROOTS=${PROJECT_DIR}" \
     "AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1" \
