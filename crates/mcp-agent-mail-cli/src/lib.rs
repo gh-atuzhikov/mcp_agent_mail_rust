@@ -23039,76 +23039,105 @@ async fn call_owned_agent_tool_via_server(
     // From here every error is terminal. This typed admitted session never
     // returns the pre-handshake None which authorizes an offline fallback.
     let outcome = async {
-        let encoded: String = project_key
-            .bytes()
-            .map(|byte| {
-                if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                    char::from(byte).to_string()
-                } else {
-                    format!("%{byte:02X}")
-                }
-            })
-            .collect();
-        let uri = format!("resource://agents/{encoded}");
-        let result = session
-            .rpc(
-                "owned-profile",
-                "resources/read",
-                serde_json::json!({"uri":uri}),
-            )
-            .await?;
-        let roster = parse_resource_read_json(&uri, &result).map_err(|_| owned_proxy_error())?;
-        let project = roster["project"]["human_key"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .ok_or_else(owned_proxy_error)?;
-        let agents = roster["agents"].as_array().ok_or_else(owned_proxy_error)?;
-        let mut matching = agents.iter().filter(|agent| {
-            agent["name"]
+        let mut actors = vec![(project_key, actor_name)];
+        if tool == "macro_contact_handshake" && arguments["auto_accept"] == true {
+            let target = arguments["target"]
                 .as_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case(actor_name))
-        });
-        let actor = matching.next().ok_or_else(owned_proxy_error)?;
-        if matching.next().is_some()
-            || !actor["retired_at"].is_null()
-            || actor["id"].as_i64().is_none_or(|id| id <= 0)
-            || actor["project_id"].as_i64().is_none_or(|id| id <= 0)
-        {
-            return Err(owned_proxy_error());
+                .or_else(|| arguments["to_agent"].as_str())
+                .ok_or_else(owned_proxy_error)?;
+            let shorthand = target.strip_prefix("project:").and_then(|rest| {
+                let (project, name) = rest.split_once('#')?;
+                let (project, name) = (project.trim(), name.trim());
+                (!project.is_empty() && !name.is_empty()).then_some((project, name))
+            });
+            let target_project = arguments["to_project"]
+                .as_str()
+                .or_else(|| shorthand.map(|(project, _)| project))
+                .unwrap_or(project_key);
+            let target = shorthand.map_or(target, |(_, name)| name);
+            if !actors.iter().any(|(project, name)| {
+                *project == target_project && name.eq_ignore_ascii_case(target)
+            }) {
+                actors.push((target_project, target));
+            }
         }
-        let name = actor["name"].as_str().ok_or_else(owned_proxy_error)?;
-        let token = match resolve_sender_token(config, project, name, None, None)
-            .map_err(|_| owned_proxy_error())?
-        {
-            Some(token) => token,
-            None => resolve_sender_token(config, project_key, name, None, None)
+        // Both actors of auto-accept must prove their existing identities in
+        // this same session, and retain every rotation, before the macro runs.
+        for (project_key, actor_name) in actors {
+            let encoded: String = project_key
+                .bytes()
+                .map(|byte| {
+                    if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+                        char::from(byte).to_string()
+                    } else {
+                        format!("%{byte:02X}")
+                    }
+                })
+                .collect();
+            let uri = format!("resource://agents/{encoded}");
+            let result = session
+                .rpc(
+                    "owned-profile",
+                    "resources/read",
+                    serde_json::json!({"uri":uri}),
+                )
+                .await?;
+            let roster =
+                parse_resource_read_json(&uri, &result).map_err(|_| owned_proxy_error())?;
+            let project = roster["project"]["human_key"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(owned_proxy_error)?;
+            let agents = roster["agents"].as_array().ok_or_else(owned_proxy_error)?;
+            let mut matching = agents.iter().filter(|agent| {
+                agent["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(actor_name))
+            });
+            let actor = matching.next().ok_or_else(owned_proxy_error)?;
+            if matching.next().is_some()
+                || !actor["retired_at"].is_null()
+                || actor["id"].as_i64().is_none_or(|id| id <= 0)
+                || actor["project_id"].as_i64().is_none_or(|id| id <= 0)
+            {
+                return Err(owned_proxy_error());
+            }
+            let name = actor["name"].as_str().ok_or_else(owned_proxy_error)?;
+            let token = match resolve_sender_token(config, project, name, None, None)
                 .map_err(|_| owned_proxy_error())?
-                .ok_or_else(owned_proxy_error)?,
-        };
-        let mut registration = serde_json::json!({
-            "project_key":project, "name":name, "registration_token":token,
-            "return_registration_token":true,
-        });
-        for field in ["program", "model", "task_description", "attachments_policy"] {
-            let value = actor[field].as_str().ok_or_else(owned_proxy_error)?;
-            registration[field] = serde_json::json!(value);
-        }
-        let registered = session
-            .tool("owned-register", "register_agent", registration)
-            .await?;
-        if registered["id"] != actor["id"]
-            || registered["project_id"] != actor["project_id"]
-            || registered["name"] != actor["name"]
-            || registered["inception_ts"] != actor["inception_ts"]
-            || registered["registration_token"]
-                .as_str()
-                .is_none_or(str::is_empty)
-        {
-            return Err(owned_proxy_error());
-        }
-        for key in [project, project_key] {
-            persist_sender_identity_token_from_agent_payload(config, key, &registered)
+            {
+                Some(token) => token,
+                None => resolve_sender_token(config, project_key, name, None, None)
+                    .map_err(|_| owned_proxy_error())?
+                    .ok_or_else(owned_proxy_error)?,
+            };
+            let mut registration = serde_json::json!({
+                "project_key":project, "name":name, "registration_token":token,
+                "return_registration_token":true,
+            });
+            for field in ["program", "model", "task_description", "attachments_policy"] {
+                let value = actor[field].as_str().ok_or_else(owned_proxy_error)?;
+                registration[field] = serde_json::json!(value);
+            }
+            let registered = session
+                .tool("owned-register", "register_agent", registration)
+                .await?;
+            if registered["id"] != actor["id"]
+                || registered["project_id"] != actor["project_id"]
+                || registered["name"] != actor["name"]
+                || registered["inception_ts"] != actor["inception_ts"]
+                || registered["registration_token"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+            {
+                return Err(owned_proxy_error());
+            }
+            persist_sender_identity_token_from_agent_payload(config, project, &registered)
                 .map_err(|_| owned_proxy_error())?;
+            if project != project_key {
+                persist_sender_identity_token_from_agent_payload(config, project_key, &registered)
+                    .map_err(|_| owned_proxy_error())?;
+            }
         }
         session
             .tool("owned-mutation", tool, arguments)
@@ -23135,6 +23164,7 @@ async fn call_contacts_tool_via_server(
 ) -> CliResult<Option<serde_json::Value>> {
     let actor_field = match tool_name {
         "request_contact" => Some("from_agent"),
+        "macro_contact_handshake" => Some("requester"),
         "respond_contact"
         | "set_contact_policy"
         | "file_reservation_paths"
@@ -81072,6 +81102,327 @@ startup_timeout_sec = 42
                     .exists()
             );
         }
+    }
+
+    struct OwnedProxyDaemon {
+        control:
+            asupersync::channel::mpsc::Sender<mcp_agent_mail_server::tui_bridge::ServerControlMsg>,
+        join: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    }
+
+    impl Drop for OwnedProxyDaemon {
+        fn drop(&mut self) {
+            let _ = self
+                .control
+                .try_send(mcp_agent_mail_server::tui_bridge::ServerControlMsg::Shutdown);
+            if let Some(join) = self.join.take() {
+                let outcome = join.join();
+                if !std::thread::panicking() {
+                    assert!(
+                        matches!(outcome, Ok(Ok(()))),
+                        "daemon did not shut down cleanly"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn owned_proxy_session_headers_require_one_bounded_control_free_value() {
+        assert!(owned_session_header(&[]).is_err());
+        for value in [
+            String::new(),
+            "with space".into(),
+            "line\r\nbreak".into(),
+            "x".repeat(129),
+        ] {
+            assert!(owned_session_header(&[("Mcp-Session-Id".into(), value)]).is_err());
+        }
+        assert!(
+            owned_session_header(&[
+                ("Mcp-Session-Id".into(), "one".into()),
+                ("mcp-session-id".into(), "two".into())
+            ])
+            .is_err()
+        );
+        assert!(owned_session_header(&[("Mcp-Session-Id".into(), "safe-session".into())]).is_ok());
+    }
+
+    #[test]
+    fn integration_owned_http_proxy_proves_actors_and_retains_rotation_before_mutation() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("test.sqlite3");
+        let conn = seed_owned_reservations_db(&db_path);
+        let project = dir.path().join("project").canonicalize().unwrap();
+        let storage = dir.path().join("archive");
+        let database_url = format!("sqlite:///{}", db_path.display());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+            .to_string();
+        let bearer = "owned-proxy-http-fixture-credential-32bytes";
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", storage.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", project.to_str().unwrap()),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+                ("HTTP_HOST", "127.0.0.1"),
+                ("HTTP_PORT", &port),
+                ("HTTP_BEARER_TOKEN", bearer),
+                ("HTTP_JWT_ENABLED", "false"),
+                ("HTTP_RBAC_ENABLED", "true"),
+                ("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "false"),
+                ("HTTP_CORS_ORIGINS", ""),
+                ("HTTP_RATE_LIMIT_ENABLED", "false"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("AGENT_MAIL_SENDER_TOKEN", ""),
+                ("AM_ATC_ENABLED", "false"),
+                ("AM_ATC_WRITE_MODE", "off"),
+                ("LLM_ENABLED", "false"),
+                ("INTEGRITY_CHECK_ON_STARTUP", "false"),
+            ],
+            || {
+                let config = Config::from_env();
+                let endpoint = format!("http://127.0.0.1:{port}/mcp/");
+                let (control, receiver) = asupersync::channel::mpsc::channel(4);
+                let server_config = config.clone();
+                let _daemon = OwnedProxyDaemon {
+                    control,
+                    join: Some(std::thread::spawn(move || {
+                        mcp_agent_mail_server::run_http_with_control(&server_config, receiver)
+                    })),
+                };
+                let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+                loop {
+                    if get_blocking_http_request(
+                        &format!("http://127.0.0.1:{port}/health/readiness"),
+                        1,
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some_and(|response| response.status == 200)
+                    {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < ready_deadline,
+                        "real daemon did not become ready"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                let call = |client: &Config, actor: &str, tool: &str, args| {
+                    context::run_async(call_owned_agent_tool_via_server(
+                        client,
+                        &endpoint,
+                        Some(bearer),
+                        "test-proj",
+                        actor,
+                        tool,
+                        args,
+                    ))
+                };
+                let original =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                let profile = conn.query_sync("SELECT program, model, task_description, attachments_policy, contact_policy, reaper_exempt, inception_ts FROM agents WHERE id = 2", &[]).unwrap();
+                let granted = call(&config, "RedFox", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["owned-http/**"],"ttl_seconds":3600,"exclusive":true})).unwrap().unwrap();
+                assert_eq!(granted["granted"].as_array().unwrap().len(), 1);
+                let replacement =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                assert!(
+                    replacement != original,
+                    "registration must retain a replacement credential"
+                );
+                let after = conn.query_sync("SELECT program, model, task_description, attachments_policy, contact_policy, reaper_exempt, inception_ts FROM agents WHERE id = 2", &[]).unwrap();
+                assert_eq!(format!("{profile:?}"), format!("{after:?}"));
+                let renewed = call(&config, "RedFox", "renew_file_reservations", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["owned-http/**"],"extend_seconds":7200})).unwrap().unwrap();
+                assert_eq!(renewed["file_reservations"].as_array().unwrap().len(), 1);
+                let released = call(&config, "RedFox", "release_file_reservations", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["owned-http/**"]})).unwrap().unwrap();
+                assert_eq!(released["released"], 1);
+                let leases = conn.query_sync("SELECT id, released_ts FROM file_reservations WHERE path_pattern = 'owned-http/**'", &[]).unwrap();
+                assert_eq!(leases.len(), 1);
+                assert!(
+                    leases[0]
+                        .get_named::<Option<i64>>("released_ts")
+                        .unwrap()
+                        .is_some()
+                );
+                let lease_id: i64 = leases[0].get_named("id").unwrap();
+                assert!(!fixture_reservation_artifact(&db_path, lease_id)["released_ts"].is_null());
+                let policy = call(&config, "RedFox", "set_contact_policy", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","policy":"contacts_only"})).unwrap().unwrap();
+                assert_eq!(policy["policy"], "contacts_only");
+                call(&config, "RedFox", "request_contact", serde_json::json!({"project_key":"test-proj","from_agent":"RedFox","to_agent":"BlueLake","reason":"owned proxy"})).unwrap().unwrap();
+                let response = call(&config, "BlueLake", "respond_contact", serde_json::json!({"project_key":"test-proj","agent_name":"BlueLake","from_agent":"RedFox","accept":true})).unwrap().unwrap();
+                assert_eq!(response["approved"], true);
+                call(&config, "RedFox", "macro_contact_handshake", serde_json::json!({"project_key":"test-proj","requester":"RedFox","target":"BlueLake","auto_accept":true,"register_if_missing":false})).unwrap().unwrap();
+                let links_before = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                let requester_only = Config {
+                    storage_root: dir.path().join("requester-only"),
+                    ..config.clone()
+                };
+                let requester_token =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                write_sender_identity_token_record(
+                    &requester_only,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                    &requester_token,
+                )
+                .unwrap();
+                assert!(call(&requester_only, "RedFox", "macro_contact_handshake", serde_json::json!({"project_key":"test-proj","requester":"RedFox","target":"BlueLake","auto_accept":true,"register_if_missing":false})).is_err());
+                let links_after = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                assert_eq!(format!("{links_before:?}"), format!("{links_after:?}"));
+                // The requester proved its identity before the target refusal;
+                // keep its actual rotation for the remaining test operations.
+                let requester_token = load_sender_identity_token(
+                    &requester_only,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                )
+                .unwrap();
+                write_sender_identity_token_record(
+                    &config,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                    &requester_token,
+                )
+                .unwrap();
+                for state in ["missing", "wrong", "stale", "unknown"] {
+                    let client = Config {
+                        storage_root: dir.path().join(format!("client-{state}")),
+                        ..config.clone()
+                    };
+                    let actor = if state == "unknown" {
+                        "MissingAgent"
+                    } else {
+                        "RedFox"
+                    };
+                    if matches!(state, "wrong" | "stale") {
+                        write_sender_identity_token_record(
+                            &client,
+                            project.to_str().unwrap(),
+                            actor,
+                            if state == "stale" {
+                                &original
+                            } else {
+                                "wrong-private-proof"
+                            },
+                        )
+                        .unwrap();
+                    }
+                    let error = call(&client, actor, "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":actor,"paths":["denied-http/**"],"ttl_seconds":3600})).expect_err("unproved actor must be refused").to_string();
+                    for secret in [
+                        original.as_str(),
+                        replacement.as_str(),
+                        bearer,
+                        "wrong-private-proof",
+                    ] {
+                        assert!(
+                            !error.contains(secret),
+                            "owned-session error disclosed a credential"
+                        );
+                    }
+                }
+                // Admission succeeded, but the mutation itself fails. It must
+                // remain a terminal error, never the None allowing local replay.
+                assert!(context::run_async(call_contacts_tool_via_server(
+                    &endpoint, Some(bearer), &database_url, &storage,
+                    "owned proxy terminal refusal", "file_reservation_paths",
+                    serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":[],"ttl_seconds":3600}),
+                )).is_err());
+                // Lifecycle changes also traverse the real server. The cached
+                // private credential must not resurrect revoked/retired actors.
+                let invoke = |tool: &str, args| {
+                    context::run_async(async {
+                        let cx = asupersync::Cx::current().unwrap();
+                        let mut session = OwnedAgentHttpSession::open(&cx, &endpoint, Some(bearer))
+                            .await?
+                            .unwrap();
+                        let result = session.tool("fixture-lifecycle", tool, args).await;
+                        session.close().await;
+                        result
+                    })
+                };
+                let actor = invoke("register_agent", serde_json::json!({"project_key":"test-proj","name":"GreenStone","program":"test","model":"test","return_registration_token":true})).unwrap();
+                persist_sender_identity_token_from_agent_payload(
+                    &config,
+                    project.to_str().unwrap(),
+                    &actor,
+                )
+                .unwrap();
+                invoke("revoke_agent_token", serde_json::json!({"project_key":"test-proj","agent_name":"GreenStone","registration_token":actor["registration_token"]})).unwrap();
+                assert!(call(&config, "GreenStone", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"GreenStone","paths":["denied-http/**"],"ttl_seconds":3600})).is_err());
+                let token =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "BlueLake")
+                        .unwrap();
+                invoke("retire_agent", serde_json::json!({"project_key":"test-proj","agent_name":"BlueLake","registration_token":token})).unwrap();
+                assert!(call(&config, "BlueLake", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"BlueLake","paths":["denied-http/**"],"ttl_seconds":3600})).is_err());
+                let client = Config {
+                    storage_root: dir.path().join("save-failure"),
+                    ..config.clone()
+                };
+                let current =
+                    load_sender_identity_token(&config, project.to_str().unwrap(), "RedFox")
+                        .unwrap();
+                write_sender_identity_token_record(
+                    &client,
+                    project.to_str().unwrap(),
+                    "RedFox",
+                    &current,
+                )
+                .unwrap();
+                let (alias, actor) = sender_identity_key("test-proj", "RedFox");
+                std::fs::create_dir_all(sender_identity_state_path(&client, &alias, &actor))
+                    .unwrap();
+                assert!(call(&client, "RedFox", "file_reservation_paths", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","paths":["denied-http/**"],"ttl_seconds":3600})).is_err());
+                let before = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                assert!(call(&client, "RedFox", "set_contact_policy", serde_json::json!({"project_key":"test-proj","agent_name":"RedFox","policy":"open"})).is_err());
+                let after = conn
+                    .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
+                    .unwrap();
+                assert_eq!(format!("{before:?}"), format!("{after:?}"));
+                let policy = conn
+                    .query_sync("SELECT contact_policy FROM agents WHERE id = 2", &[])
+                    .unwrap();
+                assert_eq!(
+                    policy[0].get_named::<String>("contact_policy").unwrap(),
+                    "contacts_only"
+                );
+                let rows = conn.query_sync("SELECT COUNT(*) AS n FROM file_reservations WHERE path_pattern = 'denied-http/**'", &[]).unwrap();
+                assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 0);
+                context::run_async(async {
+                    let cx = asupersync::Cx::current().unwrap();
+                    let mut session = OwnedAgentHttpSession::open(&cx, &endpoint, Some(bearer))
+                        .await?
+                        .unwrap();
+                    let id = session.id.clone();
+                    session.close().await;
+                    session.id = id;
+                    assert!(
+                        session
+                            .rpc("closed-session", "ping", serde_json::json!({}))
+                            .await
+                            .is_err()
+                    );
+                    Ok(())
+                })
+                .unwrap();
+            },
+        );
     }
 
     #[test]
