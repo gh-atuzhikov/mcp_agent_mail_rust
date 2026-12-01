@@ -202,6 +202,101 @@ impl HttpSessionRegistry {
     }
 }
 
+const BROWSER_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
+const BROWSER_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+
+struct BrowserSession {
+    roles: Vec<String>,
+    authority: [u8; 32],
+    created_at: Instant,
+    last_seen: Instant,
+    expires_unix: u64,
+}
+
+/// Browser credentials are independent from MCP sessions and never authorize
+/// MCP calls. Only hashes of random cookie values are retained in memory.
+#[derive(Default)]
+pub(crate) struct BrowserSessionRegistry {
+    sessions: Mutex<HashMap<[u8; 32], BrowserSession>>,
+}
+
+impl BrowserSessionRegistry {
+    pub(crate) fn create(
+        &self,
+        roles: Vec<String>,
+        authority: [u8; 32],
+        jwt_expiry: Option<u64>,
+        now: Instant,
+        now_unix: u64,
+    ) -> Option<String> {
+        let expires_unix = jwt_expiry
+            .unwrap_or(u64::MAX)
+            .min(now_unix.saturating_add(BROWSER_ABSOLUTE_TTL.as_secs()));
+        if expires_unix <= now_unix || roles.is_empty() {
+            return None;
+        }
+        let token = mcp_agent_mail_core::setup::generate_token().ok()?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sessions.retain(|_, session| {
+            now.saturating_duration_since(session.last_seen) < BROWSER_IDLE_TTL
+                && now.saturating_duration_since(session.created_at) < BROWSER_ABSOLUTE_TTL
+                && now_unix < session.expires_unix
+        });
+        if sessions.len() >= MAX_SESSIONS {
+            return None;
+        }
+        sessions.insert(
+            principal_digest(Some(&token)),
+            BrowserSession {
+                roles,
+                authority,
+                created_at: now,
+                last_seen: now,
+                expires_unix,
+            },
+        );
+        Some(token)
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        token: &str,
+        authority: [u8; 32],
+        now: Instant,
+        now_unix: u64,
+    ) -> Option<Vec<String>> {
+        if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        let key = principal_digest(Some(token));
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let session = sessions.get_mut(&key)?;
+        if session.authority != authority
+            || now.saturating_duration_since(session.last_seen) >= BROWSER_IDLE_TTL
+            || now.saturating_duration_since(session.created_at) >= BROWSER_ABSOLUTE_TTL
+            || now_unix >= session.expires_unix
+        {
+            sessions.remove(&key);
+            return None;
+        }
+        session.last_seen = now;
+        Some(session.roles.clone())
+    }
+
+    pub(crate) fn terminate(&self, token: &str) {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&principal_digest(Some(token)));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,5 +335,54 @@ mod tests {
         assert!(bounded.lookup(&first, principal).is_none(), "LRU evicted");
         assert!(bounded.lookup(&second, principal).is_some());
         assert!(bounded.lookup(&third, principal).is_some());
+    }
+
+    #[test]
+    fn browser_sessions_expire_revoke_and_bind_to_authority() {
+        let registry = BrowserSessionRegistry::default();
+        let now = Instant::now();
+        let authority = principal_digest(Some("configuration A"));
+        let create = |expiry| {
+            registry
+                .create(vec!["reader".into()], authority, expiry, now, 1000)
+                .unwrap()
+        };
+        let cookie = create(None);
+        assert_eq!(
+            registry.lookup(&cookie, authority, now, 1000),
+            Some(vec!["reader".into()])
+        );
+        assert!(
+            registry
+                .lookup(&cookie, authority, now + BROWSER_IDLE_TTL, 1001)
+                .is_none()
+        );
+        let cookie = create(Some(1001));
+        assert!(registry.lookup(&cookie, authority, now, 1001).is_none());
+        let cookie = create(None);
+        assert!(
+            registry
+                .lookup(
+                    &cookie,
+                    principal_digest(Some("configuration B")),
+                    now,
+                    1000
+                )
+                .is_none()
+        );
+        let cookie = create(None);
+        registry.terminate(&cookie);
+        assert!(registry.lookup(&cookie, authority, now, 1000).is_none());
+        let cookie = create(None);
+        assert!(
+            registry
+                .lookup(&cookie, authority, now + BROWSER_ABSOLUTE_TTL, 1001)
+                .is_none()
+        );
+        assert!(
+            registry
+                .create(vec!["reader".into()], authority, Some(999), now, 1000)
+                .is_none()
+        );
     }
 }

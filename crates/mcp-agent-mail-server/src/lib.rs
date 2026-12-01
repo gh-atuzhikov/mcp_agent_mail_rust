@@ -10942,13 +10942,8 @@ impl StartupDashboard {
             "http://{}:{}{}",
             config.http_host, config.http_port, config.http_path
         );
-        let web_ui = build_web_ui_url(
-            &config.http_host,
-            config.http_port,
-            config.http_bearer_token.as_deref(),
-        );
-        let remote_url = detect_tailscale_ip()
-            .map(|ip| build_web_ui_url(&ip, config.http_port, config.http_bearer_token.as_deref()));
+        let web_ui = build_web_ui_url(&config.http_host, config.http_port);
+        let remote_url = detect_tailscale_ip().map(|ip| build_web_ui_url(&ip, config.http_port));
         let transport_mode = detect_transport_mode(&config.http_path).to_string();
 
         let dashboard = Arc::new(Self {
@@ -12737,6 +12732,7 @@ fn dashboard_emit_event(
 struct JwtContext {
     roles: Vec<String>,
     sub: Option<String>,
+    expires_unix: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -12798,6 +12794,7 @@ struct HttpState {
     probe_rejection_log: HttpProbeRejectionLog,
     /// Opt-in stateful MCP sessions (GH#279, `MESSAGING_SESSION_IDENTITY`).
     http_sessions: http_sessions::HttpSessionRegistry,
+    browser_sessions: http_sessions::BrowserSessionRegistry,
     health_enrichment: Arc<Mutex<HealthEnrichmentCache>>,
     mail_readiness: Arc<Mutex<MailReadinessCache>>,
     /// Schedules only on the listener's real runtime, retained by the closure.
@@ -12994,6 +12991,7 @@ impl HttpState {
             request_diagnostics,
             probe_rejection_log: HttpProbeRejectionLog::default(),
             http_sessions: http_sessions::HttpSessionRegistry::default(),
+            browser_sessions: http_sessions::BrowserSessionRegistry::default(),
             health_enrichment,
             mail_readiness: Arc::new(Mutex::new(MailReadinessCache::default())),
             health_refresh_scheduler: health_refresh_runtime.map(health_enrichment_scheduler),
@@ -13364,6 +13362,13 @@ impl HttpState {
         }
 
         let auth_cx = self.request_cx();
+
+        if path == "/mail/login" && matches!(req.method, Http1Method::Get) {
+            return self.browser_login_response(&req, 200);
+        }
+        if path == "/mail/auth/session" || path == "/mail/auth/logout" {
+            return self.browser_session_response(&auth_cx, &req, &path).await;
+        }
 
         // Bearer auth applies to all remaining non-health routes (even unknown paths/methods),
         // so missing/invalid auth yields 401 instead of downstream 404/405/400.
@@ -14161,10 +14166,12 @@ impl HttpState {
             return None;
         }
 
-        // D3: Accept bearer token from `?token=` query parameter on browser
-        // routes. Browser-opened surfaces cannot set Authorization headers, so
-        // shareable URLs embed the token as a query parameter instead.
-        if is_browser_route && self.has_expected_query_token(req) {
+        // Browser cookies never authorize MCP endpoints or substitute for an
+        // explicitly supplied invalid Authorization header.
+        if is_mail_route
+            && header_value(req, "authorization").is_none()
+            && self.browser_roles(req).is_some()
+        {
             return None;
         }
 
@@ -14209,7 +14216,7 @@ impl HttpState {
             if is_browser_json_route {
                 return Some(self.error_response(req, 401, "Unauthorized"));
             }
-            return Some(self.browser_unauthorized_html_response(req));
+            return Some(self.browser_login_response(req, 401));
         }
 
         Some(self.error_response(req, 401, "Unauthorized"))
@@ -14221,68 +14228,191 @@ impl HttpState {
         self.check_bearer_auth_with_cx(&cx, req).await
     }
 
-    /// Check whether the request URI contains a `?token=<expected>` query parameter
-    /// matching the configured bearer token. Uses constant-time comparison.
-    fn has_expected_query_token(&self, req: &Http1Request) -> bool {
-        let Some(expected) = &self.config.http_bearer_token else {
-            return false;
-        };
-        let (_path, query_part) = split_path_query(&req.uri);
-        let query_str = query_part.as_deref().unwrap_or("");
-        for pair in query_str.split('&') {
-            if let Some(value) = pair.strip_prefix("token=") {
-                if constant_time_eq(value, expected) {
-                    return true;
-                }
-                if let Some(decoded) = percent_decode_query_component(value)
-                    && constant_time_eq(decoded.as_str(), expected)
-                {
-                    return true;
-                }
-            }
+    fn browser_authority(&self) -> [u8; 32] {
+        http_sessions::principal_digest(Some(&format!(
+            "{:?}",
+            (
+                &self.config.http_bearer_token,
+                &self.config.http_jwt_secret,
+                &self.config.http_jwt_jwks_url,
+                &self.config.http_jwt_issuer,
+                &self.config.http_jwt_audience,
+                &self.config.http_rbac_reader_roles,
+                &self.config.http_rbac_writer_roles,
+            )
+        )))
+    }
+
+    fn browser_cookie<'a>(&self, req: &'a Http1Request) -> Option<&'a str> {
+        let mut matches = header_value(req, "cookie")?
+            .split(';')
+            .filter_map(|cookie| cookie.trim().split_once('='))
+            .filter(|(name, _)| *name == "am_browser_session");
+        let (_, value) = matches.next()?;
+        matches.next().is_none().then_some(value)
+    }
+
+    fn browser_roles(&self, req: &Http1Request) -> Option<Vec<String>> {
+        let (path, _) = split_path_query(&req.uri);
+        if path != "/mail" && !path.starts_with("/mail/") {
+            return None;
         }
-        false
+        let now_unix = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000).ok()?;
+        self.browser_sessions.lookup(
+            self.browser_cookie(req)?,
+            self.browser_authority(),
+            Instant::now(),
+            now_unix,
+        )
+    }
+
+    fn browser_cookie_secure(&self, req: &Http1Request) -> Option<bool> {
+        let host = header_value(req, "host")?;
+        if !is_local_peer_addr(req.peer_addr) {
+            return None;
+        }
+        let (hostname, _, _) = parse_plain_http_authority(host).ok()?;
+        if is_loopback_bind_host(&hostname) && !has_forwarded_headers(req) {
+            return Some(false);
+        }
+        // A TLS terminator must be on loopback, overwrite forwarded metadata,
+        // and have its exact public HTTPS origin explicitly authorized.
+        (header_value(req, "x-forwarded-proto") == Some("https")
+            && cors_explicitly_allows(&self.config.http_cors_origins, &format!("https://{host}")))
+        .then_some(true)
+    }
+
+    async fn browser_session_response(
+        &self,
+        cx: &Cx,
+        req: &Http1Request,
+        path: &str,
+    ) -> Http1Response {
+        if !matches!(req.method, Http1Method::Post) {
+            return self.error_response(req, 405, "Method Not Allowed");
+        }
+        if header_value(req, "origin").is_none() || self.mail_csrf_rejection(req).is_some() {
+            return self.csrf_forbidden(req, "browser sessions require a trusted Origin and JSON");
+        }
+        let Some(secure) = self.browser_cookie_secure(req) else {
+            return self.csrf_forbidden(
+                req,
+                "browser sign in requires loopback or a trusted HTTPS proxy",
+            );
+        };
+        let (cookie, max_age) = if path == "/mail/auth/logout" {
+            if let Some(token) = self.browser_cookie(req) {
+                self.browser_sessions.terminate(token);
+            }
+            (String::new(), 0)
+        } else {
+            let identity = if self.has_expected_bearer_header(req) {
+                JwtContext {
+                    roles: self.static_bearer_rbac_roles(),
+                    sub: None,
+                    expires_unix: None,
+                }
+            } else if self.config.http_jwt_enabled {
+                let Ok(identity) = self.decode_jwt_with_cx(cx, req).await else {
+                    return self.error_response(req, 401, "Unauthorized");
+                };
+                identity
+            } else {
+                return self.error_response(req, 401, "Unauthorized");
+            };
+            if !identity.roles.iter().any(|role| {
+                self.config.http_rbac_reader_roles.contains(role)
+                    || self.config.http_rbac_writer_roles.contains(role)
+            }) {
+                return self.error_response(req, 403, "Forbidden");
+            }
+            let Ok(now_unix) = u64::try_from(mcp_agent_mail_db::now_micros() / 1_000_000) else {
+                return self.error_response(req, 503, "Session unavailable");
+            };
+            let Some(token) = self.browser_sessions.create(
+                identity.roles,
+                self.browser_authority(),
+                identity.expires_unix,
+                Instant::now(),
+                now_unix,
+            ) else {
+                return self.error_response(req, 503, "Session unavailable");
+            };
+            let max_age = identity
+                .expires_unix
+                .unwrap_or(u64::MAX)
+                .saturating_sub(now_unix)
+                .min(8 * 60 * 60);
+            (token, max_age)
+        };
+        let mut response =
+            self.json_response(req, 200, &serde_json::json!({"authenticated": max_age > 0}));
+        response.headers.push((
+            "set-cookie".into(),
+            format!(
+                "am_browser_session={cookie}; Path=/mail; HttpOnly; SameSite=Strict; Max-Age={max_age}{}",
+                if secure { "; Secure" } else { "" }
+            ),
+        ));
+        response
+            .headers
+            .push(("cache-control".into(), "no-store".into()));
+        response
     }
 
     /// Return a user-friendly HTML 401 page for browser routes explaining how to
     /// authenticate. Operators opening browser surfaces need actionable guidance
     /// rather than an opaque `{"detail":"Unauthorized"}` JSON blob.
-    fn browser_unauthorized_html_response(&self, req: &Http1Request) -> Http1Response {
+    fn browser_login_response(&self, req: &Http1Request, status: u16) -> Http1Response {
+        if self.browser_cookie_secure(req).is_none() {
+            return self.csrf_forbidden(
+                req,
+                "browser sign in requires loopback or a trusted HTTPS proxy",
+            );
+        }
         let html = r#"<!DOCTYPE html>
 <html lang="en">
-<head><meta charset="utf-8"><title>401 — Unauthorized</title>
-<style>
-body{font-family:system-ui,sans-serif;max-width:600px;margin:60px auto;padding:0 20px;color:#333}
-h1{color:#c0392b}code{background:#f4f4f4;padding:2px 6px;border-radius:3px}
-.steps{background:#f9f9f9;border-left:4px solid #3498db;padding:12px 16px;margin:16px 0}
-</style></head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Mail sign in</title></head>
 <body>
-<h1>401 — Unauthorized</h1>
-<p>This Agent Mail browser surface requires a valid bearer token.</p>
-<div class="steps">
-<h3>How to fix this</h3>
-<ol>
-<li>Set <code>HTTP_BEARER_TOKEN</code> in your <code>.env</code> file
-(or environment) to match the server's configured token.</li>
-<li>Use the generated health link from the TUI — it embeds the token
-as <code>?token=…</code> in the URL automatically.</li>
-<li>If you are opening <code>/web-dashboard</code> in a browser, keep the
-<code>?token=…</code> query parameter on the page URL so the dashboard can
-reuse it for background polling and input requests.</li>
-<li>If using <code>curl</code> or an API client, pass the token via header:<br>
-<code>Authorization: Bearer &lt;your-token&gt;</code></li>
-</ol>
-</div>
-<p><strong>Tip:</strong> If you're accessing from <code>localhost</code>,
-enable <code>HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=true</code>
-to skip auth for local requests.</p>
+<main><h1>Sign in to Agent Mail</h1>
+<p>Use your bearer credential to start a private browser session.</p>
+<form id="login"><label for="credential">Bearer credential</label>
+<input id="credential" type="password" autocomplete="off" required>
+<button type="submit">Sign in</button></form>
+<p id="result" role="status"></p></main>
+<script>
+const cleanUrl = new URL(window.location.href);
+cleanUrl.searchParams.delete('token');
+window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+document.getElementById('login').addEventListener('submit', async event => {
+  event.preventDefault();
+  const input = document.getElementById('credential');
+  const credential = input.value;
+  input.value = '';
+  try {
+    const response = await fetch('/mail/auth/session', {
+      method: 'POST', credentials: 'same-origin',
+      headers: {'Authorization': 'Bearer ' + credential, 'Content-Type': 'application/json'},
+      body: '{}'
+    });
+    if (response.ok) window.location.replace('/mail');
+    else document.getElementById('result').textContent = 'Sign in failed. Check the credential and server configuration.';
+  } catch (_) {
+    document.getElementById('result').textContent = 'Unable to reach Agent Mail.';
+  }
+});
+</script>
 </body></html>"#;
-        self.raw_response(
+        let mut response = self.raw_response(
             req,
-            401,
+            status,
             "text/html; charset=utf-8",
             html.as_bytes().to_vec(),
-        )
+        );
+        response
+            .headers
+            .push(("cache-control".into(), "no-store".into()));
+        response
     }
 
     async fn fetch_jwks_with_cx(&self, cx: &Cx, url: &str, force: bool) -> Result<Arc<JwkSet>, ()> {
@@ -14571,7 +14701,12 @@ to skip auth for local requests.</p>
         let roles = self.jwt_roles_from_claims(&claims);
         let sub = Self::jwt_sub_from_claims(&claims);
 
-        Ok(JwtContext { roles, sub })
+        let expires_unix = claims.get("exp").and_then(serde_json::Value::as_u64);
+        Ok(JwtContext {
+            roles,
+            sub,
+            expires_unix,
+        })
     }
 
     async fn rate_limit_redis_client(&self, cx: &Cx) -> Option<Arc<RedisClient>> {
@@ -14687,11 +14822,16 @@ to skip auth for local requests.</p>
         &self,
         cx: &Cx,
         req: &Http1Request,
-        allow_browser_query_token: bool,
+        allow_browser_session: bool,
     ) -> Result<(Vec<String>, Option<String>), ()> {
         let is_local_ok = self.allow_local_unauthenticated(req);
-        let has_static_bearer = self.has_expected_bearer_header(req)
-            || (allow_browser_query_token && self.has_expected_query_token(req));
+        if allow_browser_session
+            && header_value(req, "authorization").is_none()
+            && let Some(roles) = self.browser_roles(req)
+        {
+            return Ok((roles, None));
+        }
+        let has_static_bearer = self.has_expected_bearer_header(req);
         let local_bypass_jwt_sub = if self.config.http_rate_limit_enabled
             && is_local_ok
             && self.config.http_jwt_enabled
@@ -19496,70 +19636,10 @@ fn parse_tailscale_ip_stdout(stdout: &[u8]) -> Option<String> {
         .find_map(|line| line.parse::<Ipv4Addr>().ok().map(|ip| ip.to_string()))
 }
 
-/// Build a web UI URL with the given host, port, and optional auth token.
-///
-/// When `token` is `Some`, the token is percent-encoded and appended as
-/// `?token=…` so the URL works in a browser without extra auth headers.
-pub(crate) fn build_web_ui_url(host: &str, port: u16, token: Option<&str>) -> String {
-    let base = format!("http://{}:{port}/mail", connect_authority_host(host));
-    match token {
-        Some(t) => format!("{base}?token={}", percent_encode_query_component(t)),
-        None => base,
-    }
-}
-
-fn percent_encode_query_component(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(value.len());
-    for b in value.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            out.push('%');
-            out.push(char::from(HEX[(b >> 4) as usize]));
-            out.push(char::from(HEX[(b & 0x0F) as usize]));
-        }
-    }
-    out
-}
-
-fn percent_decode_query_component(value: &str) -> Option<String> {
-    const fn hex_val(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(10 + (b - b'a')),
-            b'A'..=b'F' => Some(10 + (b - b'A')),
-            _ => None,
-        }
-    }
-
-    let mut decoded = Vec::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' => {
-                if i + 2 >= bytes.len() {
-                    return None;
-                }
-                let hi = hex_val(bytes[i + 1])?;
-                let lo = hex_val(bytes[i + 2])?;
-                decoded.push((hi << 4) | lo);
-                i += 3;
-            }
-            b'+' => {
-                decoded.push(b' ');
-                i += 1;
-            }
-            b => {
-                decoded.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(decoded).ok()
+/// Browser links contain no bearer credential. Authentication uses a private
+/// browser session established through the sign-in form.
+pub(crate) fn build_web_ui_url(host: &str, port: u16) -> String {
+    format!("http://{}:{port}/mail", connect_authority_host(host))
 }
 
 fn detect_transport_mode(path: &str) -> &'static str {
@@ -19772,10 +19852,11 @@ fn apply_cors_headers(
 /// Headers are only added when absent so a specific route can still override
 /// them (none currently do).
 fn apply_security_headers(resp: &mut Http1Response) {
-    const SECURITY_HEADERS: [(&str, &str); 3] = [
+    const SECURITY_HEADERS: [(&str, &str); 4] = [
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
         ("x-frame-options", "DENY"),
+        ("cache-control", "no-store"),
     ];
     for (name, value) in SECURITY_HEADERS {
         let already_present = resp
@@ -26567,6 +26648,85 @@ first body
             claims[field] = value;
             assert!(!check(&claims), "invalid {field}");
         }
+    }
+
+    #[test]
+    fn security_browser_cookie_is_scoped_revocable_and_not_mcp_auth() {
+        let token = "a".repeat(32);
+        let state = build_state(mcp_agent_mail_core::Config {
+            http_bearer_token: Some(token.clone()),
+            ..mcp_agent_mail_core::Config::default()
+        });
+        let local_peer = Some("127.0.0.1:12345".parse().unwrap());
+        let authorization = format!("Bearer {token}");
+        let login = make_request_with_peer_addr(
+            Http1Method::Post,
+            "/mail/auth/session",
+            &[
+                ("host", "localhost:8765"),
+                ("origin", "http://localhost:8765"),
+                ("content-type", "application/json"),
+                ("authorization", &authorization),
+            ],
+            local_peer,
+        );
+        let response = block_on(state.handle_inner(login));
+        assert_eq!(response.status, 200);
+        let cookie = response_header(&response, "set-cookie").unwrap();
+        assert!(cookie.contains("HttpOnly; SameSite=Strict"));
+        assert!(cookie.contains("Path=/mail"));
+        assert!(!cookie.contains(&token));
+        let cookie = cookie.split(';').next().unwrap().to_string();
+        let inbox = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox",
+            &[("cookie", &cookie)],
+        );
+        assert!(block_on(state.check_bearer_auth(&inbox)).is_none());
+        let mcp = make_request(Http1Method::Post, "/mcp/", &[("cookie", &cookie)]);
+        assert_eq!(block_on(state.check_bearer_auth(&mcp)).unwrap().status, 401);
+        let invalid_header = make_request(
+            Http1Method::Get,
+            "/mail/api/unified-inbox",
+            &[("cookie", &cookie), ("authorization", "Bearer wrong")],
+        );
+        assert_eq!(
+            block_on(state.check_bearer_auth(&invalid_header))
+                .unwrap()
+                .status,
+            401
+        );
+        let query = make_request(
+            Http1Method::Get,
+            &format!("/mail/api/unified-inbox?token={token}"),
+            &[],
+        );
+        assert_eq!(
+            block_on(state.check_bearer_auth(&query)).unwrap().status,
+            401
+        );
+        let logout = make_request_with_peer_addr(
+            Http1Method::Post,
+            "/mail/auth/logout",
+            &[
+                ("host", "localhost:8765"),
+                ("origin", "http://localhost:8765"),
+                ("content-type", "application/json"),
+                ("cookie", &cookie),
+            ],
+            local_peer,
+        );
+        let response = block_on(state.handle_inner(logout));
+        assert_eq!(response.status, 200);
+        assert!(
+            response_header(&response, "set-cookie")
+                .unwrap()
+                .contains("Max-Age=0")
+        );
+        assert_eq!(
+            block_on(state.check_bearer_auth(&inbox)).unwrap().status,
+            401
+        );
     }
 
     fn response_header<'a>(resp: &'a Http1Response, name: &str) -> Option<&'a str> {
