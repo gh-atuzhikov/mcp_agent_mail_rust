@@ -15996,12 +15996,9 @@ fn reset_atc_build_slot_observation_cache_for_test() {
 
 /// Drive an ATC ledger operation from the synchronous observation recorders.
 ///
-/// The recorders run in tool-handler post-processing, which a
-/// `fastmcp_core::block_on` bridge is already polling on this thread, and a
-/// nested `block_on` panics ("nested fastmcp_core::runtime::block_on is not
-/// supported"): with ATC live writes enabled every `send_message` failed with an
-/// internal error (br-3es3d). Build and drive the future on a scoped worker
-/// thread instead, as `dispatch` does for the same constraint. Retain the
+/// Tool-handler post-processing may already run inside a synchronous polling
+/// bridge. Nesting another bridge on that thread panics (br-3es3d). Build and
+/// poll the future on a scoped worker thread instead. Retain the
 /// actual caller context, including its runtime, cancellation, budget and
 /// capability restrictions, when polling on that scoped worker.
 fn atc_ledger_block_on<T, F>(cx: &Cx, make_future: impl FnOnce(Cx) -> F + Send) -> T

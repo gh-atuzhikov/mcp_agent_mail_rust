@@ -733,6 +733,10 @@ files cannot expand this list or disable the messaging security defaults.
 Filesystem roots are not accepted; projects and attachment sources must remain
 within an approved canonical directory.
 
+`HTTP_*` settings and `APP_ENVIRONMENT` also require process or operator-global
+configuration. Project-local `.env` files cannot select HTTP credentials, JWT
+authorities, roles or browser trust.
+
 Available since v0.3.39 (see [CHANGELOG.md](CHANGELOG.md)).
 This fork enables `MESSAGING_SESSION_IDENTITY=true` and
 `MESSAGING_FAIL_CLOSED_SEND_PROFILE=true` by default. An MCP session acts as
