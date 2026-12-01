@@ -20695,7 +20695,8 @@ mod tests {
             // Allow the normal tool's read-only receipt observation, but hold
             // the real writer slot so its delivery transaction cannot commit.
             lock_conn.execute_sync("BEGIN IMMEDIATE", &[]).unwrap();
-            let baseline_writers = mcp_agent_mail_db::write_barrier::active_writer_count();
+            let (prepared_tx, prepared_rx) = std::sync::mpsc::channel();
+            let (start_tx, start_rx) = std::sync::mpsc::channel();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let dispatch = std::thread::spawn(move || {
                 let runtime = RuntimeBuilder::multi_thread()
@@ -20708,6 +20709,14 @@ mod tests {
                         tui_compose::OVERSEER_AGENT_NAME,
                     )
                     .expect("owned operator actor");
+                    // The proof lookup owns a separate temporary write-pool
+                    // lease. Finish it before observing the delivery's lease.
+                    prepared_tx
+                        .send(())
+                        .expect("report prepared operator proof");
+                    start_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("start the admitted delivery test");
                     mcp_agent_mail_tools::messaging::send_message(
                         &ctx,
                         slug,
@@ -20733,6 +20742,11 @@ mod tests {
                 done_tx.send(()).unwrap();
                 result
             });
+            prepared_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("operator proof lookup must complete before the transaction test");
+            let baseline_writers = mcp_agent_mail_db::write_barrier::active_writer_count();
+            start_tx.send(()).expect("begin actual delivery");
             let wait_deadline = Instant::now() + Duration::from_secs(2);
             while mcp_agent_mail_db::write_barrier::active_writer_count() <= baseline_writers {
                 assert!(
@@ -20776,7 +20790,9 @@ mod tests {
                 "admitted delivery did not finish while promotion was excluded: {completed:?}"
             );
             let receipt: serde_json::Value = serde_json::from_str(&response).unwrap();
-            assert_eq!(receipt["deliveries"].as_array().unwrap().len(), 1);
+            assert_eq!(receipt["target_outcomes"].as_array().unwrap().len(), 1);
+            assert!(receipt["message_id"].as_i64().unwrap() > 0);
+            assert_eq!(receipt["verified_sender"], true);
             let rows = lock_conn
                 .query_sync("SELECT COUNT(*) AS n FROM messages", &[])
                 .unwrap();
@@ -25681,7 +25697,7 @@ first body
         with_health_serving_env(&config, || {
             let pool = create_pool(&DbPoolConfig::from_env())
                 .expect("one-connection serving/readiness pool");
-            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+            let (runtime, cx) = owned_test_context(Budget::INFINITE);
 
             for tui in [false, true] {
                 let held = block_on(pool.acquire(&cx))
@@ -25689,7 +25705,7 @@ first body
                     .expect("hold the actual readiness pool's sole connection");
                 held.query_sync("SELECT 1 FROM projects LIMIT 0", &[])
                     .expect("native schema remains usable");
-                let scope = StartupWorkerScope::default();
+                let scope = StartupWorkerScope::with_runtime(&runtime);
                 let state = tui_bridge::TuiSharedState::new(&config);
                 if tui {
                     spawn_tui_readiness_warmup(&config, &state, &scope.workers);
@@ -25763,7 +25779,7 @@ first body
                 assert!(lock_mutex(&workers.state).workers.is_empty());
                 assert_eq!(state.db_warmup_state(), tui_bridge::DbWarmupState::Pending);
 
-                let retry = StartupWorkerScope::default();
+                let retry = StartupWorkerScope::with_runtime(&runtime);
                 let retry_state = tui_bridge::TuiSharedState::new(&config);
                 spawn_tui_readiness_warmup(&config, &retry_state, &retry.workers);
                 let ready = retry_state.wait_for_db_ready(Duration::from_secs(20));
@@ -25800,7 +25816,7 @@ first body
         ).expect("seed retained mail in two projects");
         drop(conn);
         let pool = create_pool(&DbPoolConfig::from_env()).expect("actual serving pool");
-        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
+        let (runtime, cx) = owned_test_context(Budget::INFINITE);
         drop(
             block_on(pool.acquire(&cx))
                 .into_result()
@@ -25810,7 +25826,7 @@ first body
             &config.storage_root.join("search_index"),
         )
         .expect("real Tantivy index");
-        let delayed = StartupWorkerScope::default();
+        let delayed = StartupWorkerScope::with_runtime(&runtime);
         spawn_startup_search_backfill_after(&config, &delayed.workers, Duration::from_secs(8));
         assert!(STARTUP_SEARCH_MAINTENANCE_RUNNING.load(Ordering::Acquire));
         let started = Instant::now();
@@ -25828,7 +25844,7 @@ first body
             "cancelled delay must not publish documents"
         );
 
-        let retry = StartupWorkerScope::default();
+        let retry = StartupWorkerScope::with_runtime(&runtime);
         spawn_startup_search_backfill_after(&config, &retry.workers, Duration::ZERO);
         let wait_for_verified = || {
             let deadline = Instant::now() + Duration::from_secs(30);
