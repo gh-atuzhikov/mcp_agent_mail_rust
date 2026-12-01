@@ -101,6 +101,42 @@ CLI daemon cases provide that separate authorization path; the latter remain
 pending. No pool limit, body-decoding failure, receipt or negative-context
 assertion is removed.
 
+The original `ebaea3e7` macOS run subsequently completed with 22,000 tests run:
+20,639 passed (eight slow, three flaky), 1,360 failed, one timed out and
+54 were skipped. This is a completed failing run. Grouping its actual failures
+identified `/var` versus `/private/var` temporary-directory aliases rejected by
+the unchanged private-ancestry checks, intentional temporary projects lacking
+their isolated fixture opt-in, and independent authentication, runtime and
+recovery defects. macOS CI now resolves its existing temporary directory before
+any fixture runs; explicit malicious-symlink tests and production rejection
+remain unchanged. Temporary-project opt-in is confined to harnesses with their
+own database, archive and approved root; explicit denial overrides still win.
+
+Further production corrections preserve exact owned receipt triggers across
+the legacy v15 message-table rebuild, verify actual generation artifact spelling
+on case-insensitive filesystems, retain relative export entries through parent
+aliases and stage the TOML creation heredoc privately on Apple Bash. Targeted
+checks on the local Mac exercised the actual artifact-finder source, the
+verbatim Bash 3.2 writer over eight umask/mode combinations, and real Git
+admission fixtures. These do not replace the pinned-toolchain workspace run.
+The subsequent `115b4c4a` Linux run passed production, portable and all-target
+compilation but failed strict clippy on one documentation paragraph; its blank
+paragraph separator is corrected without a lint allowance. Later changes still
+require native compilation, strict linting and execution.
+
+The fixture corrections retain precise rejection evidence: malformed tool
+arguments require typed root-validation errors, real registration precedes
+owned build-slot mutations, empty search scope returns no rows, and product
+membership still intersects an explicit project. Current-schema NOT NULL
+timestamps have an actual query-order equivalence witness. Historical corrupt
+receipt/contact rows are staged only in private test databases, with the exact
+live trigger restored and new invalid writes rejected before privacy readers
+run. A damaged upgraded mailbox is no longer mislabeled as a successful legacy
+write: its DB-first receipt commit must report publication failure and leave
+the recovery revision unsealed. No recovery error is suppressed. Cookie-era
+navigation and deny-by-default CORS assertions replace obsolete token-carrier
+and wildcard expectations; no browser engine execution is claimed.
+
 Legacy optional console/TUI, archive and API-parity shell adapters still contain
 startup fixtures that the hardened server rejects. Their non-strict adapter
 results or missing terminal-tool skips cannot qualify those live surfaces.
