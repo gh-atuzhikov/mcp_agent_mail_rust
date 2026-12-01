@@ -590,9 +590,13 @@ fn send_to_product_peer_name_is_refused_instead_of_misdelivered() {
             );
 
             // A name that no linked project knows keeps the auto-register behavior.
-            send("CobaltRobin")
+            let error = send("CobaltRobin")
                 .await
                 .expect_err("an unknown name is registered without granting contact approval");
+            assert_eq!(
+                mcp_agent_mail_tools::tool_util::tool_error_code(&error),
+                Some("CONTACT_REQUIRED")
+            );
             assert_eq!(delivery_counts(&cx).await, before, "no unapproved delivery");
             let agents_a: Value = serde_json::from_str(
                 &list_agents(&ctx, project_a.clone(), None, None)

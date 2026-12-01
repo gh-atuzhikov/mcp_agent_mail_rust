@@ -900,7 +900,7 @@ fn reply_message_default_profile_redacts_receipt_and_persists_full_payload() {
             None, // idempotency_key
         )
         .await
-        .expect("send without profile");
+        .expect("send under the secure default profile");
         let send_json: Value = serde_json::from_str(&send_response).expect("send_message JSON");
         let message_id = send_json
             .get("message_id")
@@ -925,7 +925,7 @@ fn reply_message_default_profile_redacts_receipt_and_persists_full_payload() {
             None, // idempotency_key
         )
         .await
-        .expect("reply without profile");
+        .expect("reply under the secure default profile");
         let reply_json: Value = serde_json::from_str(&reply_response).expect("reply_message JSON");
         assert_eq!(reply_json["receipt_mode"], "redacted");
         for forbidden in ["body_md", "deliveries", "subject", "attachments"] {

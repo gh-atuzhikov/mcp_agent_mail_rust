@@ -13167,10 +13167,6 @@ mod resource_shape_tests {
                     "resources-missing-workspace-{}",
                     unique_suffix()
                 ));
-                // Model disappearance after an approved producer created the
-                // workspace; retain it beside the original path for inspection.
-                std::fs::rename(&project_key, format!("{project_key}-unavailable"))
-                    .expect("make this private workspace unavailable without deleting it");
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "AmberRiver").await;
@@ -13204,24 +13200,30 @@ mod resource_shape_tests {
                     &[mcp_agent_mail_db::sqlmodel::Value::BigInt(agent_id)],
                 )
                 .expect("backdate agent activity");
+                drop(conn);
+
+                // Admission now refuses a vanished project before inspecting
+                // workspace staleness. Keep the no-release/no-write witness;
+                // low-level unknown-history tests cover stale classification.
+                std::fs::rename(&project_key, format!("{project_key}-unavailable"))
+                    .expect("make this private workspace unavailable without deleting it");
+                let config = Config::get();
+                let epoch_before =
+                    mcp_agent_mail_storage::archive_epoch_read_stamp(&config.storage_root)
+                        .expect("archive epoch witness");
 
                 let ctx = McpContext::new(cx.clone(), 1);
-                let payload = file_reservations(&ctx, project.slug.clone())
+                let error = file_reservations(&ctx, project.slug.clone())
                     .await
-                    .expect("file reservations");
-                let reservations = parse_json(&payload);
-                let entries = reservations.as_array().expect("reservations array");
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0]["id"].as_i64(), Some(reservation_id));
-                assert_eq!(entries[0]["stale"], false);
-                assert!(
-                    entries[0]["stale_reasons"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|value| value.as_str())
-                        .any(|reason| reason == "workspace_unavailable"),
-                    "stale reasons should explain why stale cleanup was skipped"
+                    .expect_err("missing project authority is refused before inspection");
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("PROJECT_ACCESS_DENIED")
+                );
+                assert_eq!(
+                    mcp_agent_mail_storage::archive_epoch_read_stamp(&config.storage_root).unwrap(),
+                    epoch_before,
+                    "denied resource read cannot publish archive writes"
                 );
 
                 let rows =

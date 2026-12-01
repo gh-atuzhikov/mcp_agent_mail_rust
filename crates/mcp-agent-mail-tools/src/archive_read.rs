@@ -2875,6 +2875,46 @@ mod tests {
         assert_archive_inbox_preserves_databases(Some(b"damaged live SQLite fixture"));
     }
 
+    fn admit_archive_inbox_project(storage_root: &Path, directory: &Path) -> PathBuf {
+        let project = directory.join("workspace");
+        fs::create_dir(&project).expect("private approved archive workspace");
+        let project = project.canonicalize().expect("canonical workspace");
+        fs::write(
+            storage_root.join("projects/single-flight-project/project.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "slug": "single-flight-project", "human_key": project, "created_at": 0,
+            }))
+            .unwrap(),
+        )
+        .expect("relocate this tool fixture before reconstruction/checkpoint");
+        project
+    }
+
+    async fn archive_inbox_actor(cx: &Cx) -> fastmcp::prelude::McpContext {
+        let pool = crate::tool_util::get_read_db_pool(cx)
+            .await
+            .expect("archive read pool");
+        let project =
+            mcp_agent_mail_db::queries::get_project_by_slug(cx, &pool, "single-flight-project")
+                .await
+                .into_result()
+                .expect("actual snapshot project");
+        let agent =
+            mcp_agent_mail_db::queries::get_agent_fresh(cx, &pool, project.id.unwrap(), "Alice")
+                .await
+                .into_result()
+                .expect("actual reconstructed actor");
+        let ctx = fastmcp::prelude::McpContext::with_state(
+            cx.clone(),
+            1,
+            fastmcp_core::SessionState::new(),
+        );
+        // R1 historical-recovery fixture, not credential issuance. Authenticated
+        // HTTP/stdio registration tests cover the real client proof boundary.
+        crate::session_identity::bind(&ctx, &agent);
+        ctx
+    }
+
     fn assert_archive_inbox_preserves_databases(live_bytes: Option<&[u8]>) {
         let _guard = TEST_LOCK
             .lock()
@@ -2888,6 +2928,7 @@ mod tests {
         }
         let live_family_before = snapshot_family(&sqlite_path);
         write_archive_fixture(&storage_root);
+        let project = admit_archive_inbox_project(&storage_root, directory.path());
         fs::write(
             storage_root.join(
                 "projects/single-flight-project/messages/2026/07/2026-07-19T00-00-00Z__hello__1.md",
@@ -2901,6 +2942,8 @@ mod tests {
             &[
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root.to_str().expect("storage path")),
+                ("PROJECT_ALLOWED_ROOTS", project.to_str().unwrap()),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
                 ("NOTIFICATIONS_ENABLED", "1"),
                 ("NOTIFICATIONS_DEBOUNCE_MS", "0"),
                 (
@@ -2926,12 +2969,13 @@ mod tests {
                 let snapshot = acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
                     .expect("acquire snapshot")
                     .expect("missing live database requires an archive snapshot");
-                let family_before = snapshot_family(snapshot.path());
                 let runtime = RuntimeBuilder::current_thread()
                     .build()
                     .expect("build runtime");
                 runtime.block_on(async {
-                    let ctx = fastmcp::prelude::McpContext::new(cx.clone(), 1);
+                    let cx = Cx::current().expect("archive fixture runtime context");
+                    let ctx = archive_inbox_actor(&cx).await;
+                    let family_before = snapshot_family(snapshot.path());
                     for (mark_read, limit, unread_only) in [
                         (Some(false), Some(10), Some(true)),
                         (None, Some(10), Some(true)),
@@ -2942,7 +2986,7 @@ mod tests {
                     ] {
                         let response = crate::fetch_inbox(
                             &ctx,
-                            "/single-flight-project".to_string(),
+                            "single-flight-project".to_string(),
                             "Alice".to_string(),
                             None,
                             None,
@@ -3006,7 +3050,7 @@ mod tests {
     ) -> Vec<serde_json::Value> {
         let response = crate::fetch_inbox(
             ctx,
-            "/single-flight-project".to_string(),
+            "single-flight-project".to_string(),
             "Alice".to_string(),
             None,
             None,
@@ -3037,6 +3081,7 @@ mod tests {
         let sqlite_path = directory.path().join("missing-live.sqlite3");
         let retained_path = directory.path().join("retained-source.sqlite3");
         write_archive_fixture_files(&storage_root);
+        let project = admit_archive_inbox_project(&storage_root, directory.path());
         fs::write(
             storage_root.join(
                 "projects/single-flight-project/messages/2026/07/2026-07-19T00-00-00Z__hello__1.md",
@@ -3068,14 +3113,16 @@ mod tests {
             &[
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root.to_str().expect("storage path")),
+                ("PROJECT_ALLOWED_ROOTS", project.to_str().unwrap()),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
                 ("MCP_AGENT_MAIL_READ_SNAPSHOT_EXACT_AUDIT_MS", "30000"),
             ],
             || {
                 mcp_agent_mail_core::Config::reset_cached();
                 let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
                 runtime.block_on(async {
-                    let cx = Cx::for_testing();
-                    let ctx = fastmcp::prelude::McpContext::new(cx.clone(), 1);
+                    let cx = Cx::current().expect("archive fixture runtime context");
+                    let ctx = archive_inbox_actor(&cx).await;
                     let initial = fetch_checkpoint_fixture_unread(&ctx).await;
                     assert_eq!(initial.len(), 1);
                     let first = acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)

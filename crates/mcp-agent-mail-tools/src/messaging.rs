@@ -9205,7 +9205,7 @@ mod tests {
                         )
                         .await
                         .expect_err("old session proof must not authorize a replacement");
-                        assert!(called.get(), "{mode} must pass tool preflight");
+                        assert!(called.get(), "{mode} must pass tool preflight: {error:?}");
                         assert_eq!(
                             crate::tool_util::tool_error_code(&error),
                             Some("SESSION_IDENTITY_MISMATCH"),
@@ -9501,7 +9501,7 @@ mod tests {
                     let source = ensure_project_row(&cx, &pool, &mailbox.project_key("admission-source")).await;
                     let target = ensure_project_row(&cx, &pool, &mailbox.project_key("admission-target")).await;
                     let sender = register_actor(&ctx, &source, "BlueLake").await;
-                    let recipient = register_agent_row(&cx, &pool, target.id.unwrap(), "RedFox").await;
+                    let recipient = register_actor(&ctx, &target, "RedFox").await;
                     queries::request_contact(
                         &cx, &pool, source.id.unwrap(), sender.id.unwrap(),
                         target.id.unwrap(), recipient.id.unwrap(), "approved route", 3600,
@@ -9565,7 +9565,7 @@ mod tests {
                             send((mode == "keyed_send").then(|| "send-after-revocation".to_string())).await
                         };
                         let error = outcome.expect_err("committed revocation must prevent new mail");
-                        assert!(called.get(), "{mode} must reach the real DB admission after passing preflight");
+                        assert!(called.get(), "{mode} must reach the real DB admission after passing preflight: {error:?}");
                         assert_eq!(crate::tool_util::tool_error_code(&error), Some("CONTACT_BLOCKED"), "{mode}: {error:?}");
                         assert_eq!(error.data.as_ref().unwrap()["error"]["data"]["phase"], "message_admission");
                         let conn = pool.acquire(&cx).await.into_result().expect("verify refusal state");
