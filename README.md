@@ -291,7 +291,13 @@ The stress tests live in `crates/mcp-agent-mail-storage/tests/stress_pipeline.rs
 
 ## Installation
 
-### One-Liner (recommended)
+Fork policy: use only the reviewed source installer with
+`--from-source --version <reviewed-tag> --source-revision <full-40-character-commit>`.
+Downloaded binaries, upstream update channels and the PowerShell installer are
+disabled for this fork. The upstream examples retained below are historical;
+follow the [fork release trust policy](SECURITY.md#release-trust-model).
+
+### Upstream One-Liner (historical)
 
 ```bash
 curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.sh?$(date +%s)" | bash
@@ -312,7 +318,7 @@ A successful source install prints the path of a mode-private `source-receipt` r
 
 Source builds also require working Python 3 or Perl with `JSON::PP` to verify dependency metadata. Every local path dependency must resolve inside the tagged checkout; an external path or symlink escape is refused before compilation. Registry and Git dependencies remain governed by Cargo.lock.
 
-### Windows One-Liner (PowerShell)
+### Upstream Windows One-Liner (historical)
 
 ```powershell
 iwr -useb "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.ps1?$(Get-Random)" | iex
@@ -700,6 +706,25 @@ This controls CLI token selection; it does not establish MCP session ownership
 or isolate hostile processes sharing the same OS account. Server-side verified
 send enforcement remains `MESSAGING_FAIL_CLOSED_SEND_PROFILE=true`.
 
+#### Fork security migration
+
+This fork is for a private operator-controlled instance, not multi-tenancy.
+HTTP requires a bearer credential of at least 32 bytes or JWT authentication
+with configured issuer/audience and bounded `iat`/`exp` claims. Localhost bypass
+and disabled RBAC are rejected. Open `/mail` without a query credential and use
+its sign-in form; the resulting private cookie cannot authenticate MCP calls.
+Remote browser sign-in requires a trusted loopback TLS proxy and an explicitly
+allowed HTTPS origin. Plain HTTP loopback cookies trust other local listeners
+because browser cookies have no port boundary.
+
+Use only reviewed pinned source builds; fork binary installation and self-update
+are disabled. The upstream installation examples elsewhere are historical upstream
+instructions, not the fork deployment policy. Before adopting the fork, follow
+[SECURITY.md](SECURITY.md#http-and-browser-migration) and review the
+[pending security evidence](docs/VERIFICATION_COVERAGE_LEDGER.md#fork-security-migration),
+including the runtime dependency-family migration. Implementation is not a
+completed native qualification.
+
 #### Session-bound agent identity
 
 Set `PROJECT_ALLOWED_ROOTS` to a comma-separated list of existing absolute
@@ -724,7 +749,7 @@ transcript:
   memory, so a restart ends them. On 404, initialize again without the old session
   header, then establish the identities the new session will act as. Failed
   initialization never creates a session or evicts a live one. Requests without
-  a session header retain the default stateless behavior. Bearer/JWT authorization
+  a session header inherit no agent identity. Bearer/JWT authorization
   is still checked on every request:
   this is identity context inside an authorized connection, not authentication.
 - **Binding.** `create_agent_identity` (use `return_registration_token: false`
@@ -743,16 +768,17 @@ transcript:
   rotating the token) as any other
   agent: those calls fail with `SESSION_IDENTITY_MISMATCH` (a send or reply that
   carries the other agent's own `sender_token` is still accepted). A session
-  holding no identity in the project keeps the trusted-local behavior.
+  holding no identity in the project must establish ownership or present an
+  accepted agent credential; naming an agent grants no authority.
 - **Database outages.** ACKs and reservation releases can be queued durably
   after the acting identity is authorized. If an outage prevents that check
   and the session holds a potentially relevant binding, the call returns the
   database error without queuing an intent, even for its own supplied name.
   Retry after database access recovers. Already authorized intents remain
   replayable when another session triggers recovery.
-- **Lifecycle.** `retire_agent` / `deregister_agent` drop the identity from the
-  calling session; lifecycle authorization itself is unchanged (registration
-  token, or a bound tmux pane over stdio).
+- Lifecycle operations require ownership proof. `retire_agent` /
+  `deregister_agent` drop the identity from the calling session; a tmux pane
+  name or transport header alone is not ownership proof.
 
 This does not authenticate the model, provider or OS process, and it cannot
 isolate hostile clients that share one bearer credential and can read each
@@ -1593,7 +1619,7 @@ All configuration via environment variables. The server reads them at startup vi
 | `HTTP_HOST` | `127.0.0.1` | Bind address |
 | `HTTP_PORT` | `8765` | Bind port |
 | `HTTP_PATH` | `/mcp/` | MCP base path |
-| `HTTP_BEARER_TOKEN` | (unset unless configured, including via `.env`) | HTTP bearer credential; with JWT auth also disabled, an unset token leaves HTTP authentication off for trusted-local operation |
+| `HTTP_BEARER_TOKEN` | (unset) | At least 32 bytes; process or operator-global configuration only. HTTP startup requires this credential or configured JWT authentication. |
 | `HTTP_BEARER_TOKEN_FILE` | (unset) | Absolute path to a literal bearer-token file; process/user-global configuration only. Takes precedence over the inline token and blocks startup if the selected file cannot be read safely. Managed services use a private `service-token` file. |
 | `HTTP_ALLOWED_HOSTS` | (none) | Comma-separated extra `Host:` header values the HTTP listener accepts, in addition to the bind host, its loopback variant, and `localhost`. Set this (or pass repeatable `serve-http --allowed-host <HOST>`) to reach the `/mail` web UI via a hostname or reverse proxy instead of getting an HTTP 421. Empty by default (loopback-only). |
 | `DATABASE_URL` | `<STORAGE_ROOT>/storage.sqlite3` | SQLite connection URL. Unset, the database lives inside `STORAGE_ROOT`; an explicit relative path is resolved against the working directory |

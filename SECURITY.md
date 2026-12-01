@@ -27,17 +27,30 @@ reasonable window to ship a fix before public disclosure.
 
 ## Supported versions
 
-Only the latest released version on `main` is supported. Fixes ship forward in a
-new release rather than being backported.
+Upstream supports its latest released version on `main`. This fork is an
+evaluation security stack requiring a reviewed pinned source revision and native
+qualification before adoption; upstream releases do not include these changes.
 
 ## Threat model (read this first)
 
-The **default and documented deployment model is a single-user or tightly
-trusted local operator**: the HTTP server binds to loopback (`127.0.0.1`) and
-coordinates the operator's own agents on the same machine. Identity and project
-scoping are **advisory by design** in that model — a self-asserted `agent_name`
-and a client-chosen `project_key` are conveniences for cooperating local agents,
-not a tenancy boundary between mutually untrusted parties.
+This fork targets a private instance controlled by one operator, coordinating
+that operator's agents. It does not provide multi-tenancy or isolation from a
+hostile process sharing the OS account. Keep the mailbox, configuration and
+approved project directories on a private filesystem.
+
+Set `PROJECT_ALLOWED_ROOTS` to existing absolute project directories in the
+process environment or operator configuration. An empty list grants no project
+authority; filesystem roots are rejected. Project-local `.env` files cannot
+expand these roots, change HTTP authority or disable messaging security defaults.
+Session identity and fail-closed sending are enabled by default. Authenticate
+each HTTP request, initialize the MCP session, retain `Mcp-Session-Id`, and
+establish the agent identities that session may use. A name alone grants no
+ownership of an existing agent.
+
+Canonical path checks constrain projects and attachment sources, but they do
+not eliminate races with a process that can replace directories or symlinks
+between validation and use. Private, operator-controlled filesystem ancestry
+remains part of the security contract.
 
 The full, living threat model — assets, adversaries, attack surfaces, and
 mitigations — lives in [`docs/SPEC-threat-model.md`](docs/SPEC-threat-model.md).
@@ -63,12 +76,27 @@ mitigations — lives in [`docs/SPEC-threat-model.md`](docs/SPEC-threat-model.md
   `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`) ride on every
   response.
 - Bearer-token comparison is constant-time.
-- `cargo audit` + `cargo deny` run weekly in CI
-  ([`.github/workflows/supply-chain-audit.yml`](.github/workflows/supply-chain-audit.yml)),
-  and release verification in the installers is mandatory by default
-  (bypassable only with an explicit `--no-verify`).
+- Dependency policy lives in
+  [`.github/workflows/supply-chain-audit.yml`](.github/workflows/supply-chain-audit.yml).
+  Workflow source and dependency updates require native validation and required
+  status checks before they can support a release claim. See the
+  [security evidence ledger](docs/VERIFICATION_COVERAGE_LEDGER.md#fork-security-migration).
 
 ## Release trust model
+
+This fork permits installation only from a reviewed, full 40-character source
+commit using the source installer with
+`--from-source --version <reviewed-tag> --source-revision <full-commit>`.
+The reviewed commit must contain the same source-build policy. Retain its locked
+dependency graph and build receipts; review and qualify a new revision before
+upgrading. Fork self-update and downloaded-release installation are disabled,
+including the PowerShell installer. Do not use upstream install commands or
+replace these binaries with upstream releases: upstream signatures authenticate
+upstream code, not this fork's security changes. An internal release/signing
+authority has not been established.
+
+The following describes inherited upstream release verification, not permission
+to install those binaries into the hardened fork deployment:
 
 - **Releases v0.3.31 and later** are built and published by the maintainer's
   own release infrastructure, not GitHub Actions. Each release ships a
@@ -79,7 +107,7 @@ mitigations — lives in [`docs/SPEC-threat-model.md`](docs/SPEC-threat-model.md
   bytes, then verify each archive's SHA-256 against the authenticated
   manifest, before extraction. A missing `minisign` binary, manifest,
   signature, or checksum entry aborts the install.
-- **`am self-update` enforces the same model** with a built-in pure-Rust
+- Upstream `am self-update` enforces the same model with a built-in pure-Rust
   minisign verifier (no `minisign` executable needed): it downloads
   `SHA256SUMS` and `SHA256SUMS.minisig`, verifies the signature over the exact
   manifest bytes against the release keys embedded in the binary, and only
@@ -101,22 +129,57 @@ mitigations — lives in [`docs/SPEC-threat-model.md`](docs/SPEC-threat-model.md
   maintainer controls", the same model used across the maintainer's other
   released tools. Verification remains fail-closed in both models.
 
-## Hardening for deployments beyond loopback
+## HTTP and browser migration
 
-The frictionless local defaults (no token, permissive dev-mode CORS, rate
-limiting off) are deliberate for the trusted-local case. **Before exposing the
-server beyond loopback or sharing one instance among less-trusted agents**, you
-should:
+HTTP startup requires a bearer token of at least 32 bytes, supplied through
+`HTTP_BEARER_TOKEN` or a private `HTTP_BEARER_TOKEN_FILE`, or configured JWT
+authentication. JWT mode requires issuer and audience configuration; tokens
+must contain matching `iss` and `aud`, current or past `iat`, and future `exp`
+with `exp > iat` and a lifetime no longer than one hour. Shared JWT secrets must
+also contain at least 32 bytes. Expired, future-issued and incomplete tokens are
+rejected. The localhost bypass flag and disabled RBAC are rejected at startup.
+Untrusted browser Origins are rejected across routes; CORS requires explicit
+origins and cannot use `*`. Configure rate limiting for the expected workload.
 
-- Set `HTTP_BEARER_TOKEN`, use a private file through `HTTP_BEARER_TOKEN_FILE`,
-  or enable JWT — auth is off by default. The server
-  logs a loud warning when bound to a non-loopback host with no auth configured.
-- Set `APP_ENVIRONMENT=production` to disable development-mode CORS reflection.
-- Enable rate limiting (`HTTP_RATE_LIMIT_ENABLED=true`).
-- Front the deployment with a vetted reverse proxy terminating TLS and, ideally,
-  enforcing auth/rate limits and a strict `Content-Security-Policy`.
-- Treat the SQLite DB, Git archive, and env files as plaintext at rest —
-  confidentiality relies on OS account and filesystem permissions.
+Open `/mail` or `/mail/login` without credentials in the URL and enter the bearer
+credential in the sign-in form. `POST /mail/auth/session` requires Authorization,
+JSON and a trusted Origin; `POST /mail/auth/logout` revokes the presented session.
+The resulting cookie is HttpOnly, SameSite=Strict and scoped to `/mail`. Sessions
+expire after 30 minutes idle, eight hours absolute, or the authenticating JWT's
+expiry, whichever occurs first. Logout, process restart and a changed configured
+authentication authority invalidate sessions. Cookie credentials never authorize
+MCP calls or override an explicitly invalid Authorization header. `/mail` reads
+require a configured reader or writer role; mutations require a writer role.
+The `/web-dashboard` namespace remains deferred.
+
+Rotate credentials previously exposed in query strings and remove those URLs
+from bookmarks, browser history and proxy logs. Generated links no longer carry
+secrets, and `?token=` does not authenticate. JWT signing-key removal at the
+issuer does not immediately revoke an already minted browser session; its JWT
+expiry bounds continued access. Restart the instance to revoke all sessions.
+
+Browser sign-in requires a real loopback peer and loopback Host without forwarded
+metadata, or a loopback TLS proxy with an explicitly allowed exact public HTTPS
+origin and `X-Forwarded-Proto: https`. The proxy must overwrite forwarded metadata
+and prevent direct access to its backend. Remote plaintext sign-in is refused.
+Set `APP_ENVIRONMENT=production` for deployments behind TLS. Remote JWKS requires
+HTTPS; the development HTTP exception is limited to loopback JWKS endpoints.
+
+Plain HTTP loopback browser sessions trust other local listeners: cookies are
+not scoped by port, so another process serving the same hostname and `/mail`
+path can receive the cookie if the operator visits its port. HttpOnly and
+SameSite do not prevent this. Use a dedicated HTTPS origin and trusted TLS proxy
+when hostile local listeners are in scope. This exception does not establish a
+secure shared-machine or multi-tenant deployment.
+
+New Unix archive directories are created with mode `0700`, and sensitive content
+and temporary files use `0600`; Git initialization is restricted as well. Existing
+installation directories are not silently chmodded. Preview
+`am doctor fix --only fm-archive-state-files-insecure-permissions --dry-run`:
+regular-file permission repairs use the reversible doctor framework, while
+permissive directories and scan failures remain operator-remediated findings.
+Windows ACL isolation has not been established. SQLite, Git history, backups and
+exports remain plaintext at rest; use private storage and volume encryption.
 
 Managed services created by `am service install` keep bearer tokens in an
 atomically written `0600` file under the canonical user config directory. The

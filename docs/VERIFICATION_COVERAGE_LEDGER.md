@@ -1,5 +1,57 @@
 # Verification Coverage Ledger
 
+## Fork security migration
+
+The 2026-11-30 audit findings S01 through S11 track the fork hardening stack.
+The dispositions below describe implemented source changes awaiting integration
+and native evidence. None is closed by this table. Read the final integrated
+revision and its checks before deployment; an individual branch need not contain
+every control listed here.
+
+| Finding | Source disposition | Evidence still required |
+|---|---|---|
+| S01 cross-origin mailbox reads | Implemented: Origin rejection before routing, explicit CORS origins, no wildcard authority | Real HTTP/browser origin matrix, preflight and denied-route coverage |
+| S02 identity takeover | Implemented: session identity and fail-closed defaults, existing-agent ownership checks | Native HTTP/stdio session, takeover, token lifecycle and mutation-denial acceptance |
+| S03 caller-chosen attachment root | Implemented: explicit operator `PROJECT_ALLOWED_ROOTS`, canonical root and attachment confinement | Native project/attachment symlink and denied-admission matrix; canonical-check races still assume private filesystem ancestry |
+| S04 resource/browser role bypass | Implemented: configured reader/writer membership for resources and `/mail` reads, writer for mutations | Native role matrix with real mailbox state and evidence that denied requests do not mutate or admit the mailbox |
+| S05 unbounded JWT | Implemented: required matching issuer/audience, issue/expiry claims and maximum one-hour lifetime | Native signed-token tests for missing/malformed/wrong claims, algorithms, expiry and future issue time |
+| S06 plaintext JWKS | Implemented: remote HTTPS required; explicit development loopback HTTP exception | Native TLS, certificate, redirect/downgrade and key-rotation validation |
+| S07 URL bearer disclosure | Implemented: clean generated URLs, query auth removed, `/mail` cookie login/logout with separate MCP authority | Real browser/proxy session flow, cookie attributes, Origin/TLS refusal, logout/restart/expiry; trusted-local cross-port and bounded JWKS-revocation assumptions remain |
+| S08 archive permissions | Implemented on Unix creation paths and existing-file doctor diagnostics/repair | Native isolated umask `022`, Git/content/tempfile and symlink tests; existing directories detect-only; Windows ACL isolation unclosed |
+| S09 vulnerable dependency inventory | Dependency/runtime-family remediation implemented in the dependency stack; qualification pending | Native locked production and test feature graphs, cargo audit/deny, target crypto-backend containment, DB recovery/import and release-platform regression coverage |
+| S10 upstream installation/update trust | Implemented: reviewed tag plus full source commit required, binary installation and self-update refused | Installer/update refusal and pinned-build acceptance on supported platforms; internal signing/release authority remains unestablished |
+| S11 audit not gated on PRs | Implemented: PR audit policy and pinned workflow/tool inputs in the controls stack | Successful native checks on the final head and verified required status checks; source inspection alone does not establish branch protection |
+
+Source owners are
+[`server/src/lib.rs`](../crates/mcp-agent-mail-server/src/lib.rs)
+(`validate_http_security`, request authentication/Origin/role gates),
+[`http_sessions.rs`](../crates/mcp-agent-mail-server/src/http_sessions.rs),
+[`core/src/config.rs`](../crates/mcp-agent-mail-core/src/config.rs),
+[`tools`](../crates/mcp-agent-mail-tools/src),
+[`storage/src/lib.rs`](../crates/mcp-agent-mail-storage/src/lib.rs),
+the [archive permission doctor](../crates/mcp-agent-mail-cli/src/doctor/fixers/world_readable_storage_db.rs),
+[`Cargo.toml`](../Cargo.toml), [`Cargo.lock`](../Cargo.lock),
+[`install.sh`](../install.sh), and the
+[supply-chain workflow](../.github/workflows/supply-chain-audit.yml).
+Tests added or migrated alongside these controls are acceptance targets, not
+proof they have run.
+
+At the local documentation pass, the required Rust 1.100 nightly toolchain and
+pinned dependencies were unavailable; the installed compiler was 1.96.1.
+Offline Cargo checking stopped during dependency resolution before compilation.
+Targeted changed-file Rust formatting, diff checks, source inspection and
+isolated low-dependency checks cannot substitute for native transport,
+persistence, installer or crypto validation. CI results, when available, must
+identify the exact integrated commit, command, platform and production/test
+feature graph. The Asupersync/FastMCP/SQLModel family migration is a release
+qualification requirement even if the dependency advisory inventory improves.
+
+The security contract retains these explicit limits: private-instance operation,
+trusted filesystem ancestry, plaintext mailbox/Git history at rest, Windows ACL
+qualification outstanding, loopback cookies vulnerable to same-host cross-port
+delivery, and issuer-side key revocation bounded by the original JWT expiry for
+existing browser sessions. See [SECURITY.md](../SECURITY.md) for operator actions.
+
 Canonical inventory for [br-aazao.1](br-aazao.1) / `br-aazao.1.1` / `br-aazao.1.2` / `br-aazao.1.3` / `br-aazao.2.1`.
 
 ## Scope
