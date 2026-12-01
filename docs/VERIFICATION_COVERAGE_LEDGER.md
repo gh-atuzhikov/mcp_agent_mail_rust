@@ -28,6 +28,8 @@ Source owners are
 [`http_sessions.rs`](../crates/mcp-agent-mail-server/src/http_sessions.rs),
 [`core/src/config.rs`](../crates/mcp-agent-mail-core/src/config.rs),
 [`tools`](../crates/mcp-agent-mail-tools/src),
+[`CLI`](../crates/mcp-agent-mail-cli/src/lib.rs)
+(`OwnedAgentHttpSession`, local actor proof and managed-service preflight),
 [`storage/src/lib.rs`](../crates/mcp-agent-mail-storage/src/lib.rs),
 the [archive permission doctor](../crates/mcp-agent-mail-cli/src/doctor/fixers/world_readable_storage_db.rs),
 [`Cargo.toml`](../Cargo.toml), [`Cargo.lock`](../Cargo.lock),
@@ -80,6 +82,24 @@ gates failed on tmpfs, XFS and both ext4 modes; Btrfs passed. No matched baselin
 establishes attribution. APFS stopped during compilation without a verdict.
 These results remain visible and do not establish durability/performance
 closure or Windows ACL isolation.
+
+The follow-up live CLI client uses the actual caller context and native HTTP
+codec with one overall deadline, no redirect/cookie/replay policy, validated
+session headers and fresh canonical profiles. All required actor proofs and
+privately retained rotations precede the requested mutation; auto-accepted
+contact handshakes require both actors. Missing-row credentials cannot create
+an identity. Real-daemon regression cases are added but still await execution.
+Managed service definitions retain their admitted roots and XDG config scope;
+they support a primary bearer file and reject JWT/operator modes before writes.
+Renderer and mock-manager checks do not establish real systemd/launchd rollout.
+
+Resource read-view fixtures retain real database queries. Where registration
+would disturb a capacity, outage or historical-epoch oracle, narrowly labeled
+R1 fixtures bind the actual seeded current row as an already-owned reader.
+They do not test proof issuance. The real stdio/HTTP acceptance probe and new
+CLI daemon cases provide that separate authorization path; the latter remain
+pending. No pool limit, body-decoding failure, receipt or negative-context
+assertion is removed.
 
 Legacy optional console/TUI, archive and API-parity shell adapters still contain
 startup fixtures that the hardened server rejects. Their non-strict adapter
