@@ -2036,6 +2036,9 @@ mod tests {
         }
         let tmp = tempfile::tempdir().unwrap();
         let config = explicit_cleanup_config(&tmp);
+        let workspace = tmp.path().join("recovered-project");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let human_key = workspace.canonicalize().unwrap();
         let project = config
             .storage_root
             .join("projects")
@@ -2046,12 +2049,22 @@ mod tests {
         std::fs::create_dir_all(&messages).unwrap();
         std::fs::write(
             project.join("project.json"),
-            r#"{"slug":"cleanup-recovery","human_key":"/cleanup-recovery"}"#,
+            serde_json::to_vec(&serde_json::json!({
+                "id": 1, "slug": "cleanup-recovery", "human_key": human_key,
+            }))
+            .unwrap(),
         )
         .unwrap();
         std::fs::write(
             agent.join("profile.json"),
-            r#"{"name":"Alice","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}"#,
+            r#"{"id":1,"name":"Alice","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}"#,
+        )
+        .unwrap();
+        let recipient = project.join("agents").join("Bob");
+        std::fs::create_dir_all(&recipient).unwrap();
+        std::fs::write(
+            recipient.join("profile.json"),
+            r#"{"id":2,"name":"Bob","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}"#,
         )
         .unwrap();
         std::fs::write(
@@ -2059,6 +2072,36 @@ mod tests {
             "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",
         )
         .unwrap();
+        // Model the healthy mailbox that existed before its database was lost.
+        // Recovery cannot authorize its own promotion by inventing a checkpoint
+        // or a zero cursor witness from the reconstructed candidate.
+        let source = make_test_pool(&tmp);
+        let cx = block_on(async { Cx::current().expect("native fixture context") });
+        let conn = block_on(source.acquire(&cx)).into_result().unwrap();
+        conn.execute_sync(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'cleanup-recovery',?,1)",
+            &[mcp_agent_mail_db::sqlmodel::Value::Text(
+                human_key.to_string_lossy().into_owned(),
+            )],
+        )
+        .unwrap();
+        conn.execute_raw(
+            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (1,1,'Alice','coder','test',1,1),(2,1,'Bob','coder','test',1,1); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             VALUES(1,1,1,'First','first body',1793188800000000); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to')",
+        )
+        .unwrap();
+        let source_conn: &mcp_agent_mail_db::DbConn = &conn;
+        let checkpoint =
+            mcp_agent_mail_db::recovery_state::ensure_checkpoint(source_conn, &config.storage_root)
+                .unwrap();
+        assert_eq!(checkpoint.receipts, 1);
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(source_conn, &config.storage_root)
+            .unwrap();
+        drop(conn);
+        drop(source);
         let pool = create_pool(&cleanup_pool_config(&config)).unwrap();
         assert!(!pool.is_initialized());
         assert!(!Path::new(pool.sqlite_path()).exists());
@@ -2067,11 +2110,32 @@ mod tests {
         let cx = Cx::for_testing();
         let conn = block_on(pool.acquire(&cx)).into_result().unwrap();
         let rows = conn
-            .query_sync("SELECT id, subject FROM messages", &[])
+            .query_sync("SELECT id, subject, body_md FROM messages", &[])
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get_named::<i64>("id").unwrap(), 1);
         assert_eq!(rows[0].get_named::<String>("subject").unwrap(), "First");
+        assert_eq!(
+            rows[0].get_named::<String>("body_md").unwrap().trim(),
+            "first body"
+        );
+        let receipts = conn
+            .query_sync(
+                "SELECT message_id, agent_id, read_ts, ack_ts FROM message_recipients",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].get_named::<i64>("message_id").unwrap(), 1);
+        assert_eq!(receipts[0].get_named::<i64>("agent_id").unwrap(), 2);
+        assert_eq!(
+            receipts[0].get_named::<Option<i64>>("read_ts").unwrap(),
+            None
+        );
+        assert_eq!(
+            receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(),
+            None
+        );
         drop(conn);
         mcp_agent_mail_db::forensics::verify_recovery_receipt_state(
             &config.storage_root,
@@ -2855,6 +2919,11 @@ mod tests {
                         &cx,
                         "ALTER TABLE db_identity RENAME TO cleanup_saved_db_identity",
                     );
+                } else {
+                    // Producer setup now legitimately seeds a generation.
+                    // Explicitly model the older, unseeded source before the
+                    // cleanup operation; cleanup must not mint one afterward.
+                    cleanup_fixture_sql(&pool, &cx, "DELETE FROM db_identity");
                 }
                 assert_eq!(cleanup_archive_generation(&cx, &pool).unwrap(), None);
                 None
