@@ -99,6 +99,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: security-native-backend
+          include-hidden-files: true
           path: |
             .slop/security/curve-*.cfg
             .slop/security/backend.json
@@ -211,6 +212,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: security-raw-audit
+          include-hidden-files: true
           path: |
             .slop/security/cargo-audit.*
             .slop/security/cargo-deny-advisories.*
@@ -251,5 +253,6 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: security-qualified-advisories
+          include-hidden-files: true
           path: .slop/security/qualification.txt
           if-no-files-found: warn
