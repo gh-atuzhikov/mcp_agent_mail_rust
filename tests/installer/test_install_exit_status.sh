@@ -434,13 +434,13 @@ for mode in release debug force; do
         env -i HOME="$case_root/home" PATH="$case_root/empty-path" \
             DEST="$case_root/destination" CARGO_TARGET_DIR="$case_root/target" \
             FORCE_INSTALL=1 FROM_SOURCE=1 AM_INSTALL_FORCE=1 \
-            "$BASH" "$REPO_ROOT/install-local.sh" "${local_args[@]}" \
+            "$BASH" "$REPO_ROOT/install-local.sh" ${local_args[@]+"${local_args[@]}"} \
             < /dev/null > "$output" 2>&1 || rc=$?
     else
         env -i HOME="$case_root/home" PATH="$case_root/empty-path" \
             DEST="$case_root/destination" CARGO_TARGET_DIR="$case_root/target" \
             FORCE_INSTALL=1 FROM_SOURCE=1 AM_INSTALL_FORCE=1 \
-            "$BASH" -s -- "${local_args[@]}" \
+            "$BASH" -s -- ${local_args[@]+"${local_args[@]}"} \
             < "$REPO_ROOT/install-local.sh" > "$output" 2>&1 || rc=$?
     fi
     if [ "$rc" -ne 2 ] || [ -e "$case_root/destination" ] || \
