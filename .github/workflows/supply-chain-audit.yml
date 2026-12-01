@@ -256,12 +256,14 @@ jobs:
           python3 tests/e2e/test_security.py
           --binary target/debug/mcp-agent-mail --am-binary target/debug/am
 
-      - name: Preserve isolated transport receipts
+      - name: Preserve isolated transport receipts and process logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: security-transport-${{ matrix.os }}
-          path: .slop/security-e2e/*/receipt.json
+          path: |
+            .slop/security-e2e/*/receipt.json
+            .slop/security-e2e/*/*.log
           include-hidden-files: true
           if-no-files-found: warn
 
