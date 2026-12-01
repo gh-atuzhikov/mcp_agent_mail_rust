@@ -32981,13 +32981,28 @@ mod tests {
                 "ALTER TABLE inbox_delivery_cursor_state RENAME TO retained_cursor_state",
             ).unwrap();
             drop(conn);
-            assert_eq!(
-                mark_all_messages_read_in_project(&cx, &pool, 1, 2)
-                    .await.into_result().unwrap(),
-                1,
-                "a genuinely absent shared schema still permits direct-only reads"
+            // This pool was fully migrated and checkpointed. Renaming every
+            // shared object damages its installed authority; it does not make
+            // this a legacy mailbox whose durable publication may omit a lane.
+            let outcome = mark_all_messages_read_in_project(&cx, &pool, 1, 2).await;
+            assert!(
+                matches!(outcome, Outcome::Err(DbError::Internal(ref message))
+                    if message.contains("bulk receipt snapshot")
+                        && message.contains("recovery completeness is not confirmed")),
+                "missing shared receipts must refuse publication: {outcome:?}"
+            );
+            assert!(
+                crate::recovery_state::read_revision_witness(pool.storage_root())
+                    .unwrap()
+                    .is_none(),
+                "incomplete publication must leave the recovery revision unsealed"
             );
             let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn.query_sync("SELECT read_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2", &[]).unwrap();
+            assert!(
+                rows[0].get_named::<Option<i64>>("read_ts").unwrap().is_some(),
+                "the direct database write precedes the refused archive publication"
+            );
             conn.execute_raw("UPDATE message_recipients SET read_ts = NULL WHERE message_id = 1 AND agent_id = 2;").unwrap();
             conn.execute_sync(
                 crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,
