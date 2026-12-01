@@ -205,8 +205,14 @@ impl HttpSessionRegistry {
 const BROWSER_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const BROWSER_ABSOLUTE_TTL: Duration = Duration::from_secs(8 * 60 * 60);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BrowserIdentity {
+    pub roles: Vec<String>,
+    pub operator: bool,
+}
+
 struct BrowserSession {
-    roles: Vec<String>,
+    identity: BrowserIdentity,
     authority: [u8; 32],
     created_at: Instant,
     last_seen: Instant,
@@ -224,7 +230,7 @@ impl BrowserSessionRegistry {
     pub(crate) async fn create(
         &self,
         cx: &asupersync::Cx,
-        roles: Vec<String>,
+        identity: BrowserIdentity,
         authority: [u8; 32],
         jwt_expiry: Option<u64>,
         now: Instant,
@@ -233,7 +239,7 @@ impl BrowserSessionRegistry {
         let expires_unix = jwt_expiry
             .unwrap_or(u64::MAX)
             .min(now_unix.saturating_add(BROWSER_ABSOLUTE_TTL.as_secs()));
-        if expires_unix <= now_unix || roles.is_empty() {
+        if expires_unix <= now_unix || identity.roles.is_empty() {
             return Ok(None);
         }
         let Ok(token) = mcp_agent_mail_core::setup::generate_token() else {
@@ -251,7 +257,7 @@ impl BrowserSessionRegistry {
         sessions.insert(
             principal_digest(Some(&token)),
             BrowserSession {
-                roles,
+                identity,
                 authority,
                 created_at: now,
                 last_seen: now,
@@ -268,7 +274,7 @@ impl BrowserSessionRegistry {
         authority: [u8; 32],
         now: Instant,
         now_unix: u64,
-    ) -> Result<Option<Vec<String>>, asupersync::sync::LockError> {
+    ) -> Result<Option<BrowserIdentity>, asupersync::sync::LockError> {
         if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Ok(None);
         }
@@ -286,7 +292,7 @@ impl BrowserSessionRegistry {
             return Ok(None);
         }
         session.last_seen = now;
-        Ok(Some(session.roles.clone()))
+        Ok(Some(session.identity.clone()))
     }
 
     pub(crate) async fn terminate(
@@ -349,15 +355,29 @@ mod tests {
             let registry = BrowserSessionRegistry::default();
             let now = Instant::now();
             let authority = principal_digest(Some("configuration A"));
-            let create =
-                |expiry| registry.create(&cx, vec!["reader".into()], authority, expiry, now, 1000);
+            let create = |expiry| {
+                registry.create(
+                    &cx,
+                    BrowserIdentity {
+                        roles: vec!["reader".into()],
+                        operator: false,
+                    },
+                    authority,
+                    expiry,
+                    now,
+                    1000,
+                )
+            };
             let cookie = create(None).await.unwrap().unwrap();
             assert_eq!(
                 registry
                     .lookup(&cx, &cookie, authority, now, 1000)
                     .await
                     .unwrap(),
-                Some(vec!["reader".into()])
+                Some(BrowserIdentity {
+                    roles: vec!["reader".into()],
+                    operator: false
+                })
             );
             assert!(
                 registry
@@ -417,14 +437,34 @@ mod tests {
             let authority = principal_digest(Some("configuration"));
             let now = Instant::now();
             let cookie = registry
-                .create(&cx, vec!["reader".into()], authority, None, now, 1000)
+                .create(
+                    &cx,
+                    BrowserIdentity {
+                        roles: vec!["reader".into()],
+                        operator: false,
+                    },
+                    authority,
+                    None,
+                    now,
+                    1000,
+                )
                 .await
                 .unwrap()
                 .unwrap();
             cx.set_cancel_requested(true);
             assert!(
                 registry
-                    .create(&cx, vec!["writer".into()], authority, None, now, 1000)
+                    .create(
+                        &cx,
+                        BrowserIdentity {
+                            roles: vec!["writer".into()],
+                            operator: true
+                        },
+                        authority,
+                        None,
+                        now,
+                        1000
+                    )
                     .await
                     .is_err()
             );
@@ -441,7 +481,10 @@ mod tests {
                     .lookup(&active_cx, &cookie, authority, now, 1000)
                     .await
                     .unwrap(),
-                Some(vec!["reader".into()])
+                Some(BrowserIdentity {
+                    roles: vec!["reader".into()],
+                    operator: false
+                })
             );
         });
     }

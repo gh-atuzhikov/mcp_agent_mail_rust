@@ -3237,6 +3237,22 @@ pub fn validate_http_security(config: &mcp_agent_mail_core::Config) -> std::io::
     {
         return Err(reject("HTTP_BEARER_TOKEN must contain at least 32 bytes"));
     }
+    if let Some(operator) = &config.http_operator_bearer_token {
+        if operator.len() < 32 {
+            return Err(reject(
+                "HTTP_OPERATOR_BEARER_TOKEN must contain at least 32 bytes",
+            ));
+        }
+        if config
+            .http_bearer_token
+            .as_deref()
+            .is_some_and(|token| constant_time_eq(operator, token))
+        {
+            return Err(reject(
+                "HTTP_OPERATOR_BEARER_TOKEN must differ from HTTP_BEARER_TOKEN",
+            ));
+        }
+    }
     if config.http_allow_localhost_unauthenticated || !config.http_rbac_enabled {
         return Err(reject(
             "HTTP authentication bypass and disabled RBAC are not supported",
@@ -14024,6 +14040,25 @@ impl HttpState {
         let is_reader = roles
             .iter()
             .any(|role| self.config.http_rbac_reader_roles.contains(role));
+        if is_writer && mutating {
+            let operator = if self.has_expected_operator_bearer_header(req) {
+                true
+            } else if header_value(req, "authorization").is_none() {
+                match self.browser_identity(cx, req).await {
+                    Ok(identity) => identity.is_some_and(|identity| identity.operator),
+                    Err(_) => return Some(self.error_response(req, 503, "Session unavailable")),
+                }
+            } else {
+                false
+            };
+            if !operator {
+                return Some(self.error_response(
+                    req,
+                    403,
+                    "Browser mutations require operator authority",
+                ));
+            }
+        }
         if is_writer || (!mutating && is_reader) {
             return None;
         }
@@ -14235,6 +14270,18 @@ impl HttpState {
         }
     }
 
+    fn has_expected_operator_bearer_header(&self, req: &Http1Request) -> bool {
+        self.config
+            .http_operator_bearer_token
+            .as_ref()
+            .is_some_and(|expected| {
+                constant_time_eq(
+                    header_value(req, "authorization").unwrap_or(""),
+                    &format!("Bearer {expected}"),
+                )
+            })
+    }
+
     fn request_cx(&self) -> Result<Cx, McpError> {
         let budget = if self.request_timeout_secs == 0 {
             Budget::INFINITE
@@ -14264,6 +14311,9 @@ impl HttpState {
             || path == "/web-dashboard/input"; // ubs:ignore — public route classification, not credential equality
         let is_browser_route = is_mail_route || is_web_dashboard_route;
 
+        if self.has_expected_operator_bearer_header(req) {
+            return (!is_mail_route).then(|| self.error_response(req, 401, "Unauthorized"));
+        }
         // Legacy parity: static bearer checks compare the full header value
         // (no trimming/coercion).
         if self.has_expected_bearer_header(req) {
@@ -14273,7 +14323,7 @@ impl HttpState {
         // Browser cookies never authorize MCP endpoints or substitute for an
         // explicitly supplied invalid Authorization header.
         if is_mail_route && header_value(req, "authorization").is_none() {
-            match self.browser_roles(cx, req).await {
+            match self.browser_identity(cx, req).await {
                 Ok(Some(_)) => return None,
                 Ok(None) => {}
                 Err(_) => return Some(self.error_response(req, 503, "Session unavailable")),
@@ -14338,6 +14388,7 @@ impl HttpState {
             "{:?}",
             (
                 &self.config.http_bearer_token,
+                &self.config.http_operator_bearer_token,
                 &self.config.http_jwt_secret,
                 &self.config.http_jwt_jwks_url,
                 &self.config.http_jwt_issuer,
@@ -14357,11 +14408,11 @@ impl HttpState {
         matches.next().is_none().then_some(value)
     }
 
-    async fn browser_roles(
+    async fn browser_identity(
         &self,
         cx: &Cx,
         req: &Http1Request,
-    ) -> Result<Option<Vec<String>>, asupersync::sync::LockError> {
+    ) -> Result<Option<http_sessions::BrowserIdentity>, asupersync::sync::LockError> {
         let (path, _) = split_path_query(&req.uri);
         if path != "/mail" && !path.starts_with("/mail/") {
             return Ok(None);
@@ -14425,7 +14476,8 @@ impl HttpState {
             }
             (String::new(), 0)
         } else {
-            let identity = if self.has_expected_bearer_header(req) {
+            let operator = self.has_expected_operator_bearer_header(req);
+            let identity = if operator || self.has_expected_bearer_header(req) {
                 JwtContext {
                     roles: self.static_bearer_rbac_roles(),
                     sub: None,
@@ -14452,7 +14504,10 @@ impl HttpState {
                 .browser_sessions
                 .create(
                     cx,
-                    identity.roles,
+                    http_sessions::BrowserIdentity {
+                        roles: identity.roles,
+                        operator,
+                    },
                     self.browser_authority(),
                     identity.expires_unix,
                     Instant::now(),
@@ -14499,7 +14554,7 @@ impl HttpState {
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Agent Mail sign in</title></head>
 <body>
 <main><h1>Sign in to Agent Mail</h1>
-<p>Use your bearer credential to start a private browser session.</p>
+<p>Agent credentials allow mailbox reads. Use the separate operator credential for browser commands.</p>
 <form id="login"><label for="credential">Bearer credential</label>
 <input id="credential" type="password" autocomplete="off" required>
 <button type="submit">Sign in</button></form>
@@ -14951,9 +15006,17 @@ document.getElementById('login').addEventListener('submit', async event => {
     ) -> Result<(Vec<String>, Option<String>), ()> {
         if allow_browser_session
             && header_value(req, "authorization").is_none()
-            && let Some(roles) = self.browser_roles(cx, req).await.map_err(|_| ())?
+            && let Some(identity) = self.browser_identity(cx, req).await.map_err(|_| ())?
         {
-            return Ok((roles, None));
+            return Ok((identity.roles, None));
+        }
+        if self.has_expected_operator_bearer_header(req) {
+            let (path, _) = split_path_query(&req.uri);
+            return if allow_browser_session && (path == "/mail" || path.starts_with("/mail/")) {
+                Ok((self.static_bearer_rbac_roles(), None))
+            } else {
+                Err(())
+            };
         }
         let has_static_bearer = self.has_expected_bearer_header(req);
         let (roles, jwt_sub) = if self.config.http_jwt_enabled {
@@ -26712,6 +26775,12 @@ first body
         assert!(validate_http_security(&config).is_err());
         config.http_bearer_token = Some("a".repeat(32));
         assert!(validate_http_security(&config).is_ok());
+        for operator in [String::new(), "short".to_string(), "a".repeat(32)] {
+            config.http_operator_bearer_token = Some(operator);
+            assert!(validate_http_security(&config).is_err());
+        }
+        config.http_operator_bearer_token = Some("o".repeat(32));
+        assert!(validate_http_security(&config).is_ok());
         config.http_allow_localhost_unauthenticated = true;
         assert!(validate_http_security(&config).is_err());
         config.http_allow_localhost_unauthenticated = false;
@@ -30250,6 +30319,7 @@ first body
         mcp_agent_mail_core::Config {
             http_host: "127.0.0.1".to_string(),
             http_bearer_token: Some("mail-rbac-static".to_string()),
+            http_operator_bearer_token: Some("mail-rbac-private-operator-credential".to_string()),
             http_jwt_enabled: true,
             http_jwt_secret: Some("mail-rbac-jwt".to_string()),
             http_jwt_jwks_url: None,
@@ -30282,6 +30352,63 @@ first body
         );
         req.body = body.as_bytes().to_vec();
         req
+    }
+
+    async fn mail_rbac_login_cookie(state: &HttpState, authorization: &str) -> String {
+        let mut request = make_request_with_peer_addr(
+            Http1Method::Post,
+            "/mail/auth/session",
+            &[
+                ("Host", "localhost:8765"),
+                ("Origin", "http://localhost:8765"),
+                ("Content-Type", "application/json"),
+                ("Authorization", authorization),
+            ],
+            Some(SocketAddr::from(([127, 0, 0, 1], 1234))),
+        );
+        // Client-controlled capability hints cannot mint operator provenance.
+        request.body =
+            br#"{"operator":true,"admin":true,"roles":["operator","admin","mail-operator"]}"#
+                .to_vec();
+        let response = state.handle(request).await;
+        assert_eq!(response.status, 200, "browser login: {:?}", response.body);
+        response_header(&response, "set-cookie")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn browser_operator_cookie_is_revoked_by_secret_rotation_and_never_falls_back_from_bad_auth() {
+        let mut config = mail_rbac_test_config();
+        let mut state = build_state(config.clone());
+        let cookie = block_on(mail_rbac_login_cookie(
+            &state,
+            "Bearer mail-rbac-private-operator-credential",
+        ));
+        let request = |authorization: Option<&str>| {
+            let mut request = mail_rbac_post("/mail/p/overseer/send", authorization, "{}");
+            request.headers.push(("Cookie".into(), cookie.clone()));
+            request
+        };
+        assert_eq!(
+            block_on(state.handle(request(Some("Bearer wrong")))).status,
+            401
+        );
+        assert_eq!(
+            block_on(state.handle(request(Some("Bearer mail-rbac-static")))).status,
+            403,
+            "agent Authorization cannot inherit an operator cookie capability"
+        );
+        config.http_operator_bearer_token = Some("rotated-private-operator-credential".into());
+        state.config = config;
+        assert_eq!(
+            block_on(state.handle(request(None))).status,
+            401,
+            "operator secret rotation invalidates existing browser authority"
+        );
     }
 
     fn scoped_jwt_test_config() -> mcp_agent_mail_core::Config {
@@ -30646,7 +30773,11 @@ first body
                 "/mail/2/thread/shared",
             ] {
                 let resp = state
-                    .handle(mail_rbac_post(uri, Some("Bearer mail-rbac-static"), "{}"))
+                    .handle(mail_rbac_post(
+                        uri,
+                        Some("Bearer mail-rbac-private-operator-credential"),
+                        "{}",
+                    ))
                     .await;
                 assert_eq!(
                     resp.status, 405,
@@ -30667,7 +30798,7 @@ first body
             assert!(!database_path.exists());
             assert!(mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env()).is_none());
 
-            for role in ["reader", "unknown", "writer"] {
+            for role in ["reader", "unknown", "writer", "mail-operator"] {
                 let token = hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("operator", role));
                 let auth = format!("Bearer {token}");
                 for (uri, body) in [
@@ -30683,8 +30814,12 @@ first body
                     assert_eq!(resp.status, 403, "role={role}, route={uri}");
                     let payload: serde_json::Value =
                         serde_json::from_slice(&resp.body).expect("structured mail refusal");
-                    assert_eq!(payload["required_role"], "writer");
-                    assert_eq!(payload["error"], "forbidden");
+                    if role == "mail-operator" {
+                        assert!(payload["detail"].as_str().unwrap().contains("operator"));
+                    } else {
+                        assert_eq!(payload["required_role"], "writer");
+                        assert_eq!(payload["error"], "forbidden");
+                    }
                     assert!(
                         !database_path.exists(),
                         "a refused {uri} must not create the mailbox"
@@ -30702,11 +30837,26 @@ first body
                     );
                 }
             }
+            let disabled = build_state(mcp_agent_mail_core::Config {
+                http_operator_bearer_token: None,
+                ..mail_rbac_test_config()
+            });
+            let response = block_on(disabled.handle(mail_rbac_post(
+                "/mail/p/overseer/send",
+                Some("Bearer mail-rbac-static"),
+                "{}",
+            )));
+            assert_eq!(response.status, 403);
+            assert!(String::from_utf8_lossy(&response.body).contains("operator"));
+            assert!(
+                !database_path.exists(),
+                "disabled operator commands must not admit the mailbox"
+            );
         });
     }
 
     #[test]
-    fn mail_post_rbac_preserves_rows_and_accepts_configured_writers() {
+    fn mail_post_rbac_preserves_rows_and_requires_separate_operator_authority() {
         async fn snapshot(
             cx: &Cx,
             pool: &mcp_agent_mail_db::DbPool,
@@ -30779,10 +30929,23 @@ first body
                         "Bearer {}",
                         hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("reader", "reader"))
                     );
+                    let mut writer_claims = scoped_jwt_claims("writer", "mail-operator");
+                    writer_claims["operator"] = serde_json::json!(true);
+                    writer_claims["admin"] = serde_json::json!(true);
+                    writer_claims["roles"] = serde_json::json!(["operator", "admin", "mail-operator"]);
                     let writer = format!(
                         "Bearer {}",
-                        hs256_token(b"mail-rbac-jwt", &scoped_jwt_claims("writer", "mail-operator"))
+                        hs256_token(b"mail-rbac-jwt", &writer_claims)
                     );
+                    let writer_cookie = mail_rbac_login_cookie(&state, "Bearer mail-rbac-static").await;
+                    let jwt_cookie = mail_rbac_login_cookie(&state, &writer).await;
+                    let operator = "Bearer mail-rbac-private-operator-credential";
+                    let operator_cookie = mail_rbac_login_cookie(&state, operator).await;
+                    for headers in [vec![("Authorization", operator)], vec![("Cookie", operator_cookie.as_str())]] {
+                        let mut request = make_request(Http1Method::Post, "/mcp/", &headers);
+                        request.body = serde_json::to_vec(&JsonRpcRequest::new("initialize", None, 1_i64)).unwrap();
+                        assert_eq!(state.handle(request).await.status, 401, "operator authority never authenticates MCP");
+                    }
                     let overseer_body = r#"{"intent":"human_overseer_send","recipients":["BlueLake"],"subject":"RBAC","body_md":"Test","reason":"Regression"}"#;
                     for (uri, body) in [
                         ("/mail/p/inbox/BlueLake/mark-read", r#"{"message_ids":[1]}"#),
@@ -30790,9 +30953,21 @@ first body
                         ("/mail/p/overseer/send", overseer_body),
                         ("/mail/api/projects/1/siblings/2", r#"{"action":"confirm"}"#),
                     ] {
-                        let resp = state.handle(mail_rbac_post(uri, Some(&reader), body)).await;
-                        assert_eq!(resp.status, 403, "reader must not mutate {uri}");
-                        assert_eq!(snapshot(&cx, &pool).await, before, "denied route {uri}");
+                        for auth in [reader.as_str(), writer.as_str(), "Bearer mail-rbac-static"] {
+                            let resp = state.handle(mail_rbac_post(uri, Some(auth), body)).await;
+                            assert_eq!(resp.status, 403, "agent credentials must not mutate {uri}");
+                            if auth != reader.as_str() {
+                                assert!(String::from_utf8_lossy(&resp.body).to_ascii_lowercase().contains("operator"));
+                            }
+                            assert_eq!(snapshot(&cx, &pool).await, before, "denied route {uri}");
+                        }
+                        for cookie in [&writer_cookie, &jwt_cookie] {
+                            let mut request = mail_rbac_post(uri, None, body);
+                            request.headers.push(("Cookie".to_string(), cookie.clone()));
+                            let resp = state.handle(request).await;
+                            assert_eq!(resp.status, 403, "agent cookies must not mutate {uri}");
+                            assert_eq!(snapshot(&cx, &pool).await, before, "denied cookie route {uri}");
+                        }
                     }
                     assert_eq!(
                         std::fs::read_dir(&storage_root).expect("archive directory").count(),
@@ -30809,15 +30984,19 @@ first body
                     assert_eq!(state.handle(get).await.status, 200, "reader GET stays available");
                     assert_eq!(snapshot(&cx, &pool).await, before);
 
-                    // Header credentials authorize writes; a legacy query string
+                    // Only operator credentials authorize writes; a legacy query string
                     // is ignored even when its accompanying header is valid.
                     for (uri, auth, id) in [
-                        ("/mail/p/inbox/BlueLake/mark-read", Some(writer.as_str()), 1),
-                        ("/mail/p/inbox/BlueLake/mark-read", Some("Bearer mail-rbac-static"), 2),
-                        ("/mail/p/inbox/BlueLake/mark-read?token=mail-rbac-static", Some("Bearer mail-rbac-static"), 3),
+                        ("/mail/p/inbox/BlueLake/mark-read", Some(operator), 1),
+                        ("/mail/p/inbox/BlueLake/mark-read", None, 2),
+                        ("/mail/p/inbox/BlueLake/mark-read?token=mail-rbac-static", Some(operator), 3),
                     ] {
                         let body = format!(r#"{{"message_ids":[{id}]}}"#);
-                        let resp = state.handle(mail_rbac_post(uri, auth, &body)).await;
+                        let mut request = mail_rbac_post(uri, auth, &body);
+                        if auth.is_none() {
+                            request.headers.push(("Cookie".into(), operator_cookie.clone()));
+                        }
+                        let resp = state.handle(request).await;
                         assert_eq!(resp.status, 200, "authorized route {uri}: {:?}", resp.body);
                         assert_eq!(snapshot(&cx, &pool).await.2, id);
                     }
@@ -30830,24 +31009,37 @@ first body
                     assert_eq!(snapshot(&cx, &pool).await, (3, 2, 3, 3, "suggested".to_string()));
                     let sent = state.handle(mail_rbac_post(
                         "/mail/p/overseer/send",
-                        Some(&writer),
+                        Some(operator),
                         overseer_body,
                     )).await;
-                    assert_eq!(sent.status, 200, "authenticated writer retains authority");
+                    assert_eq!(sent.status, 200, "separate operator credential has authority");
                     assert_eq!(snapshot(&cx, &pool).await, (4, 3, 3, 4, "suggested".to_string()));
                     let sibling = state.handle(mail_rbac_post(
                         "/mail/api/projects/1/siblings/2",
-                        Some("Bearer mail-rbac-static"),
+                        Some(operator),
                         r#"{"action":"confirm"}"#,
                     )).await;
                     assert_eq!(sibling.status, 200);
-                    let all_read = state.handle(mail_rbac_post(
+                    let mut all_read = mail_rbac_post(
                         "/mail/p/inbox/BlueLake/mark-all-read",
-                        Some(&writer),
+                        None,
                         "{}",
-                    )).await;
+                    );
+                    all_read.headers.push(("Cookie".into(), operator_cookie.clone()));
+                    let all_read = state.handle(all_read).await;
                     assert_eq!(all_read.status, 200);
                     assert_eq!(snapshot(&cx, &pool).await, (4, 3, 4, 4, "confirmed".to_string()));
+                    let mut send = mail_rbac_post("/mail/p/overseer/send", None, overseer_body);
+                    send.headers.push(("Cookie".into(), operator_cookie.clone()));
+                    let sent = state.handle(send).await;
+                    assert_eq!(sent.status, 200, "operator cookie can send a HumanOverseer intervention");
+                    let sent: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+                    assert_eq!(sent["audit"]["actor"], "HumanOverseer");
+                    let id = sent["message_id"].as_i64().unwrap();
+                    let mut read = mail_rbac_post("/mail/p/inbox/BlueLake/mark-read", None, &format!(r#"{{"message_ids":[{id}]}}"#));
+                    read.headers.push(("Cookie".into(), operator_cookie));
+                    assert_eq!(state.handle(read).await.status, 200);
+                    assert_eq!(snapshot(&cx, &pool).await, (5, 3, 5, 5, "confirmed".to_string()));
                 });
             },
         );
@@ -30954,7 +31146,7 @@ first body
             });
             assert_eq!(
                 block_on(disabled.handle(mail_rbac_post(uri, Some(&reader), "not json"))).status,
-                400
+                403
             );
             assert_eq!(
                 block_on(disabled.handle(mail_rbac_post(uri, Some(&expired), "not json"))).status,
@@ -30966,7 +31158,12 @@ first body
                 ..config.clone()
             });
             for (path, auth, status) in [
-                (uri, Some("Bearer mail-rbac-static"), 400),
+                (uri, Some("Bearer mail-rbac-static"), 403),
+                (
+                    uri,
+                    Some("Bearer mail-rbac-private-operator-credential"),
+                    400,
+                ),
                 ("/mail/p/overseer/send?token=mail-rbac-static", None, 401),
             ] {
                 assert_eq!(
@@ -37640,6 +37837,9 @@ first body
                 integrity_check_on_startup: false,
                 http_bearer_token: Some("private".to_string()),
                 http_rbac_default_role: "writer".to_string(),
+                http_operator_bearer_token: Some(
+                    "private-mail-admission-operator-token".to_string(),
+                ),
                 ..Default::default()
             };
             with_health_serving_env(&config, || {
@@ -37671,7 +37871,10 @@ first body
                             method,
                             route,
                             &[
-                                ("Authorization", "Bearer private"),
+                                (
+                                    "Authorization",
+                                    "Bearer private-mail-admission-operator-token",
+                                ),
                                 ("Content-Type", "application/json"),
                                 ("Host", "localhost:8765"),
                                 ("Origin", "http://localhost:8765"),
