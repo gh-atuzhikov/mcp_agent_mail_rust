@@ -46872,12 +46872,32 @@ fn handle_service_install(host: Option<String>, port: Option<u16>, no_auth: bool
                 .to_string(),
         ));
     }
+    // Resolve the effective credential once, without changing the prior
+    // service definition or its files. An invalid explicit authority must
+    // refuse before trying the existing managed-service recovery source.
+    let mut config = Config::from_env();
+    config.validate_user_env_authority()?;
+    if config.http_bearer_token.is_none() {
+        config.http_bearer_token = managed_service_bearer_token()?;
+    }
+    if config
+        .http_bearer_token
+        .as_ref()
+        .is_some_and(|token| token.trim().is_empty() || token.contains(['\n', '\r', '\0']))
+    {
+        return Err(CliError::Other(
+            "service bearer token must be nonempty and contain no newlines or NUL bytes"
+                .to_string(),
+        ));
+    }
+    mcp_agent_mail_server::validate_http_security(&config)?;
+
     let am_bin = resolve_am_binary_path()?;
     let backend = detect_service_backend()?;
 
     match backend {
-        ServiceBackend::Systemd => service_install_systemd(&am_bin, host, port, no_auth),
-        ServiceBackend::Launchd => service_install_launchd(&am_bin, host, port, no_auth),
+        ServiceBackend::Systemd => service_install_systemd(&am_bin, &config, host, port, no_auth),
+        ServiceBackend::Launchd => service_install_launchd(&am_bin, &config, host, port, no_auth),
     }
 }
 
@@ -47126,27 +47146,14 @@ fn setup_endpoint_from(
     )
 }
 
-/// Persist the chosen service credential before publishing manager metadata.
+/// Persist the preflight-validated credential before publishing manager metadata.
 /// Managers only receive this path: the server reads the raw token itself, so
-/// systemctl/launchctl inspection never exposes it. Reinstall also migrates a
-/// legacy inline credential when no newer configured token is available.
-fn prepare_service_token_file(config: &Config, no_auth: bool) -> CliResult<Option<PathBuf>> {
-    if no_auth {
-        return Ok(None);
-    }
-    let token = match config.http_bearer_token.as_ref() {
-        Some(token) => Some(token.clone()),
-        None => managed_service_bearer_token()?,
-    };
-    let Some(token) = token else {
+/// systemctl/launchctl inspection never exposes it. Preflight has already
+/// resolved any trusted legacy inline credential needed for reinstallation.
+fn prepare_service_token_file(config: &Config) -> CliResult<Option<PathBuf>> {
+    let Some(token) = config.http_bearer_token.as_ref() else {
         return Ok(None);
     };
-    if token.trim().is_empty() || token.contains(['\n', '\r', '\0']) {
-        return Err(CliError::Other(
-            "service bearer token must be nonempty and contain no newlines or NUL bytes"
-                .to_string(),
-        ));
-    }
 
     let path = canonical_setup_config_env_path()?.with_file_name("service-token");
     setup::transform_config_atomic(&path, 0o600, false, true, |_| Ok(token.clone())).map_err(
@@ -47157,6 +47164,7 @@ fn prepare_service_token_file(config: &Config, no_auth: bool) -> CliResult<Optio
 
 fn service_install_systemd(
     am_bin: &Path,
+    config: &Config,
     host: Option<String>,
     port: Option<u16>,
     no_auth: bool,
@@ -47167,8 +47175,7 @@ fn service_install_systemd(
 
     let unit_path = unit_dir.join(SYSTEMD_UNIT_NAME);
 
-    let config = mcp_agent_mail_core::Config::from_env();
-    let (listen_host, listen_port) = service_listen_addr(&config, host.as_deref(), port);
+    let (listen_host, listen_port) = service_listen_addr(config, host.as_deref(), port);
     let listen_host = listen_host.as_str();
     validate_service_bind_addr(listen_host, listen_port)?;
     let exec_args = build_systemd_exec_start(am_bin, listen_host, listen_port, no_auth);
@@ -47200,7 +47207,7 @@ fn service_install_systemd(
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
     ensure_real_file_target_path(&unit_path, "systemd unit")?;
-    let token_file = prepare_service_token_file(&config, no_auth)?;
+    let token_file = prepare_service_token_file(config)?;
     let unit_content = build_systemd_unit_content(
         &exec_args,
         &abs_storage_root,
@@ -47324,6 +47331,7 @@ fn build_launchd_plist_content(
 
 fn service_install_launchd(
     am_bin: &Path,
+    config: &Config,
     host: Option<String>,
     port: Option<u16>,
     no_auth: bool,
@@ -47334,8 +47342,7 @@ fn service_install_launchd(
 
     let plist_path = agents_dir.join(format!("{LAUNCHD_LABEL}.plist"));
 
-    let config = mcp_agent_mail_core::Config::from_env();
-    let (listen_host, listen_port) = service_listen_addr(&config, host.as_deref(), port);
+    let (listen_host, listen_port) = service_listen_addr(config, host.as_deref(), port);
     let listen_host = listen_host.as_str();
     validate_service_bind_addr(listen_host, listen_port)?;
 
@@ -47364,7 +47371,7 @@ fn service_install_launchd(
     ensure_sqlite_parent_dir_for_database_url(&abs_db_url)?;
 
     ensure_real_file_target_path(&plist_path, "LaunchAgent plist")?;
-    let token_file = prepare_service_token_file(&config, no_auth)?;
+    let token_file = prepare_service_token_file(config)?;
     let plist_content = build_launchd_plist_content(
         &args_xml,
         &log_dir,
