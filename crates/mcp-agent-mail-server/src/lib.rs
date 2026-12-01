@@ -15302,16 +15302,12 @@ document.getElementById('login').addEventListener('submit', async event => {
         // explicit argument. The router derives tool/resource/prompt contexts
         // from this context, so attach the same session bag used for catalog
         // filtering; the separate router argument does not install it. Keep
-        // stateless contexts without a bag so macros cannot bind identities
-        // to a session that does not exist.
-        let request_ctx = session_state
-            .as_ref()
-            .map_or_else(
-                || McpContext::new(cx.clone(), request_id),
-                |state| McpContext::with_state(cx.clone(), request_id, state.clone()),
-            )
+        // stateless bindings request-local: a macro's successful registration
+        // can authorize its nested operations, but no later request inherits
+        // that proof. Ephemeral bags are not durable session/cache identities.
+        let session_state = session_state.unwrap_or_else(SessionState::ephemeral);
+        let request_ctx = McpContext::with_state(cx.clone(), request_id, session_state.clone())
             .with_budget_ceiling(budget);
-        let session_state = session_state.unwrap_or_default();
 
         match request.method.as_str() {
             "initialize" => {
@@ -21386,7 +21382,11 @@ mod tests {
 
         fn call(&self, ctx: &McpContext, _arguments: serde_json::Value) -> McpResult<Vec<Content>> {
             Ok(vec![Content::Text {
-                text: serde_json::json!({"has_session_state": ctx.has_session_state()}).to_string(),
+                text: serde_json::json!({
+                    "has_session_state": ctx.has_session_state(),
+                    "session_is_ephemeral": ctx.session_is_ephemeral(),
+                })
+                .to_string(),
             }])
         }
     }
@@ -31941,11 +31941,12 @@ first body
                     .expect("initialize mints a session id")
                     .to_string();
 
-                for (header, expected) in [(Some(session.as_str()), true), (None, false)] {
+                for (header, ephemeral) in [(Some(session.as_str()), false), (None, true)] {
                     let (failed, presence) =
                         tool("session_state_probe", serde_json::json!({}), 10, header);
                     assert!(!failed, "{presence}");
-                    assert_eq!(presence["has_session_state"], expected);
+                    assert_eq!(presence["has_session_state"], true);
+                    assert_eq!(presence["session_is_ephemeral"], ephemeral);
                 }
                 assert_eq!(
                     post(
@@ -31966,6 +31967,104 @@ first body
                     Some(&session),
                 );
                 assert!(!failed, "{project}");
+                // No durable HTTP session: registration must establish proof
+                // for nested reservation/inbox operations in this request only.
+                let mut macro_args = serde_json::json!({
+                    "human_key": project_key,
+                    "program": "codex-cli",
+                    "model": "gpt-5",
+                    "agent_name": "RedPeak",
+                    "task_description": "fresh macro owner",
+                    "file_reservation_paths": ["macro/first.rs"],
+                });
+                let (failed, started) = tool("macro_start_session", macro_args.clone(), 20, None);
+                assert!(
+                    !failed,
+                    "stateless macro must finish its owned reservation: {started}"
+                );
+                assert_eq!(
+                    started["file_reservations"]["granted"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert_eq!(
+                    started["file_reservations"]["granted"][0]["path_pattern"],
+                    "macro/first.rs"
+                );
+                let first_token = started["agent"]["registration_token"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let incarnation = started["agent"]["inception_ts"].clone();
+                let actor_id = started["agent"]["id"].clone();
+                for (proof, expected) in [
+                    (None, "SESSION_IDENTITY_MISMATCH"),
+                    (Some("wrong-retained-proof"), "AUTHENTICATION_REQUIRED"),
+                ] {
+                    let mut refused_args = macro_args.clone();
+                    refused_args["task_description"] = serde_json::json!("must not replace owner");
+                    refused_args["file_reservation_paths"] =
+                        serde_json::json!(["macro/refused.rs"]);
+                    if let Some(proof) = proof {
+                        refused_args["registration_token"] = serde_json::json!(proof);
+                    }
+                    let (failed, refused) = tool("macro_start_session", refused_args, 21, None);
+                    assert!(
+                        failed,
+                        "an unrelated stateless request cannot reclaim the actor"
+                    );
+                    assert_eq!(refused["error"]["type"], expected);
+                }
+                let (failed, unchanged) = tool(
+                    "whois",
+                    serde_json::json!({
+                        "project_key": project_key, "agent_name": "RedPeak"
+                    }),
+                    22,
+                    None,
+                );
+                assert!(!failed, "{unchanged}");
+                assert_eq!(unchanged["task_description"], "fresh macro owner");
+                macro_args["registration_token"] = serde_json::json!(first_token);
+                macro_args["task_description"] = serde_json::json!("resumed macro owner");
+                macro_args["file_reservation_paths"] = serde_json::json!(["macro/resumed.rs"]);
+                let (failed, resumed) = tool("macro_start_session", macro_args.clone(), 23, None);
+                assert!(
+                    !failed,
+                    "retained proof must authorize nested reservations: {resumed}"
+                );
+                assert_eq!(resumed["agent"]["id"], actor_id);
+                assert_eq!(resumed["agent"]["inception_ts"], incarnation);
+                assert_eq!(
+                    resumed["file_reservations"]["granted"]
+                        .as_array()
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                let macro_token = resumed["agent"]["registration_token"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                assert_ne!(macro_token, first_token);
+                let (failed, stale) = tool("macro_start_session", macro_args, 24, None);
+                assert!(failed, "the rotated credential cannot reclaim ownership");
+                assert_eq!(stale["error"]["type"], "AUTHENTICATION_REQUIRED");
+                let (failed, unbound) = tool(
+                    "file_reservation_paths",
+                    serde_json::json!({
+                        "project_key": project_key, "agent_name": "RedPeak", "paths": ["macro/unbound.rs"]
+                    }),
+                    25,
+                    None,
+                );
+                assert!(
+                    failed,
+                    "a later stateless request must not inherit macro ownership"
+                );
+                assert_eq!(unbound["error"]["type"], "SESSION_IDENTITY_MISMATCH");
                 let identity = serde_json::json!({
                     "project_key": project_key,
                     "program": "codex-cli",
@@ -31999,6 +32098,26 @@ first body
                     Some(bob_session),
                 );
                 assert!(!failed, "{policy}");
+                let (failed, explicit) = tool(
+                    "send_message",
+                    serde_json::json!({
+                        "project_key": project_key,
+                        "sender_name": "RedPeak",
+                        "sender_token": macro_token,
+                        "to": [bob],
+                        "subject": "Stateless retained proof",
+                        "body_md": "Explicit current proof remains supported.",
+                    }),
+                    26,
+                    None,
+                );
+                assert!(
+                    !failed,
+                    "a valid explicit token must authorize stateless sends: {explicit}"
+                );
+                assert_eq!(explicit["verified_sender"], true);
+                assert_eq!(explicit["sender_verification"], "token");
+                assert!(explicit["message_id"].as_i64().is_some());
 
                 let (failed, refusal) = tool(
                     "set_contact_policy",
