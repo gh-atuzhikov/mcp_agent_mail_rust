@@ -10699,14 +10699,44 @@ mod resource_shape_tests {
         message_id: i64,
     }
 
+    async fn register_owned_resource_actor(
+        ctx: &McpContext,
+        pool: &DbPool,
+        project: &ProjectRow,
+        name: &str,
+    ) -> mcp_agent_mail_db::AgentRow {
+        crate::identity::register_agent(
+            ctx,
+            project.human_key.clone(),
+            "codex-cli".into(),
+            "gpt-5".into(),
+            Some(name.into()),
+            Some("resource-shape test".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .await
+        .expect("register resource actor through the real ownership producer");
+        queries::get_agent(ctx.cx(), pool, project.id.expect("project id"), name)
+            .await
+            .into_result()
+            .expect("registered resource actor")
+    }
+
     async fn setup_populated_mailbox_fixture(cx: &Cx) -> PopulatedMailboxFixture {
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let pool = seed_pool();
         let project_key =
             crate::test_support::project_key(&format!("resources-populated-{}", unique_suffix()));
         let project = ensure_project(cx, &pool, &project_key).await;
         let project_id = project.id.unwrap_or(0);
-        let sender = register_agent(cx, &pool, project_id, "SilverFox").await;
-        let recipient = register_agent(cx, &pool, project_id, "GoldenLynx").await;
+        let sender = register_owned_resource_actor(&ctx, &pool, &project, "SilverFox").await;
+        let recipient = register_owned_resource_actor(&ctx, &pool, &project, "GoldenLynx").await;
         let thread_id = format!("thread-{}", unique_suffix());
         let message = create_message(
             cx,
@@ -10722,7 +10752,7 @@ mod resource_shape_tests {
         .await;
 
         PopulatedMailboxFixture {
-            ctx: McpContext::new(cx.clone(), 1),
+            ctx,
             project_ref: project.human_key,
             sender_name: sender.name,
             recipient_name: recipient.name,
@@ -11159,15 +11189,14 @@ mod resource_shape_tests {
     fn empty_dataset_resources_return_expected_shapes() {
         with_serialized_resources(|| {
             run_async(|cx| async move {
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                 let pool = seed_pool();
                 let project_key = crate::test_support::project_key(&format!(
                     "resources-empty-{}",
                     unique_suffix()
                 ));
                 let project = ensure_project(&cx, &pool, &project_key).await;
-                let project_id = project.id.unwrap_or(0);
-                let agent = register_agent(&cx, &pool, project_id, "BlueOtter").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let agent = register_owned_resource_actor(&ctx, &pool, &project, "BlueOtter").await;
                 let project_ref = project.human_key.clone();
                 let agent_name = agent.name.clone();
 
