@@ -23030,7 +23030,7 @@ async fn call_owned_agent_tool_via_server(
     project_key: &str,
     actor_name: &str,
     tool: &str,
-    arguments: serde_json::Value,
+    mut arguments: serde_json::Value,
 ) -> CliResult<Option<serde_json::Value>> {
     let cx = asupersync::Cx::current().ok_or_else(owned_proxy_error)?;
     let Some(mut session) = OwnedAgentHttpSession::open(&cx, endpoint, bearer).await? else {
@@ -23063,7 +23063,8 @@ async fn call_owned_agent_tool_via_server(
         }
         // Both actors of auto-accept must prove their existing identities in
         // this same session, and retain every rotation, before the macro runs.
-        for (project_key, actor_name) in actors {
+        let mut requester_token = None;
+        for (index, (project_key, actor_name)) in actors.into_iter().enumerate() {
             let encoded: String = project_key
                 .bytes()
                 .map(|byte| {
@@ -23138,6 +23139,14 @@ async fn call_owned_agent_tool_via_server(
                 persist_sender_identity_token_from_agent_payload(config, project_key, &registered)
                     .map_err(|_| owned_proxy_error())?;
             }
+            if index == 0 && tool == "macro_contact_handshake" {
+                requester_token = Some(registered["registration_token"].clone());
+            }
+        }
+        if let Some(token) = requester_token {
+            // A welcome send verifies its explicit token as well as the
+            // session proof. The caller's pre-bootstrap token was rotated.
+            arguments["sender_token"] = token;
         }
         session
             .tool("owned-mutation", tool, arguments)
@@ -81261,7 +81270,10 @@ startup_timeout_sec = 42
                 call(&config, "RedFox", "request_contact", serde_json::json!({"project_key":"test-proj","from_agent":"RedFox","to_agent":"BlueLake","reason":"owned proxy"})).unwrap().unwrap();
                 let response = call(&config, "BlueLake", "respond_contact", serde_json::json!({"project_key":"test-proj","agent_name":"BlueLake","from_agent":"RedFox","accept":true})).unwrap().unwrap();
                 assert_eq!(response["approved"], true);
-                call(&config, "RedFox", "macro_contact_handshake", serde_json::json!({"project_key":"test-proj","requester":"RedFox","target":"BlueLake","auto_accept":true,"register_if_missing":false})).unwrap().unwrap();
+                let handshake = call(&config, "RedFox", "macro_contact_handshake", serde_json::json!({"project_key":"test-proj","requester":"RedFox","target":"BlueLake","auto_accept":true,"register_if_missing":false,"welcome_subject":"Owned HTTP welcome","welcome_body":"Retained requester proof"})).unwrap().unwrap();
+                assert!(!handshake["welcome_message"].is_null());
+                let welcomes = conn.query_sync("SELECT COUNT(*) AS n FROM messages WHERE subject = 'Owned HTTP welcome' AND sender_id = 2", &[]).unwrap();
+                assert_eq!(welcomes[0].get_named::<i64>("n").unwrap(), 1);
                 let links_before = conn
                     .query_sync("SELECT * FROM agent_links ORDER BY id", &[])
                     .unwrap();
