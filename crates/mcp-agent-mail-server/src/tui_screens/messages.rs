@@ -9127,20 +9127,33 @@ first body
 
     fn compose_lifecycle_fixture() -> (tempfile::TempDir, mcp_agent_mail_core::Config, DbConn) {
         let dir = tempdir().expect("fixture directory");
+        let project_root = dir.path().canonicalize().expect("canonical fixture root");
+        let project = project_root.join("proj");
+        let other_project = project_root.join("other");
+        std::fs::create_dir(&project).expect("project directory");
+        std::fs::create_dir(&other_project).expect("other project directory");
         let db_path = dir.path().join("compose-lifecycle.sqlite3");
         let config = mcp_agent_mail_core::Config {
             database_url: format!("sqlite:///{}", db_path.display()),
             storage_root: dir.path().join("archive"),
+            project_allowed_roots: vec![project_root],
             ..Default::default()
         };
         std::fs::create_dir_all(&config.storage_root).expect("archive directory");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("real database");
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
             .expect("mailbox schema");
-        conn.execute_raw(
+        conn.execute_sync(
             "INSERT INTO projects (id, slug, human_key, created_at) \
-             VALUES (77, 'proj', '/proj', 1), (88, 'other', '/other', 1); \
-             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (77, 'proj', ?, 1), (88, 'other', ?, 1)",
+            &[
+                Value::Text(project.to_string_lossy().into_owned()),
+                Value::Text(other_project.to_string_lossy().into_owned()),
+            ],
+        )
+        .expect("approved lifecycle projects");
+        conn.execute_raw(
+            "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
              VALUES (1, 77, 'BlueLake', 'test', 'test', 1, 1), \
                     (2, 77, 'GreenStone', 'test', 'test', 1, 1), \
                     (3, 77, 'bluelake', 'test', 'test', 2, 2), \
