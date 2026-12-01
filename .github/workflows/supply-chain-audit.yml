@@ -135,11 +135,105 @@ jobs:
       - name: Install pinned orphan-safe test runner
         run: cargo install --locked cargo-nextest --version 0.9.152
 
-      - name: Run full native workspace regressions with bounded concurrency
-        run: cargo nextest run --locked --workspace --profile ci --test-threads 2
+      - name: Provision pinned real external test tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools_dir="${PWD}/.slop/security/test-tools"
+          mkdir -p "$tools_dir/bin" "$tools_dir/age"
+          receipt="${PWD}/.slop/security/test-tools-receipt.txt"
+          # Digests reviewed against the official v0.7.6 / v1.3.2 release
+          # asset APIs and https://www.sqlite.org/download.html (3.54.1).
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64)
+              br_platform=linux_amd64
+              br_hash=56baae2df5e7cc6f6537e05fd5f560192a9d5ceb02659c61b10b9610b45eb3ef
+              age_platform=linux-amd64
+              age_hash=cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10
+              sqlite_platform=linux-x64
+              sqlite_hash=555635de98534d87a67ee2e6e1b0d79f494b1b33b223477d3e7a8ea0c66e416f
+              ;;
+            Darwin/arm64)
+              br_platform=darwin_arm64
+              br_hash=d01a4ef66aa5cd40152fc6481b78def7b6dfefd56da1b26dd1c84b38603de6f6
+              age_platform=darwin-arm64
+              age_hash=e2020b073c44f692685a24d6abc378817eb81ffaaf49fd0531ef8565f767f2f5
+              sqlite_platform=osx-arm64
+              sqlite_hash=a3106c6db3b50ec9ef4fde4edfafe7504179e9bfd7e0816a280b29c4d56a2e7b
+              ;;
+            *) echo 'Unreviewed native test-tool platform' >&2; exit 1 ;;
+          esac
+          printf 'source_commit=%s\nplatform=%s/%s\n' \
+            "$(git rev-parse HEAD)" "$(uname -s)" "$(uname -m)" > "$receipt"
+          fetch_verified() {
+            local url="$1" algorithm="$2" expected="$3" archive="$4"
+            curl --proto '=https' --tlsv1.2 --fail --show-error --location \
+              --retry 3 --connect-timeout 10 --max-time 120 \
+              --output "$archive" "$url"
+            python3 - "$archive" "$algorithm" "$expected" <<'PY'
+          import hashlib, pathlib, sys
+          archive, algorithm, expected = sys.argv[1:]
+          actual = hashlib.new(algorithm, pathlib.Path(archive).read_bytes()).hexdigest()
+          if actual != expected:
+              sys.exit(f"Pinned test-tool checksum mismatch: {archive}")
+          PY
+            printf 'archive=%s algorithm=%s digest=%s url=%s\n' \
+              "$archive" "$algorithm" "$expected" "$url" >> "$receipt"
+          }
+          fetch_verified \
+            "https://github.com/Dicklesworthstone/beads_rust/releases/download/v0.7.6/br-0.7.6-${br_platform}.tar.gz" \
+            sha256 "$br_hash" "$tools_dir/br.tar.gz"
+          tar -xzf "$tools_dir/br.tar.gz" -C "$tools_dir/bin" br
+          fetch_verified \
+            "https://github.com/FiloSottile/age/releases/download/v1.3.2/age-v1.3.2-${age_platform}.tar.gz" \
+            sha256 "$age_hash" "$tools_dir/age.tar.gz"
+          tar -xzf "$tools_dir/age.tar.gz" -C "$tools_dir/age" age/age age/age-keygen
+          fetch_verified \
+            "https://www.sqlite.org/2026/sqlite-tools-${sqlite_platform}-3540100.zip" \
+            sha3_256 "$sqlite_hash" "$tools_dir/sqlite.zip"
+          unzip -j "$tools_dir/sqlite.zip" sqlite3 -d "$tools_dir/bin"
+          chmod u+x "$tools_dir/bin/sqlite3"
+          test "$("$tools_dir/bin/br" --version)" = 'br 0.7.6'
+          test "$("$tools_dir/age/age/age" --version)" = 'v1.3.2'
+          test "$("$tools_dir/age/age/age-keygen" --version)" = 'v1.3.2'
+          test "$("$tools_dir/bin/sqlite3" --version | cut -d ' ' -f 1)" = '3.54.1'
+          printf '%s\n%s\n' "$tools_dir/bin" "$tools_dir/age/age" >> "$GITHUB_PATH"
+          printf 'AM_BR_BIN=%s\n' "$tools_dir/bin/br" >> "$GITHUB_ENV"
+          {
+            "$tools_dir/bin/br" --version
+            "$tools_dir/age/age/age" --version
+            "$tools_dir/age/age/age-keygen" --version
+            "$tools_dir/bin/sqlite3" --version
+          } >> "$receipt"
+
+      - name: Preserve external test-tool provenance
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: security-test-tools-${{ matrix.os }}
+          include-hidden-files: true
+          path: .slop/security/test-tools-receipt.txt
+          if-no-files-found: error
 
       - name: Build real transport binaries
-        run: cargo build --locked -p mcp-agent-mail -p mcp-agent-mail-cli --bins
+        run: |
+          cargo build --locked -p mcp-agent-mail -p mcp-agent-mail-cli --bins
+          echo "${PWD}/target/debug" >> "$GITHUB_PATH"
+
+      - name: Require real workspace test tools
+        run: |
+          set -euo pipefail
+          test "$(command -v am)" = "${PWD}/target/debug/am"
+          test "$(command -v br)" = "$AM_BR_BIN"
+          am --version
+          br --version
+          age --version
+          age-keygen --version
+          sqlite3 --version
+          python3 --version
+
+      - name: Run full native workspace regressions with bounded concurrency
+        run: cargo nextest run --locked --workspace --profile ci --test-threads 2
 
       - name: Run isolated stdio and HTTP security acceptance
         timeout-minutes: 10
