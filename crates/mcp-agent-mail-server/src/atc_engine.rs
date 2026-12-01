@@ -16262,6 +16262,11 @@ mod alien_enhancement_tests {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("atc-restart.sqlite3");
+        let runtime = asupersync::runtime::RuntimeBuilder::multi_thread()
+            .worker_threads(2)
+            .build()
+            .expect("owned ATC restart fixture runtime");
+        let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
         let pool = mcp_agent_mail_db::DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
             min_connections: 0,
@@ -16281,11 +16286,12 @@ mod alien_enhancement_tests {
         let first_effect = restarted_identity_effect(&config, first_ts);
         let append = |effect: &crate::atc::AtcEffectPlan| {
             let row = crate::build_atc_experience_row(effect);
-            crate::append_atc_experience_for_effect(&pool, effect, row)
+            crate::append_atc_experience_for_effect(&cx, &pool, effect, row)
         };
         let first = append(&first_effect).expect("append first lifetime");
         assert_eq!(first.state, ExperienceState::Planned);
         crate::capture_atc_execution_result(
+            &cx,
             &pool,
             Some(first.experience_id),
             "live",
@@ -16300,12 +16306,15 @@ mod alien_enhancement_tests {
             regret: Some(0.0),
             evidence: None,
         };
-        crate::block_on(mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
-            &asupersync::Cx::for_testing(),
-            &pool,
-            first.experience_id,
-            &outcome,
-        ))
+        fastmcp_core::runtime::poll_on_cx(
+            &cx,
+            mcp_agent_mail_db::queries::resolve_atc_observed_outcome(
+                &cx,
+                &pool,
+                first.experience_id,
+                &outcome,
+            ),
+        )
         .into_result()
         .expect("resolve first lifetime");
         let first_rows = reopened_identity_rows(&db_path);
@@ -16328,6 +16337,7 @@ mod alien_enhancement_tests {
         let repeated = append(&second_effect).expect("repeated append is idempotent");
         assert_eq!(repeated.experience_id, second.experience_id);
         crate::capture_atc_execution_result(
+            &cx,
             &pool,
             Some(second.experience_id),
             "live",
