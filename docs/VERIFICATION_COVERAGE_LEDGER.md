@@ -129,6 +129,10 @@ The subsequent `115b4c4a` Linux run passed production, portable and all-target
 compilation but failed strict clippy on one documentation paragraph; its blank
 paragraph separator is corrected without a lint allowance. Later changes still
 require native compilation, strict linting and execution.
+At `b4ff519d`, Linux production, portable and all-target compilation passed;
+strict clippy rejected one missing semicolon in the new cost-cancellation
+assertion. That punctuation is corrected without changing the assertion or
+allowing the lint. Neither run qualifies the subsequent fixture changes.
 
 The fixture corrections retain precise rejection evidence: malformed tool
 arguments require typed root-validation errors, real registration precedes
