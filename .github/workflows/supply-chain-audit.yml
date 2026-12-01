@@ -223,7 +223,7 @@ jobs:
         shell: bash
         run: |
           set +e
-          cargo deny --locked --all-features --format json check advisories -c deny.toml \
+          cargo deny --locked --all-features --config deny.toml --format json check advisories \
             > .slop/security/cargo-deny-advisories.stdout 2> .slop/security/cargo-deny-advisories.jsonl
           result=$?
           echo "$result" > .slop/security/cargo-deny-advisories.exit
@@ -239,8 +239,14 @@ jobs:
       - name: Enforce async/runtime bans without exceptions
         shell: bash
         run: |
-          set -euo pipefail
-          cargo deny --locked --all-features check bans -c deny.toml --hide-inclusion-graph
+          set +e
+          cargo deny --locked --all-features --config deny.toml check bans --hide-inclusion-graph \
+            > .slop/security/cargo-deny-bans.stdout 2> .slop/security/cargo-deny-bans.stderr
+          result=$?
+          echo "$result" > .slop/security/cargo-deny-bans.exit
+          cat .slop/security/cargo-deny-bans.stdout
+          cat .slop/security/cargo-deny-bans.stderr >&2
+          exit "$result"
 
       - name: Preserve raw results even when qualification inventory fails
         if: always()
@@ -251,6 +257,7 @@ jobs:
           path: |
             .slop/security/cargo-audit.*
             .slop/security/cargo-deny-advisories.*
+            .slop/security/cargo-deny-bans.*
             .slop/security/advisory.json
           if-no-files-found: error
 
