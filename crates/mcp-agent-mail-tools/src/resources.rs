@@ -10735,6 +10735,21 @@ mod resource_shape_tests {
             .expect("registered resource actor")
     }
 
+    // R1 read-view fixtures model an already-owned reader without invoking
+    // registration while a capacity/outage/timestamp oracle is being staged.
+    // Public proof issuance is covered by the real registration fixture above,
+    // tests/e2e/test_security.py, and the native CLI HTTP ownership tests.
+    fn owned_seeded_resource_reader(
+        cx: &Cx,
+        actors: &[&mcp_agent_mail_db::AgentRow],
+    ) -> McpContext {
+        let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+        for actor in actors {
+            crate::session_identity::bind(&ctx, actor);
+        }
+        ctx
+    }
+
     async fn setup_populated_mailbox_fixture(cx: &Cx) -> PopulatedMailboxFixture {
         let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
         let pool = seed_pool();
@@ -11496,7 +11511,7 @@ mod resource_shape_tests {
                 let project = ensure_project(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap_or(0);
                 let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = owned_seeded_resource_reader(&cx, &[&agent]);
                 let project_ref = project.human_key.clone();
 
                 let inbox_err = inbox(
@@ -11563,7 +11578,7 @@ mod resource_shape_tests {
                     other => panic!("mark message read failed: {other:?}"),
                 }
 
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = owned_seeded_resource_reader(&cx, &[&recipient]);
                 let project_ref = project.human_key.clone();
 
                 let inbox_value = parse_json(
@@ -11914,7 +11929,7 @@ mod resource_shape_tests {
                 )
                 .expect("age message for overdue/stale views");
 
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = owned_seeded_resource_reader(&cx, &[&sender, &recipient]);
                 let project_ref = project.human_key.clone();
 
                 let assert_attachment = |value: &Value| {
@@ -12024,7 +12039,7 @@ mod resource_shape_tests {
                 let project_id = project.id.unwrap();
                 let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
                 let viewer = register_agent(&cx, &pool, project_id, "RedPeak").await;
-                register_agent(&cx, &pool, project_id, "GreenStone").await;
+                let other_viewer = register_agent(&cx, &pool, project_id, "GreenStone").await;
                 let message = queries::create_message_with_recipients_topic(
                     &cx,
                     &pool,
@@ -12060,7 +12075,18 @@ mod resource_shape_tests {
                 )
                 .unwrap();
                 drop(conn);
-                let ctx = McpContext::new(cx.clone(), 1);
+                // The historical-eligibility edit above changes the actor
+                // epoch. Bind the current database rows, never the old cache.
+                let viewer = queries::get_agent_by_id_fresh(&cx, &pool, viewer.id.unwrap())
+                    .await
+                    .into_result()
+                    .unwrap();
+                let other_viewer =
+                    queries::get_agent_by_id_fresh(&cx, &pool, other_viewer.id.unwrap())
+                        .await
+                        .into_result()
+                        .unwrap();
+                let ctx = owned_seeded_resource_reader(&cx, &[&viewer, &other_viewer]);
 
                 for agent in ["RedPeak", "GreenStone"] {
                     let stale = parse_json(
@@ -12252,7 +12278,11 @@ mod resource_shape_tests {
                     Outcome::Err(_)
                 ));
 
-                let ctx = McpContext::new(cx.clone(), 1);
+                let viewer = queries::get_agent_by_id_fresh(&cx, &pool, viewer.id.unwrap())
+                    .await
+                    .into_result()
+                    .unwrap();
+                let ctx = owned_seeded_resource_reader(&cx, &[&viewer]);
                 for limit in [1, 2, 10] {
                     let stale = parse_json(
                         &views_acks_stale(
@@ -12348,7 +12378,7 @@ mod resource_shape_tests {
                 )
                 .expect("poison message metadata");
 
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = owned_seeded_resource_reader(&cx, &[&sender, &recipient]);
                 let project_ref = project.human_key.clone();
 
                 let message_details_value = parse_json(
@@ -12493,7 +12523,7 @@ mod resource_shape_tests {
                 )
                 .expect("age message for overdue/stale views");
 
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = owned_seeded_resource_reader(&cx, &[&sender, &recipient]);
                 let project_ref = project.human_key.clone();
                 let sender_lookup = sender.name.to_ascii_lowercase();
                 let recipient_lookup = recipient.name.to_ascii_lowercase();
@@ -12618,7 +12648,7 @@ mod resource_shape_tests {
                 )
                 .expect("age message for overdue/stale views");
 
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = owned_seeded_resource_reader(&cx, &[&sender, &recipient]);
                 let project_ref = project.slug.to_ascii_uppercase();
 
                 let project_details_value = parse_json(
