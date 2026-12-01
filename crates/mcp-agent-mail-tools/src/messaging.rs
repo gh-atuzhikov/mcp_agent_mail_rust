@@ -9123,23 +9123,12 @@ mod tests {
                             1,
                             fastmcp_core::SessionState::new(),
                         );
-                        crate::register_agent(
-                            &ctx,
-                            project.human_key.clone(),
-                            sender.program.clone(),
-                            sender.model.clone(),
-                            Some(sender.name.clone()),
-                            Some(sender.task_description.clone()),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(false),
-                            sender.registration_token.clone(),
-                        )
-                        .await
-                        .expect("a current private credential re-establishes the fixture session");
+                        // R1 admission fixture: the prior iteration deliberately
+                        // replaced the DB incarnation. Bind that actual row,
+                        // without claiming public registration may overwrite
+                        // the surviving old archive identity. Real HTTP/stdio
+                        // registration tests cover credential issuance/reconnect.
+                        crate::session_identity::bind(&ctx, &sender);
                         let key = keyed.then(|| format!("session-incarnation-{mode}"));
                         let parent = is_reply.then_some(original.id.unwrap());
                         let first = if replay {
@@ -9229,30 +9218,14 @@ mod tests {
                             "{mode} must not publish messages, recipients, events or keys"
                         );
 
-                        // A session legitimately established for the replacement
-                        // can still use the same request/key. Refusal must leave
-                        // the transaction reusable and the original receipt intact.
+                        // A fixture session owning the actual replacement can
+                        // use the same request/key. Refusal must leave the
+                        // transaction reusable and original receipt intact.
                         let replacement = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
                             .await
                             .into_result()
                             .expect("replacement profile");
-                        crate::register_agent(
-                            &ctx,
-                            project.human_key.clone(),
-                            replacement.program.clone(),
-                            replacement.model.clone(),
-                            Some(replacement.name.clone()),
-                            Some(replacement.task_description.clone()),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some(false),
-                            replacement.registration_token.clone(),
-                        )
-                        .await
-                        .expect("the replacement's current credential proves reconnect ownership");
+                        crate::session_identity::bind(&ctx, &replacement);
                         let accepted = bearer_admission_call(
                             &ctx,
                             &project,
