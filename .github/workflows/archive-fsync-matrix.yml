@@ -231,7 +231,7 @@ jobs:
       matrix:
         fs: [ext4-ordered, ext4-journal, xfs, btrfs, tmpfs]
     env:
-      MATRIX_OUTPUT_DIR: tests/artifacts/perf/archive_fsync_matrix/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.fs }}
+      MATRIX_OUTPUT_DIR: ${{ github.workspace }}/tests/artifacts/perf/archive_fsync_matrix/${{ github.run_id }}-${{ github.run_attempt }}/${{ matrix.fs }}
     steps:
       - uses: actions/checkout@v4
 
@@ -270,7 +270,7 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 35
     env:
-      MATRIX_OUTPUT_DIR: tests/artifacts/perf/archive_fsync_matrix/${{ github.run_id }}-${{ github.run_attempt }}/apfs
+      MATRIX_OUTPUT_DIR: ${{ github.workspace }}/tests/artifacts/perf/archive_fsync_matrix/${{ github.run_id }}-${{ github.run_attempt }}/apfs
     steps:
       - uses: actions/checkout@v4
 
