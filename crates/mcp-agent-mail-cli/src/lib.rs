@@ -27369,6 +27369,7 @@ fn handle_bench(
 
     let mut bench_env = std::collections::BTreeMap::new();
     let mut seed_report = None;
+    let mut bench_project_key = None;
     let mut temp_workspace: Option<tempfile::TempDir> = None;
     if needs_seeded_db {
         let workspace_override = std::env::var_os("AM_BENCH_WORKSPACE")
@@ -27387,7 +27388,17 @@ fn handle_bench(
             temp_workspace = Some(workspace);
             path
         };
+        let workspace_path = workspace_path
+            .canonicalize()
+            .map_err(|err| CliError::Other(format!("failed to resolve bench workspace: {err}")))?;
         let db_path = workspace_path.join("bench.sqlite3");
+        let project_path = workspace_path.join("project");
+        std::fs::create_dir_all(&project_path).map_err(|err| {
+            CliError::Other(format!("failed to create bench project directory: {err}"))
+        })?;
+        let project_path = project_path.canonicalize().map_err(|err| {
+            CliError::Other(format!("failed to resolve bench project directory: {err}"))
+        })?;
         let storage_root = workspace_path.join("archive");
         std::fs::create_dir_all(&storage_root).map_err(|err| {
             CliError::Other(format!("failed to create bench archive root: {err}"))
@@ -27395,8 +27406,14 @@ fn handle_bench(
         let database_url = format!("sqlite:///{}", db_path.display());
         let conn =
             open_db_sync_with_database_url_and_storage_root(&database_url, Some(&storage_root))?;
-        let report = bench::seed_bench_database(&conn, false)
+        let report = bench::seed_bench_database(&conn, &project_path, false)
             .map_err(|err| CliError::Other(format!("benchmark seed failed: {err}")))?;
+        let sender_token = bench::bench_sender_token(&conn, report.project_id)
+            .map_err(|err| CliError::Other(format!("benchmark sender proof failed: {err}")))?;
+        let project_key = project_path.to_string_lossy().into_owned();
+        bench_env.insert("PROJECT_ALLOWED_ROOTS".to_string(), project_key.clone());
+        bench_env.insert(AGENT_MAIL_SENDER_TOKEN_ENV.to_string(), sender_token);
+        bench_project_key = Some(project_key);
         bench_env.insert("DATABASE_URL".to_string(), database_url);
         bench_env.insert(
             "STORAGE_ROOT".to_string(),
@@ -27417,6 +27434,18 @@ fn handle_bench(
         let mut command = vec![executable.clone()];
         command.extend(cfg.command.iter().cloned());
         let command_display = command.join(" ");
+        if cfg.requires_seeded_db {
+            // Keep the logical template in signatures/reports; only execution
+            // uses this run's existing, explicitly authorized private directory.
+            let project_key = bench_project_key
+                .as_ref()
+                .expect("seeded benchmark project");
+            for argument in &mut command {
+                if argument.as_str() == bench::BENCH_PROJECT_HUMAN_KEY {
+                    argument.clone_from(project_key);
+                }
+            }
+        }
         let mut benchmark_env = bench_env.clone();
         benchmark_env.extend(cfg.env.clone());
         if cfg.requires_seeded_db {
