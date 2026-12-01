@@ -8376,7 +8376,7 @@ mod tests {
                             1 => {
                                 reply_message(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     message_id,
                                     "GreenStone".to_string(),
                                     "cancelled reply".to_string(),
@@ -8396,7 +8396,7 @@ mod tests {
                             2 => {
                                 acknowledge_message(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     "GreenStone".to_string(),
                                     message_id,
                                     None,
@@ -8406,7 +8406,7 @@ mod tests {
                             3 => {
                                 crate::file_reservation_paths(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     "BlueLake".to_string(),
                                     vec!["src/new.rs".to_string()],
                                     Some(3600),
@@ -8419,7 +8419,7 @@ mod tests {
                             4 => {
                                 crate::release_file_reservations(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     "BlueLake".to_string(),
                                     None,
                                     None,
@@ -8429,7 +8429,7 @@ mod tests {
                             5 => {
                                 crate::renew_file_reservations(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     "BlueLake".to_string(),
                                     Some(3600),
                                     None,
@@ -8440,7 +8440,7 @@ mod tests {
                             6 => {
                                 crate::force_release_file_reservation(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     "GreenStone".to_string(),
                                     reservation_id,
                                     None,
@@ -8451,17 +8451,17 @@ mod tests {
                             7 => {
                                 mark_message_read(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     "GreenStone".to_string(),
                                     message_id,
                                 )
                                 .await
                             }
-                            8 => crate::ensure_project(&ctx, project_key.to_string(), None).await,
+                            8 => crate::ensure_project(&ctx, project_key.clone(), None).await,
                             _ => {
                                 crate::register_agent(
                                     &ctx,
-                                    project_key.to_string(),
+                                    project_key.clone(),
                                     "codex-cli".to_string(),
                                     "gpt-5".to_string(),
                                     Some("RedCloud".to_string()),
@@ -10910,7 +10910,7 @@ mod tests {
                     );
                 }
 
-                let ctx = McpContext::with_state(Cx::for_testing(), 7, recipient_state.clone());
+                let ctx = McpContext::with_state(Cx::for_testing(), 7, recipient_state);
                 let replay: Value = serde_json::from_str(
                     &runtime
                         .block_on(acknowledge_message(
@@ -12128,10 +12128,9 @@ mod tests {
                         .expect_err("unresolved ownership must not queue an acknowledgement");
                     }
                     let config = Config::get();
-                    assert!(
-                        crate::degraded_intents::read_queued_ack_intents(&config)
-                            .unwrap()
-                            .is_empty()
+                    assert_eq!(
+                        crate::degraded_intents::read_queued_ack_intents(&config).unwrap(),
+                        [] as [crate::degraded_intents::QueuedAckIntent; 0]
                     );
                     // Seed previously accepted intents to retain the independent
                     // replay/idempotency matrix. The real authorized producer is

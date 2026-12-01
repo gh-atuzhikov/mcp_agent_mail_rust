@@ -5468,7 +5468,10 @@ mod tests {
             let ctx =
                 McpContext::with_state(Cx::for_testing(), 1, fastmcp_core::SessionState::new());
             crate::session_identity::bind(&ctx, &agent);
-            assert!(crate::session_identity::session_bindings(&ctx).is_empty());
+            assert_eq!(
+                crate::session_identity::session_bindings(&ctx),
+                [] as [crate::session_identity::SessionBinding; 0]
+            );
             for missing in [None, Some("")] {
                 let error = authorize_agent_registration(&ctx, &agent, missing)
                     .expect_err("disabling binding never grants ownership");

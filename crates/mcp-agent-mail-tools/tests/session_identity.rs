@@ -1142,7 +1142,10 @@ fn reconnect_requires_the_current_private_registration_token() {
                 serde_json::to_value(stored_agent(&cx, &project, "BlueLake").await).unwrap(),
                 before
             );
-            assert!(mcp_agent_mail_tools::session_identity::session_bindings(&attacker).is_empty());
+            assert_eq!(
+                mcp_agent_mail_tools::session_identity::session_bindings(&attacker),
+                [] as [mcp_agent_mail_tools::session_identity::SessionBinding; 0]
+            );
         }
         register_agent(
             &reconnect,
