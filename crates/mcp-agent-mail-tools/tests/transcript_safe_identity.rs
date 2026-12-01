@@ -293,7 +293,7 @@ fn send_message_null_auto_contact_contract() {
         let text = tool_result_text(&call_result.content);
         let payload = parse(&text);
         assert_eq!(
-            payload["count"].as_i64(),
+            payload["target_outcomes"].as_array().map(Vec::len),
             Some(1),
             "explicit null must take the server-default path and deliver: {payload}"
         );
@@ -319,7 +319,7 @@ fn send_message_null_auto_contact_contract() {
         let text = tool_result_text(&call_result.content);
         let payload = parse(&text);
         assert_eq!(
-            payload["count"].as_i64(),
+            payload["target_outcomes"].as_array().map(Vec::len),
             Some(1),
             "send must deliver to the one recipient: {payload}"
         );
@@ -349,7 +349,10 @@ fn send_message_null_auto_contact_contract() {
         .await
         .expect("direct send with None auto_contact_if_blocked");
         let direct_payload = parse(&direct);
-        assert_eq!(direct_payload["count"].as_i64(), Some(1));
+        assert_eq!(
+            direct_payload["target_outcomes"].as_array().map(Vec::len),
+            Some(1)
+        );
     });
 }
 

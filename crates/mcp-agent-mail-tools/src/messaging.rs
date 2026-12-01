@@ -6833,15 +6833,16 @@ mod tests {
     fn seed_handled_archive_inbox(
         mailbox: &crate::test_support::IsolatedMailbox,
         checkpoint: bool,
-    ) -> (std::path::PathBuf, Vec<u8>) {
+    ) -> (std::path::PathBuf, Vec<u8>, AgentRow) {
         let config = Config::from_env();
+        let project_key = mailbox.project_key("archive-receipt-loss");
         mcp_agent_mail_storage::ensure_archive_root(&config).expect("archive root");
         let project = mailbox.storage_root.join("projects/archive-receipt-loss");
         let messages = project.join("messages/2026/01");
         std::fs::create_dir_all(&messages).unwrap();
         std::fs::write(
             project.join("project.json"),
-            r#"{"human_key":"/archive-receipt-loss"}"#,
+            json!({"human_key": project_key}).to_string(),
         )
         .unwrap();
         for name in ["GreenCastle", "BlueLake"] {
@@ -6864,9 +6865,26 @@ mod tests {
         .unwrap();
         mcp_agent_mail_db::reconstruct_from_archive(&mailbox.database_path, &mailbox.storage_root)
             .expect("seed the real mailbox before losing its live path");
+        // Capture only the canonical actor fixture before losing the database.
+        // Registration ownership is exercised by the real-tool acceptance
+        // tests; opening a resident tool write pool here would mask this outage.
         let source =
             mcp_agent_mail_db::CanonicalDbConn::open_file(mailbox.database_path.to_str().unwrap())
                 .unwrap();
+        let actors = source
+            .query_sync(
+                "SELECT id, project_id, name, inception_ts FROM agents WHERE name = 'BlueLake'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(actors.len(), 1);
+        let actor = AgentRow {
+            id: Some(actors[0].get_named("id").unwrap()),
+            project_id: actors[0].get_named("project_id").unwrap(),
+            name: actors[0].get_named("name").unwrap(),
+            inception_ts: actors[0].get_named("inception_ts").unwrap(),
+            ..AgentRow::default()
+        };
         source
             .execute_raw("UPDATE message_recipients SET read_ts = 1000000, ack_ts = 2000000")
             .unwrap();
@@ -6888,21 +6906,25 @@ mod tests {
         let retained_source = mailbox.database_path.with_extension("retained.sqlite3");
         std::fs::rename(&mailbox.database_path, &retained_source).unwrap();
         let source_before = std::fs::read(&retained_source).unwrap();
-        (retained_source, source_before)
+        (retained_source, source_before, actor)
     }
 
     #[test]
     fn fetch_inbox_archive_fallback_refuses_unknown_receipts_but_keeps_history() {
         with_messaging_mailbox(&[], |mailbox| {
-            let (retained_source, source_before) = seed_handled_archive_inbox(mailbox, false);
+            let (retained_source, source_before, actor) =
+                seed_handled_archive_inbox(mailbox, false);
+            let project_key = mailbox.project_key("archive-receipt-loss");
 
             let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
             runtime.block_on(async {
-                let ctx = McpContext::new(Cx::for_testing(), 1);
+                let ctx =
+                    McpContext::with_state(Cx::for_testing(), 1, fastmcp_core::SessionState::new());
+                crate::session_identity::bind(&ctx, &actor);
                 for (unread, overdue) in [(true, false), (false, true), (true, true)] {
                     let error = fetch_inbox(
                         &ctx,
-                        "/archive-receipt-loss".to_string(),
+                        project_key.clone(),
                         "BlueLake".to_string(),
                         None,
                         None,
@@ -6922,7 +6944,7 @@ mod tests {
                 }
                 let history = fetch_inbox(
                     &ctx,
-                    "/archive-receipt-loss".to_string(),
+                    project_key.clone(),
                     "BlueLake".to_string(),
                     None,
                     None,
@@ -6956,13 +6978,16 @@ mod tests {
     #[test]
     fn fetch_inbox_archive_checkpoint_preserves_receipt_filtered_reads() {
         with_messaging_mailbox(&[], |mailbox| {
-            let (retained_source, source_before) = seed_handled_archive_inbox(mailbox, true);
+            let (retained_source, source_before, actor) = seed_handled_archive_inbox(mailbox, true);
+            let project_key = mailbox.project_key("archive-receipt-loss");
             let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
             runtime.block_on(async {
-                let ctx = McpContext::new(Cx::for_testing(), 1);
+                let ctx =
+                    McpContext::with_state(Cx::for_testing(), 1, fastmcp_core::SessionState::new());
+                crate::session_identity::bind(&ctx, &actor);
                 let history = fetch_inbox(
                     &ctx,
-                    "/archive-receipt-loss".to_string(),
+                    project_key.clone(),
                     "BlueLake".to_string(),
                     None,
                     None,
@@ -6984,7 +7009,7 @@ mod tests {
                 for (unread, overdue) in [(true, false), (false, true), (true, true)] {
                     let filtered = fetch_inbox(
                         &ctx,
-                        "/archive-receipt-loss".to_string(),
+                        project_key.clone(),
                         "BlueLake".to_string(),
                         None,
                         None,
@@ -7015,12 +7040,14 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn historical_inbox_actions_and_bulk_cleanup_preserve_inactive_activity() {
-        with_messaging_mailbox(&[("MESSAGING_SESSION_IDENTITY", "true")], |_mailbox| {
+        with_messaging_mailbox(&[("MESSAGING_SESSION_IDENTITY", "true")], |mailbox| {
             let rt = RuntimeBuilder::current_thread().build().expect("runtime");
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime context");
                 let pool = get_db_pool().expect("hot authoritative pool");
-                let project = ensure_project_row(&cx, &pool, "/historical-activity").await;
+                let project =
+                    ensure_project_row(&cx, &pool, &mailbox.project_key("historical-activity"))
+                        .await;
                 let project_id = project.id.unwrap();
                 for (lifecycle, action, name) in [
                     ("active", "bulk", "BlueLake"),
@@ -7033,7 +7060,9 @@ mod tests {
                     ("retired", "ack", "CopperWolf"),
                     ("deregistered", "ack", "SilverOtter"),
                 ] {
-                    let agent = register_agent_row(&cx, &pool, project_id, name).await;
+                    let ctx =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    let agent = register_actor(&ctx, &project, name).await;
                     let agent_id = agent.id.unwrap();
                     let message_id = create_ack_test_message(
                         &cx,
@@ -7080,9 +7109,6 @@ mod tests {
                         .into_result()
                         .expect("historical profile");
                     assert!(queries::agent_touch_due(&pool, agent_id));
-                    let ctx =
-                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(&ctx, &before);
                     let response = match action {
                         "bulk" => {
                             mark_all_read(&ctx, project.human_key.clone(), name.into(), None, None)
@@ -7194,16 +7220,17 @@ mod tests {
             let rt = RuntimeBuilder::current_thread().build().expect("runtime");
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime installs inbox receipt test context");
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                 prepare_receipt_schema(&cx, database_path).await;
                 let pool = DbPool::new(&DbPoolConfig {
                     database_url: database_url.clone(),
                     ..DbPoolConfig::default()
                 })
                 .expect("live database pool");
-                let project = ensure_project_row(&cx, &pool, "/live-inbox-receipts").await;
-                let recipient =
-                    register_agent_row(&cx, &pool, project.id.unwrap(), "BlueLake").await;
+                let project =
+                    ensure_project_row(&cx, &pool, &mailbox.project_key("live-inbox-receipts"))
+                        .await;
+                let recipient = register_actor(&ctx, &project, "BlueLake").await;
                 let message = match queries::create_message_with_recipients(
                     &cx,
                     &pool,
@@ -7292,11 +7319,10 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn fetch_inbox_cancelled_after_query_preserves_both_unread_lanes_and_signal() {
-        const PROJECT: &str = "/cancelled-inbox-receipts";
-        async fn consume(ctx: &McpContext) -> McpResult<String> {
+        async fn consume(ctx: &McpContext, project_key: &str) -> McpResult<String> {
             fetch_inbox(
                 ctx,
-                PROJECT.to_string(),
+                project_key.to_string(),
                 "BlueLake".to_string(),
                 None,
                 None,
@@ -7324,10 +7350,13 @@ mod tests {
             rt.block_on(async {
                 let cx = Cx::current().expect("fixture context");
                 let pool = DbPool::new(&DbPoolConfig::from_env()).expect("fixture pool");
-                let project = ensure_project_row(&cx, &pool, PROJECT).await;
+                let project_key = mailbox.project_key("cancelled-inbox-receipts");
+                let project = ensure_project_row(&cx, &pool, &project_key).await;
                 let project_id = project.id.unwrap();
                 let sender = register_agent_row(&cx, &pool, project_id, "RedFox").await;
-                let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                let state = fastmcp_core::SessionState::new();
+                let owner = McpContext::with_state(cx.clone(), 1, state.clone());
+                let recipient = register_actor(&owner, &project, "BlueLake").await;
                 let agent_id = recipient.id.unwrap();
                 let mut message_ids = Vec::new();
                 for shared in [false, true] {
@@ -7371,7 +7400,7 @@ mod tests {
 
                 for ending in ["token", "scope", "deadline", "ambient"] {
                     let request_cx = Cx::for_testing();
-                    let (ctx, lease) = McpContext::new(request_cx.clone(), 1)
+                    let (ctx, lease) = McpContext::with_state(request_cx.clone(), 1, state.clone())
                         .begin_request_scope()
                         .expect("request scope");
                     let mut lease = Some(lease);
@@ -7393,7 +7422,7 @@ mod tests {
                             _ => ambient_cx.set_cancel_requested(true),
                         }));
                     });
-                    let error = consume(&ctx)
+                    let error = consume(&ctx, &project_key)
                         .await
                         .expect_err("a materialized page must not consume after cancellation");
                     assert_eq!(error.code, McpErrorCode::RequestCancelled, "{ending}");
@@ -7443,9 +7472,9 @@ mod tests {
                 })
                 .unwrap();
 
-                let live = McpContext::new(Cx::for_testing(), 2);
+                let live = McpContext::with_state(Cx::for_testing(), 2, state);
                 let response: Value = serde_json::from_str(
-                    &consume(&live)
+                    &consume(&live, &project_key)
                         .await
                         .expect("live retry consumes both lanes"),
                 )
@@ -7484,7 +7513,7 @@ mod tests {
             let rt = RuntimeBuilder::current_thread().build().expect("runtime");
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime context");
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                 prepare_receipt_schema(&cx, &mailbox.database_path).await;
                 let pool = DbPool::new(&DbPoolConfig {
                     database_url: mailbox.database_url.clone(),
@@ -7492,10 +7521,10 @@ mod tests {
                     ..DbPoolConfig::default()
                 })
                 .expect("live database pool");
-                let project = ensure_project_row(&cx, &pool, "/inbox-recovery-failure").await;
+                let project = ensure_project_row(&cx, &pool, &mailbox.project_key("inbox-recovery-failure")).await;
                 let project_id = project.id.unwrap();
                 let sender = register_agent_row(&cx, &pool, project_id, "RedFox").await;
-                let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                let recipient = register_actor(&ctx, &project, "BlueLake").await;
                 let agent_id = recipient.id.unwrap();
                 let active = mailbox.storage_root.join("recovery-state/active.json");
                 let manifest = std::fs::read(&active).expect("completed recovery checkpoint");
@@ -7594,12 +7623,12 @@ mod tests {
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime context");
                 prepare_receipt_schema(&cx, &mailbox.database_path).await;
-                let ctx = McpContext::new(cx.clone(), 1);
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                 let pool = DbPool::new(&DbPoolConfig::from_env()).expect("native fixture pool");
-                let project = ensure_project_row(&cx, &pool, "/mixed-receipt-refusal").await;
+                let project = ensure_project_row(&cx, &pool, &mailbox.project_key("mixed-receipt-refusal")).await;
                 let project_id = project.id.unwrap();
                 let sender = register_agent_row(&cx, &pool, project_id, "RedFox").await;
-                let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                let recipient = register_actor(&ctx, &project, "BlueLake").await;
                 let agent_id = recipient.id.unwrap();
                 let mut ids = Vec::new();
                 for shared in [false, true] {
@@ -7682,7 +7711,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn gh404_consuming_inbox_defers_both_receipt_lanes_during_promotion() {
         const CHILD: &str = "AM_TEST_GH404_CONSUMING_INBOX_PROMOTION_CHILD";
-        const PROJECT: &str = "/inbox-recovery-admission";
         let thread = std::thread::current();
         let name = thread.name().expect("named test");
         if std::env::var(CHILD).as_deref() != Ok(name) {
@@ -7701,10 +7729,10 @@ mod tests {
             return;
         }
 
-        async fn fetch(ctx: &McpContext, consume: bool) -> McpResult<String> {
+        async fn fetch(ctx: &McpContext, project_key: &str, consume: bool) -> McpResult<String> {
             fetch_inbox(
                 ctx,
-                PROJECT.to_string(),
+                project_key.to_string(),
                 "BlueLake".to_string(),
                 None,
                 None,
@@ -7720,11 +7748,14 @@ mod tests {
 
         with_messaging_mailbox(&[], |mailbox| {
             let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            let project_key = mailbox.project_key("inbox-recovery-admission");
+            let state = fastmcp_core::SessionState::new();
             let (agent_id, message_ids) = runtime.block_on(async {
                 let cx = Cx::current().expect("fixture context");
                 let pool = DbPool::new(&DbPoolConfig::from_env()).expect("fixture pool");
-                let project = ensure_project_row(&cx, &pool, PROJECT).await;
-                let agent = register_agent_row(&cx, &pool, project.id.unwrap(), "BlueLake").await;
+                let project = ensure_project_row(&cx, &pool, &project_key).await;
+                let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                let agent = register_actor(&ctx, &project, "BlueLake").await;
                 let sender = register_agent_row(&cx, &pool, project.id.unwrap(), "RedFox").await;
                 let agent_id = agent.id.unwrap();
                 let mut message_ids = Vec::new();
@@ -7761,19 +7792,22 @@ mod tests {
                 (agent_id, message_ids)
             });
             let _read_pool = crate::tool_util::get_live_read_db_pool().expect("retain read pool");
-            let ctx = McpContext::new(Cx::for_testing(), 1);
+            let ctx = McpContext::with_state(Cx::for_testing(), 1, state.clone());
             runtime
-                .block_on(fetch(&ctx, false))
+                .block_on(fetch(&ctx, &project_key, false))
                 .expect("warm a non-consuming read");
             let owner = mcp_agent_mail_db::write_barrier::try_acquire_promotion_barrier_if_idle()
                 .expect("hold recovery promotion");
             let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let reader_project = project_key.clone();
             let reader = std::thread::spawn(move || {
                 let runtime = RuntimeBuilder::current_thread()
                     .build()
                     .expect("reader runtime");
-                let ctx = McpContext::new(Cx::for_testing(), 2);
-                done_tx.send(runtime.block_on(fetch(&ctx, true))).unwrap();
+                let ctx = McpContext::with_state(Cx::for_testing(), 2, state);
+                done_tx
+                    .send(runtime.block_on(fetch(&ctx, &reader_project, true)))
+                    .unwrap();
             });
             let refused = done_rx.recv_timeout(std::time::Duration::from_secs(2));
             let conn =
@@ -7805,7 +7839,7 @@ mod tests {
             );
             let retried: Value = serde_json::from_str(
                 &runtime
-                    .block_on(fetch(&ctx, true))
+                    .block_on(fetch(&ctx, &project_key, true))
                     .expect("retry once promotion ends"),
             )
             .unwrap();
@@ -7859,10 +7893,10 @@ mod tests {
             return;
         }
 
-        async fn peek(ctx: &McpContext) -> McpResult<String> {
+        async fn peek(ctx: &McpContext, project_key: &str) -> McpResult<String> {
             fetch_inbox(
                 ctx,
-                "/inbox-activity-admission".to_string(),
+                project_key.to_string(),
                 "BlueLake".to_string(),
                 None,
                 None,
@@ -7886,12 +7920,15 @@ mod tests {
             use std::time::{Duration, Instant};
 
             let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            let project_key = mailbox.project_key("inbox-activity-admission");
             // Seed a real initialized mailbox without publishing a cached
             // write pool. The read lane must remain useful in that state.
-            let (recipient_id, message_id) = runtime.block_on(async {
+            // The canonical actor binding below is a scoped fixture: real
+            // registration ownership is covered by tool acceptance tests.
+            let (recipient, message_id) = runtime.block_on(async {
                 let cx = Cx::current().expect("fixture context");
                 let pool = DbPool::new(&DbPoolConfig::from_env()).expect("fixture pool");
-                let project = ensure_project_row(&cx, &pool, "/inbox-activity-admission").await;
+                let project = ensure_project_row(&cx, &pool, &project_key).await;
                 let recipient =
                     register_agent_row(&cx, &pool, project.id.unwrap(), "BlueLake").await;
                 let recipient_id = recipient.id.unwrap();
@@ -7903,8 +7940,9 @@ mod tests {
                     &[(recipient_id, "to")],
                 )
                 .await;
-                (recipient_id, message_id)
+                (recipient, message_id)
             });
+            let recipient_id = recipient.id.unwrap();
             let conn =
                 mcp_agent_mail_db::DbConn::open_file(mailbox.database_path.to_str().unwrap())
                     .expect("seed activity timestamp");
@@ -7924,12 +7962,18 @@ mod tests {
             });
             let (done_tx, done_rx) = mpsc::channel();
             let started = Instant::now();
+            let reader_project = project_key.clone();
+            let reader_actor = recipient.clone();
             let reader = std::thread::spawn(move || {
                 let runtime = RuntimeBuilder::current_thread()
                     .build()
                     .expect("read runtime");
-                let ctx = McpContext::new(Cx::for_testing(), 1);
-                done_tx.send(runtime.block_on(peek(&ctx))).unwrap();
+                let ctx =
+                    McpContext::with_state(Cx::for_testing(), 1, fastmcp_core::SessionState::new());
+                crate::session_identity::bind(&ctx, &reader_actor);
+                done_tx
+                    .send(runtime.block_on(peek(&ctx, &reader_project)))
+                    .unwrap();
             });
             let response = done_rx.recv_timeout(Duration::from_secs(2));
             let elapsed = started.elapsed();
@@ -7997,8 +8041,12 @@ mod tests {
             // A later read still records activity once ordinary write
             // admission and a hot authoritative pool are both available.
             drop(get_db_pool().expect("normal writer can warm the pool"));
-            let ctx = McpContext::new(Cx::for_testing(), 2);
-            runtime.block_on(peek(&ctx)).expect("subsequent inbox read");
+            let ctx =
+                McpContext::with_state(Cx::for_testing(), 2, fastmcp_core::SessionState::new());
+            crate::session_identity::bind(&ctx, &recipient);
+            runtime
+                .block_on(peek(&ctx, &project_key))
+                .expect("subsequent inbox read");
             let (activity, receipts) = read_persisted_state();
             assert!(activity > 1);
             assert_eq!(receipts, vec![(message_id, None, None)]);
@@ -8117,11 +8165,11 @@ mod tests {
                 let response_json: serde_json::Value =
                     serde_json::from_str(&response).expect("parse send response");
                 assert_eq!(
-                    response_json["count"].as_i64(),
+                    response_json["target_outcomes"].as_array().map(Vec::len),
                     Some(1),
                     "exactly one delivery expected: {response_json}"
                 );
-                let message_id = response_json["deliveries"][0]["payload"]["id"]
+                let message_id = response_json["message_id"]
                     .as_i64()
                     .expect("message id in response");
                 assert!(message_id > 0);
@@ -8265,15 +8313,17 @@ mod tests {
             let runtime = RuntimeBuilder::current_thread()
                 .build()
                 .expect("fixture runtime");
-            let project_key = "/data/projects/coordination-admission-cancel";
+            let project_key = mailbox.project_key("coordination-admission-cancel");
+            let state = fastmcp_core::SessionState::new();
             let (message_id, reservation_id, reservation_expires, engine) =
                 runtime.block_on(async {
                     let cx = Cx::current().expect("fixture context");
                     let pool = get_db_pool().expect("warm configured mailbox");
-                    let project = ensure_project_row(&cx, &pool, project_key).await;
+                    let project = ensure_project_row(&cx, &pool, &project_key).await;
                     let project_id = project.id.unwrap();
-                    let sender = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
-                    let recipient = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
+                    let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                    let sender = register_actor(&ctx, &project, "BlueLake").await;
+                    let recipient = register_actor(&ctx, &project, "GreenStone").await;
                     let message_id = create_ack_test_message(
                         &cx,
                         &pool,
@@ -8310,8 +8360,9 @@ mod tests {
             let mut requests = Vec::new();
             let mut request_contexts = Vec::new();
             for operation in 0..10 {
-                let ctx = McpContext::new(request_cx.clone(), operation + 1);
+                let ctx = McpContext::with_state(request_cx.clone(), operation + 1, state.clone());
                 request_contexts.push(ctx.clone());
+                let project_key = project_key.clone();
                 let start = Arc::clone(&start);
                 let done_tx = done_tx.clone();
                 requests.push(std::thread::spawn(move || {
@@ -8321,7 +8372,7 @@ mod tests {
                     start.wait();
                     let result = runtime.block_on(async {
                         match operation {
-                            0 => send_probe(&ctx, project_key).await,
+                            0 => send_probe(&ctx, &project_key).await,
                             1 => {
                                 reply_message(
                                     &ctx,
@@ -8569,13 +8620,13 @@ mod tests {
             );
             mcp_agent_mail_db::close_db_conn(conn, "cancelled coordination state witness");
 
-            let ctx = McpContext::new(Cx::for_testing(), 11);
+            let ctx = McpContext::with_state(Cx::for_testing(), 11, state);
             let response = runtime
-                .block_on(send_probe(&ctx, project_key))
+                .block_on(send_probe(&ctx, &project_key))
                 .expect("fresh send completes after recovery releases admission");
             let response: serde_json::Value = serde_json::from_str(&response).unwrap();
-            assert_eq!(response["count"], 1);
-            assert!(response["deliveries"][0]["payload"]["id"].as_i64().unwrap() > message_id);
+            assert_eq!(response["target_outcomes"].as_array().unwrap().len(), 1);
+            assert!(response["message_id"].as_i64().unwrap() > message_id);
         });
     }
 
@@ -8768,16 +8819,8 @@ mod tests {
                 .expect("multi-recipient send after replacement");
                 let sent: serde_json::Value =
                     serde_json::from_str(&sent).expect("parse send response");
-                assert_eq!(sent["count"].as_u64(), Some(1));
-                assert_eq!(
-                    sent["deliveries"][0]["payload"]["to"]
-                        .as_array()
-                        .map(Vec::len),
-                    Some(2)
-                );
-                let message_id = sent["deliveries"][0]["payload"]["id"]
-                    .as_i64()
-                    .expect("sent message id");
+                assert_eq!(sent["target_outcomes"].as_array().map(Vec::len), Some(2));
+                let message_id = sent["message_id"].as_i64().expect("sent message id");
                 let pool = get_db_pool().expect("delivery readback pool");
                 for recipient_id in [stable_id, replacement_id] {
                     let inbox =
@@ -9019,9 +9062,11 @@ mod tests {
                     let cx = Cx::current().expect("runtime context");
                     let pool = get_db_pool().expect("private test mailbox");
                     let project =
-                        ensure_project_row(&cx, &pool, "/data/projects/session-admission").await;
-                    let sender =
-                        register_agent_row(&cx, &pool, project.id.unwrap(), "BlueLake").await;
+                        ensure_project_row(&cx, &pool, &mailbox.project_key("session-admission"))
+                            .await;
+                    let original_owner =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    let sender = register_actor(&original_owner, &project, "BlueLake").await;
                     let recipient =
                         register_agent_row(&cx, &pool, project.id.unwrap(), "RedFox").await;
                     let original = queries::create_message_with_recipients(
@@ -9058,7 +9103,23 @@ mod tests {
                             1,
                             fastmcp_core::SessionState::new(),
                         );
-                        crate::session_identity::bind(&ctx, &sender);
+                        crate::register_agent(
+                            &ctx,
+                            project.human_key.clone(),
+                            sender.program.clone(),
+                            sender.model.clone(),
+                            Some(sender.name.clone()),
+                            sender.task_description.clone(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            sender.registration_token.clone(),
+                        )
+                        .await
+                        .expect("a current private credential re-establishes the fixture session");
                         let key = keyed.then(|| format!("session-incarnation-{mode}"));
                         let parent = is_reply.then_some(original.id.unwrap());
                         let first = if replay {
@@ -9155,7 +9216,23 @@ mod tests {
                             .await
                             .into_result()
                             .expect("replacement profile");
-                        crate::session_identity::bind(&ctx, &replacement);
+                        crate::register_agent(
+                            &ctx,
+                            project.human_key.clone(),
+                            replacement.program.clone(),
+                            replacement.model.clone(),
+                            Some(replacement.name.clone()),
+                            replacement.task_description.clone(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            replacement.registration_token.clone(),
+                        )
+                        .await
+                        .expect("the replacement's current credential proves reconnect ownership");
                         let accepted = bearer_admission_call(
                             &ctx,
                             &project,
@@ -9172,10 +9249,7 @@ mod tests {
                         assert_eq!(accepted["sender_verification"], "session");
                         if let Some(first) = first {
                             assert_eq!(accepted["idempotent_replay"], true);
-                            assert_eq!(
-                                accepted["deliveries"][0]["payload"]["id"],
-                                first["deliveries"][0]["payload"]["id"]
-                            );
+                            assert_eq!(accepted["message_id"], first["message_id"]);
                             assert_eq!(bearer_admission_counts(&cx, &pool).await, before);
                         } else {
                             assert!(accepted.get("idempotent_replay").is_none());
@@ -9204,7 +9278,7 @@ mod tests {
                     let ctx = McpContext::new(cx.clone(), 1);
                     let pool = get_db_pool().expect("private test mailbox");
                     let project =
-                        ensure_project_row(&cx, &pool, "/data/projects/bearer-admission").await;
+                        ensure_project_row(&cx, &pool, &mailbox.project_key("bearer-admission")).await;
                     let sender =
                         register_agent_row(&cx, &pool, project.id.unwrap(), "BlueLake").await;
                     let recipient =
@@ -9320,9 +9394,18 @@ mod tests {
                                 "{mode}/{transition} must not publish mail, recipients, events or keys",
                             );
 
-                            // The refusal must not poison the key or revoke trusted-local
-                            // access. A current bearer (or a tokenless local caller after
-                            // revocation) can still perform the same operation.
+                            // Revocation never creates tokenless actor authority.
+                            if replacement.is_none() {
+                                let error = bearer_admission_call(
+                                    &ctx, &project, &sender, &recipient, parent,
+                                    None, key.as_deref(),
+                                ).await.expect_err("revoked credentials require new ownership proof");
+                                assert_eq!(crate::tool_error_code(&error), Some("SESSION_IDENTITY_MISMATCH"));
+                                assert_eq!(bearer_admission_counts(&cx, &pool).await, before);
+                                continue;
+                            }
+                            // The refusal does not poison the key: a current
+                            // bearer can still perform the same operation.
                             let accepted = bearer_admission_call(
                                 &ctx, &project, &sender, &recipient, parent,
                                 replacement, key.as_deref(),
@@ -9331,7 +9414,7 @@ mod tests {
                             .expect("current authorization remains usable");
                             let accepted: Value =
                                 serde_json::from_str(&accepted).expect("accepted receipt");
-                            assert_eq!(accepted["verified_sender"], replacement.is_some());
+                            assert_eq!(accepted["verified_sender"], true);
                             if let Some(first) = first {
                                 assert_eq!(accepted["idempotent_replay"], true);
                                 assert_eq!(
@@ -9399,17 +9482,17 @@ mod tests {
         with_messaging_mailbox(
             &[
                 ("CONTACT_ENFORCEMENT_ENABLED", "0"),
-                ("MESSAGING_SESSION_IDENTITY", "false"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
             ],
             |mailbox| {
                 let rt = RuntimeBuilder::current_thread().build().expect("runtime");
                 rt.block_on(async {
                     let cx = Cx::current().expect("runtime context");
-                    let ctx = McpContext::new(cx.clone(), 1);
+                    let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let pool = get_db_pool().expect("private test mailbox");
-                    let source = ensure_project_row(&cx, &pool, "/data/projects/admission-source").await;
-                    let target = ensure_project_row(&cx, &pool, "/data/projects/admission-target").await;
-                    let sender = register_agent_row(&cx, &pool, source.id.unwrap(), "BlueLake").await;
+                    let source = ensure_project_row(&cx, &pool, &mailbox.project_key("admission-source")).await;
+                    let target = ensure_project_row(&cx, &pool, &mailbox.project_key("admission-target")).await;
+                    let sender = register_actor(&ctx, &source, "BlueLake").await;
                     let recipient = register_agent_row(&cx, &pool, target.id.unwrap(), "RedFox").await;
                     queries::request_contact(
                         &cx, &pool, source.id.unwrap(), sender.id.unwrap(),
@@ -9430,7 +9513,7 @@ mod tests {
                     };
                     let accepted: Value = serde_json::from_str(&send(None).await.expect("approved control send"))
                         .expect("send receipt");
-                    let original_id = accepted["deliveries"][0]["payload"]["id"].as_i64().expect("message id");
+                    let original_id = accepted["message_id"].as_i64().expect("message id");
 
                     for mode in ["send", "keyed_send", "reply"] {
                         queries::respond_contact(
@@ -9553,17 +9636,17 @@ mod tests {
             &[
                 ("CONTACT_ENFORCEMENT_ENABLED", "1"),
                 ("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", "0"),
-                ("MESSAGING_SESSION_IDENTITY", "false"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
             ],
             |mailbox| {
                 let rt = RuntimeBuilder::current_thread().build().expect("runtime");
                 rt.block_on(async {
                     let cx = Cx::current().expect("runtime context");
-                    let ctx = McpContext::new(cx.clone(), 1);
+                    let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let pool = get_db_pool().expect("private test mailbox");
-                    let project = ensure_project_row(&cx, &pool, "/data/projects/local-contact-admission").await;
+                    let project = ensure_project_row(&cx, &pool, &mailbox.project_key("local-contact-admission")).await;
                     let project_id = project.id.unwrap();
-                    let sender = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    let sender = register_actor(&ctx, &project, "BlueLake").await;
                     let recipient = register_agent_row(&cx, &pool, project_id, "RedFox").await;
                     let from = sender.id.unwrap();
                     let to = recipient.id.unwrap();
@@ -9684,16 +9767,8 @@ mod tests {
                                 ).await.expect("a committed replay creates no new mail"),
                             ).expect("replay receipt");
                             assert_eq!(replay["idempotent_replay"], true);
-                            let id = if mode == "reply" {
-                                &replay["id"]
-                            } else {
-                                &replay["deliveries"][0]["payload"]["id"]
-                            };
-                            let control_id = if mode == "reply" {
-                                &control["id"]
-                            } else {
-                                &control["deliveries"][0]["payload"]["id"]
-                            };
+                            let id = replay["message_id"].as_i64().expect("replayed message id");
+                            let control_id = control["message_id"].as_i64().expect("original message id");
                             assert_eq!(id, control_id);
                             assert_eq!(bearer_admission_counts(&cx, &pool).await, before);
                         }
@@ -9711,22 +9786,26 @@ mod tests {
                 &[
                     ("CONTACT_ENFORCEMENT_ENABLED", enabled),
                     ("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", "0"),
-                    ("MESSAGING_SESSION_IDENTITY", "false"),
+                    ("MESSAGING_SESSION_IDENTITY", "true"),
                 ],
-                |_| {
+                |mailbox| {
                     let rt = RuntimeBuilder::current_thread().build().expect("runtime");
                     rt.block_on(async {
                         let cx = Cx::current().expect("runtime context");
-                        let ctx = McpContext::new(cx.clone(), 1);
+                        let ctx = McpContext::with_state(
+                            cx.clone(),
+                            1,
+                            fastmcp_core::SessionState::new(),
+                        );
                         let pool = get_db_pool().expect("private test mailbox");
                         let project = ensure_project_row(
                             &cx,
                             &pool,
-                            "/data/projects/local-contact-compatibility",
+                            &mailbox.project_key("local-contact-compatibility"),
                         )
                         .await;
                         let project_id = project.id.unwrap();
-                        let sender = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                        let sender = register_actor(&ctx, &project, "BlueLake").await;
                         let recipient = register_agent_row(&cx, &pool, project_id, "RedFox").await;
                         let original = queries::create_message_with_recipients(
                             &cx,
