@@ -14691,6 +14691,7 @@ struct HealthProbeContention {
 }
 
 /// True only for an exhausted native family-staging contention witness.
+///
 /// Generic I/O failures, including unrelated `WouldBlock` errors, are not
 /// authority to retry diagnostics through a guarded logical snapshot.
 #[must_use]
