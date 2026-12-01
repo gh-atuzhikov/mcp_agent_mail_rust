@@ -9752,6 +9752,8 @@ fn write_sender_identity_token_record(
 ) -> CliResult<()> {
     let (project, agent) = sender_identity_key(project_key, agent_name);
     let path = sender_identity_state_path(config, &project, &agent);
+    #[cfg(unix)]
+    let directories = sender_identity_directory_sync_paths(&path)?;
     let record = SenderIdentityState {
         project_key: project,
         agent_name: agent,
@@ -9764,13 +9766,98 @@ fn write_sender_identity_token_record(
     // pairs only with a 64-bit hash collision; guard against a stale record for
     // a *different* pair by writing the canonical identity inside the file and
     // verifying it on read.
-    write_cache_file_atomically_if_safe(&path, content.as_bytes(), "sender identity state").map_err(
-        |error| {
+    write_cache_file_atomically_if_safe(&path, content.as_bytes(), "sender identity state")
+        .map_err(|error| {
             CliError::Other(format!(
                 "could not save private sender identity state: {error}"
             ))
-        },
-    )
+        })?;
+    #[cfg(unix)]
+    sync_sender_identity_directories(&directories).map_err(|error| {
+        CliError::Other(format!(
+            "sender identity state was saved, but directory durability could not be confirmed: {error}"
+        ))
+    })?;
+    // Non-Unix retains file-sync plus atomic rename only. Directory-entry and
+    // power-loss retention are not qualified by this portable cache writer.
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sender_identity_directory_sync_paths(path: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    if absolute
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sender identity path must not contain parent traversal",
+        ));
+    }
+    let parent = absolute.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "sender identity path must name a file",
+        )
+    })?;
+    let mut directories = Vec::new();
+    for directory in parent.ancestors() {
+        match std::fs::symlink_metadata(directory) {
+            Ok(metadata)
+                if metadata.file_type().is_dir()
+                    || (metadata.file_type().is_symlink()
+                        && is_trusted_system_directory_alias(directory)) =>
+            {
+                // Include the existing anchor: it must retain the first newly
+                // created directory entry. Canonicalize trusted OS aliases.
+                directories.push(directory.canonicalize()?);
+                return Ok(directories);
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "sender identity ancestor {} is not a real directory",
+                        directory.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                directories.push(directory.to_path_buf());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "sender identity path has no existing directory anchor",
+    ))
+}
+
+#[cfg(unix)]
+fn sync_sender_identity_directories(directories: &[PathBuf]) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    // Child first, then every newly created link through its existing anchor.
+    // File fsync alone does not establish retention of the completed rename.
+    for directory in directories {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                nix::libc::O_DIRECTORY
+                    | nix::libc::O_NOFOLLOW
+                    | nix::libc::O_CLOEXEC
+                    | nix::libc::O_NONBLOCK,
+            )
+            .open(directory)?
+            .sync_all()?;
+    }
+    Ok(())
 }
 
 /// Load a previously-persisted sender token for `(project_key, agent_name)`.
@@ -45797,6 +45884,77 @@ mod mail_server_cli_bridge_tests {
             load_sender_identity_token(&config, "/proj-c", "Agent3"),
             None
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sender_identity_save_syncs_new_directory_chain_and_retains_replacement() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let td = tempfile::tempdir().unwrap();
+        let anchor = td.path().canonicalize().unwrap();
+        let storage = anchor.join("new").join("archive");
+        let config = config_with_storage_root(&storage);
+        let path = super::sender_identity_state_path(&config, "fixture-project", "bluelake");
+        let directories = super::sender_identity_directory_sync_paths(&path).unwrap();
+        assert_eq!(
+            directories,
+            [
+                storage.join(".identity"),
+                storage.clone(),
+                anchor.join("new"),
+                anchor.clone()
+            ]
+        );
+        persist_sender_identity_token(
+            &config,
+            "fixture-project",
+            "BlueLake",
+            "original-private-proof",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            load_sender_identity_token(&config, "fixture-project", "BlueLake").as_deref(),
+            Some("original-private-proof")
+        );
+        assert_eq!(
+            super::sender_identity_directory_sync_paths(&path).unwrap(),
+            [storage.join(".identity")]
+        );
+        persist_sender_identity_token(
+            &config,
+            "fixture-project",
+            "BlueLake",
+            "replacement-private-proof",
+        )
+        .unwrap();
+        assert_eq!(
+            load_sender_identity_token(&config, "fixture-project", "BlueLake").as_deref(),
+            Some("replacement-private-proof")
+        );
+        super::write_sender_identity_token_record(&config, "fixture-project", "BlueLake", "")
+            .unwrap();
+        assert!(path.is_file(), "revocation retains its tokenless record");
+        assert_eq!(
+            load_sender_identity_token(&config, "fixture-project", "BlueLake"),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sender_identity_directory_barrier_reports_real_open_failure() {
+        let td = tempfile::tempdir().unwrap();
+        let file = td.path().join("not-a-directory");
+        std::fs::write(&file, b"retained witness").unwrap();
+        let error = super::sync_sender_identity_directories(std::slice::from_ref(&file))
+            .expect_err("a failed directory barrier must not report completion");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotADirectory);
+        assert_eq!(std::fs::read(file).unwrap(), b"retained witness");
     }
 
     #[test]

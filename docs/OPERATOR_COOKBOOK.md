@@ -711,6 +711,14 @@ For contact auto-accept, retain independent proofs for both actors and leave
 represent the target. `AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN` may refuse cache
 reuse, so deployments enforcing it need explicit private proof handling.
 
+On Unix, sender credential saves sync the file before atomic replacement, then
+sync the identity directory and newly created ancestor links through their
+existing directory anchor. A directory-sync error is reported even if the new
+record is already visible; a following requested mutation must not proceed as
+though credential retention succeeded. Other platforms retain file sync and
+atomic replacement, but directory-entry retention is unqualified. These source
+barriers and filesystem tests do not establish power-loss recovery on any OS.
+
 **Troubleshooting:** If the recipient is unknown, confirm the exact agent name
 with `am agents list --project "$PROJECT"`. Do not look for a broadcast flag;
 targeted delivery is the only supported path.
