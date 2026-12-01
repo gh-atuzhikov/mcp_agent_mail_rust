@@ -142,6 +142,35 @@ strict clippy rejected one missing semicolon in the new cost-cancellation
 assertion. That punctuation is corrected without changing the assertion or
 allowing the lint. Neither run qualifies the subsequent fixture changes.
 
+At `d350da3d`, Linux passed locked production, portable and all-target checks,
+strict clippy, formatting, real binary builds, installer boundaries and all
+nine actual-process stdio/HTTP security acceptance groups in run `46617526378`.
+Its full regression run exposed additional failures and remains unqualified.
+GitHub cancelled macOS before acquiring a runner, citing hosted arm64 capacity;
+no macOS test executed in that run. The service probes used isolated synthetic
+mailboxes and do not establish browser-engine or TLS-proxy behavior.
+
+The follow-up corrections preserve request-local ownership through a stateless
+macro's nested operations without granting it to later requests. The owned HTTP
+client still requires a valid initialize session ID; later responses may omit
+the echo, but any supplied echo must be valid, unique and match exactly. It also
+binds the returned project roster to the original request before credential
+lookup or rotation. A real-daemon negative case uses two separately approved
+projects with ambiguous encoded separators and requires refusal with both
+database credentials, private credential files and reservation counts unchanged.
+Exact remote paths and actual project slugs remain supported; differing absolute
+aliases require positive local canonical directory identity.
+
+Narrow fixture repairs checkpoint actual cursor authority before corruption,
+retain one authoritative setup credential, supply current shared-reservation
+proof, use a valid conflict-holder name, relocate the identity resource input
+to the already-approved private project and select HTTP proofs by canonical
+actor plus exact project. Expected security rejections and DB parity assertions
+remain. These changes require native execution; no corpus was regenerated.
+Compound registration macros can still commit a rotation before a later nested
+failure or lost response prevents the CLI from retaining it. The cookbook
+records that recovery limit; request-local ownership does not make them atomic.
+
 The fixture corrections retain precise rejection evidence: malformed tool
 arguments require typed root-validation errors, real registration precedes
 owned build-slot mutations, empty search scope returns no rows, and product
