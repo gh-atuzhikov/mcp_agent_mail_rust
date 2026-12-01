@@ -1,6 +1,7 @@
 //! End-to-end live-mailbox recovery under actual promotion/archive contention.
 
 use super::*;
+use crate::WbqFlushOutcome::{Drained, PersistenceFailed};
 use mcp_agent_mail_db::write_barrier::{
     DrainOutcome, acquire_promotion_barrier_draining, active_writer_count, begin_write_activity,
     try_acquire_promotion_barrier_if_idle,
@@ -134,15 +135,15 @@ pub(super) fn database_evidence(cx: &Cx, pool: &DbPool) -> Value {
 /// enqueue timestamp so the test exercises minutes of lag without sleeping
 /// for minutes; queue accounting, drain, lag sampling and reconciliation are
 /// the production paths. `fixture` isolates their process-global state.
-fn with_queued_archive_lag(config: &Config, age: Duration, test: impl FnOnce()) {
+fn with_queued_archive_lag(
+    config: &Config,
+    age: Duration,
+    expected_flush: crate::WbqFlushOutcome,
+    test: impl FnOnce(),
+) {
     // Draining the queued hint cannot clear pre-existing failed-write debt.
     // The failed-write case must retain that refusal until its later real
     // reconciliation proves publication; healthy cases must still drain.
-    let expected_flush = if crate::durability_degraded() {
-        crate::WbqFlushOutcome::PersistenceFailed
-    } else {
-        crate::WbqFlushOutcome::Drained
-    };
     crate::wbq_start();
     // Publication admission is reentrant on its owning thread. Keep the owner
     // separate from both this caller and the WBQ so real repair attempts must
@@ -251,7 +252,7 @@ fn archive_lag_grace_leaves_queued_mail_to_drain_then_reconciles_orphans() {
         let before = database_evidence(cx, pool);
         let mut cursor = ReconcileCursor::default();
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(config, Duration::from_secs(120), || {
+        with_queued_archive_lag(config, Duration::from_secs(120), Drained, || {
             let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
             assert_eq!(
                 (
@@ -290,7 +291,7 @@ fn archive_lag_grace_does_not_hide_pre_restart_mail() {
         let before = database_evidence(cx, pool);
         let mut cursor = ReconcileCursor::settled_before(now - 30 * 1_000_000);
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(config, Duration::from_secs(120), || {
+        with_queued_archive_lag(config, Duration::from_secs(120), Drained, || {
             let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
             assert_eq!(
                 (report.scanned, report.deferred_transient, report.retry_len),
@@ -328,7 +329,7 @@ fn archive_lag_grace_does_not_hide_known_failed_writes() {
         durability::record_failures(std::iter::once(&failed));
         assert!(crate::durability_degraded());
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(config, Duration::from_secs(120), || {
+        with_queued_archive_lag(config, Duration::from_secs(120), PersistenceFailed, || {
             let mut cursor = ReconcileCursor::default();
             let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
             assert_eq!(
@@ -367,7 +368,7 @@ fn archive_lag_grace_is_capped_for_stalled_or_unrelated_work() {
         drop(conn);
         let before = database_evidence(cx, pool);
         let stop = AtomicBool::new(false);
-        with_queued_archive_lag(config, Duration::from_secs(3_600), || {
+        with_queued_archive_lag(config, Duration::from_secs(3_600), Drained, || {
             let mut cursor = ReconcileCursor::default();
             let report = reconcile_message_batch(cx, pool, config, &mut cursor, &stop).unwrap();
             assert_eq!(
