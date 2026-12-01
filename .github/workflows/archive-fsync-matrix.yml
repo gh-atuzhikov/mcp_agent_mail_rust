@@ -268,7 +268,8 @@ jobs:
     if: github.event_name != 'push'
     name: Archive Fsync (apfs)
     runs-on: macos-latest
-    timeout-minutes: 35
+    # Leave room for cold native compilation before the unchanged latency probe.
+    timeout-minutes: 120
     env:
       MATRIX_OUTPUT_DIR: ${{ github.workspace }}/tests/artifacts/perf/archive_fsync_matrix/${{ github.run_id }}-${{ github.run_attempt }}/apfs
     steps:
