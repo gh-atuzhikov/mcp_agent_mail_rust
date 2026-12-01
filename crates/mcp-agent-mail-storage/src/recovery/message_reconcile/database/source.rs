@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use asupersync::{Cx, Outcome};
 #[cfg(test)]
 use fastmcp_core::block_on;
-use fastmcp_core::poll_on_cx;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_db::sqlmodel_core::{Row, Value as SqlValue};
 use mcp_agent_mail_db::{DbConn, DbPool};
 use serde::Deserialize;

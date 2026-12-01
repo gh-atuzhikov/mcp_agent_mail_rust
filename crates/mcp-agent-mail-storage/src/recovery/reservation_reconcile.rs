@@ -14,7 +14,7 @@ use std::time::Instant;
 use asupersync::{Cx, Outcome};
 #[cfg(test)]
 use fastmcp_core::block_on;
-use fastmcp_core::poll_on_cx;
+use fastmcp_core::runtime::poll_on_cx;
 use git2::{ObjectType, Oid, Repository};
 use mcp_agent_mail_core::{Config, reservation_artifact::reservation_artifact_filename};
 use mcp_agent_mail_db::{DbConn, DbError, DbPool, FileReservationRow, corruption_circuit_breaker};

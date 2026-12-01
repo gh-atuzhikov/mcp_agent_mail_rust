@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use asupersync::{Cx, Outcome};
 #[cfg(test)]
 use fastmcp_core::block_on;
-use fastmcp_core::poll_on_cx;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::queries::{
     MessagePruneReport, capture_message_prune_candidate, list_prunable_message_ids,
