@@ -570,7 +570,22 @@ impl Store {
         let synced = temporary.as_file().metadata()?;
         self.check_lock()?;
         check_path(&self.path)?;
+        #[cfg(not(windows))]
         let published = temporary.persist(&self.path).map_err(|error| error.error)?;
+        #[cfg(windows)]
+        let published = {
+            // Clear FILE_ATTRIBUTE_TEMPORARY before publishing, as persist
+            // does, but use std's native POSIX rename fallback when an old
+            // durability witness still holds the destination open.
+            let (file, path) = temporary.keep().map_err(|error| error.error)?;
+            let mut staging_path = tempfile::TempPath::try_from_path(path)?;
+            std::fs::rename(&staging_path, &self.path)?;
+            // On failure the TempPath retains ordinary staging cleanup. The
+            // old staging name no longer exists after a successful rename;
+            // disarm cleanup without reopening or changing its attributes.
+            staging_path.disable_cleanup(true);
+            file
+        };
         #[cfg(test)]
         tests::after_checkpoint_persist()?;
         #[cfg(unix)]
