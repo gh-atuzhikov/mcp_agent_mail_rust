@@ -4272,6 +4272,24 @@ pub(crate) mod test_support {
         pub database_url: String,
         /// `STORAGE_ROOT` (git archive), created before `f` runs.
         pub storage_root: PathBuf,
+        /// Explicit operator-authorized directory reserved for this test's projects.
+        pub project_root: PathBuf,
+    }
+
+    impl IsolatedMailbox {
+        pub fn project_key(&self, label: &str) -> String {
+            let path = std::path::Path::new(label);
+            assert!(
+                path.components().count() == 1
+                    && matches!(
+                        path.components().next(),
+                        Some(std::path::Component::Normal(_))
+                    )
+            );
+            let path = self.project_root.join(path);
+            std::fs::create_dir_all(&path).expect("materialize authorized project fixture");
+            path.to_str().expect("UTF-8 project fixture").to_string()
+        }
     }
 
     #[derive(Debug)]
@@ -4357,10 +4375,13 @@ pub(crate) mod test_support {
         std::fs::create_dir_all(&storage_root).expect("isolated mailbox storage root");
         let database_path = temp.path().join("storage.sqlite3");
         let database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database_path);
+        let project_root = temp.path().join("projects");
+        std::fs::create_dir_all(&project_root).expect("private authorized project root");
         let mailbox = IsolatedMailbox {
             database_path,
             database_url,
             storage_root,
+            project_root,
         };
         let storage_root_text = mailbox
             .storage_root
@@ -4369,6 +4390,10 @@ pub(crate) mod test_support {
         let mut overrides = vec![
             ("DATABASE_URL", mailbox.database_url.as_str()),
             ("STORAGE_ROOT", storage_root_text),
+            (
+                "PROJECT_ALLOWED_ROOTS",
+                mailbox.project_root.to_str().expect("UTF-8 project root"),
+            ),
         ];
         overrides.extend_from_slice(extra_overrides);
 

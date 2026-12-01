@@ -8002,12 +8002,8 @@ mod tests {
                 .expect("build runtime");
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime installs durable reply test context");
-                let ctx = McpContext::new(cx.clone(), 1);
-                // Register a logical workspace on this platform's filesystem root.
-                // The mailbox itself lives in a tempdir that project admission rejects.
-                let project_key = mailbox.database_path.ancestors().last().unwrap()
-                    .join("projects/ack-fast-storage-commit")
-                    .to_str().unwrap().to_owned();
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let project_key = mailbox.project_key("ack-fast-storage-commit");
                 eprintln!("[ack-fast setup] ensuring project");
                 let project = crate::ensure_project(&ctx, project_key.clone(), None)
                     .await
@@ -8577,17 +8573,14 @@ mod tests {
 
     #[test]
     fn send_message_delivers_all_recipients_after_recipient_row_replacement() {
-        with_messaging_mailbox(&[("CONTACT_ENFORCEMENT_ENABLED", "0")], |_| {
+        with_messaging_mailbox(&[("CONTACT_ENFORCEMENT_ENABLED", "0")], |mailbox| {
             let rt = RuntimeBuilder::current_thread()
                 .build()
                 .expect("build runtime");
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime installs recipient replacement context");
-                let ctx = McpContext::new(cx.clone(), 1);
-                let project_key = format!(
-                    "/data/projects/messaging-upsert-{}",
-                    mcp_agent_mail_db::now_micros()
-                );
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let project_key = mailbox.project_key("messaging-upsert");
 
                 crate::ensure_project(&ctx, project_key.clone(), None)
                     .await
@@ -8775,17 +8768,14 @@ mod tests {
     /// the lookup fails open and counts the bypass (br-1i11.2.6).
     #[test]
     fn contact_lookup_failure_is_not_reported_as_contact_required() {
-        with_messaging_mailbox(&[("CONTACT_ENFORCEMENT_ENABLED", "1")], |_| {
+        with_messaging_mailbox(&[("CONTACT_ENFORCEMENT_ENABLED", "1")], |mailbox| {
             let rt = RuntimeBuilder::current_thread()
                 .build()
                 .expect("build runtime");
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime installs contact lookup context");
-                let ctx = McpContext::new(cx.clone(), 1);
-                let project_key = format!(
-                    "/data/projects/contact-lookup-{}",
-                    mcp_agent_mail_db::now_micros()
-                );
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let project_key = mailbox.project_key("contact-lookup");
                 crate::ensure_project(&ctx, project_key.clone(), None)
                     .await
                     .expect("ensure project");
@@ -9806,17 +9796,14 @@ mod tests {
     /// approval or send the peer another actionable intro.
     #[test]
     fn repeated_contact_request_keeps_an_approved_pair_sending() {
-        with_messaging_mailbox(&[("CONTACT_ENFORCEMENT_ENABLED", "1")], |_| {
+        with_messaging_mailbox(&[("CONTACT_ENFORCEMENT_ENABLED", "1")], |mailbox| {
             let rt = RuntimeBuilder::current_thread()
                 .build()
                 .expect("build runtime");
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime installs repeated request context");
-                let ctx = McpContext::new(cx.clone(), 1);
-                let project_key = format!(
-                    "/data/projects/repeated-contact-{}",
-                    mcp_agent_mail_db::now_micros()
-                );
+                let ctx = McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                let project_key = mailbox.project_key("repeated-contact");
                 crate::ensure_project(&ctx, project_key.clone(), None)
                     .await
                     .expect("ensure project");
