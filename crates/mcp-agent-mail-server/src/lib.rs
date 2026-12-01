@@ -31225,7 +31225,7 @@ first body
                 401
             );
 
-            let static_only = build_state(mcp_agent_mail_core::Config {
+            let static_only = build_ready_health_state(mcp_agent_mail_core::Config {
                 http_jwt_enabled: false,
                 ..config.clone()
             });
