@@ -3586,9 +3586,10 @@ fn apply_journal_size_limit(conn: &DbConn, bytes: u64) -> Result<(), SqlError> {
 /// Holds new pool checkouts while one commit resets an over-limit WAL
 /// (br-v0ucm).
 ///
-/// FrankenSQLite refuses every checkpoint (`busy = 1`, nothing backfilled)
-/// while any concurrent transaction is active, and its autocheckpoint defers
-/// on the same condition. Under continuous load no such idle moment comes, so
+/// An active concurrent transaction prevents full checkpoint publication.
+/// PASSIVE can report `busy = 0` with nothing backfilled; blocking checkpoint
+/// modes report busy, and autocheckpoint defers on the same condition.
+/// Under continuous load no such idle moment comes, so
 /// the WAL grows without bound: 216-283 MB in 300 s of a paced 60-agent load.
 /// Every fresh connection rescans the whole WAL on open, so each one gets
 /// slower. A commit that finds the WAL past `journal_size_limit` closes this

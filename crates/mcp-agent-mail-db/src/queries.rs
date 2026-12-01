@@ -31394,7 +31394,7 @@ mod tests {
     }
 
     /// br-v0ucm: while any concurrent transaction is active FrankenSQLite
-    /// refuses every checkpoint, so an over-limit WAL is only reset if new
+    /// cannot fully checkpoint, so an over-limit WAL is only reset if new
     /// transactions are held off until the in-flight one finishes.
     #[test]
     fn over_limit_wal_reset_waits_for_the_in_flight_transaction() {
@@ -31450,9 +31450,17 @@ mod tests {
             .query_sync("PRAGMA wal_checkpoint(PASSIVE);", &[])
             .expect("passive checkpoint");
         let progress = wal_checkpoint_progress(&rows).expect("checkpoint tuple");
+        // fsqlite-core 0.5.1 (bd-s4lco) follows SQLite's PASSIVE contract:
+        // blocked readers do not set busy, but still prevent publication.
         assert_eq!(
-            progress.busy, 1,
-            "the engine refuses checkpoints while a concurrent transaction is active: {progress:?}"
+            progress.busy, 0,
+            "PASSIVE does not report SQLITE_BUSY for an active transaction: {progress:?}"
+        );
+        assert_eq!(progress.checkpointed, 0);
+        assert!(progress.log > 0);
+        assert!(
+            !progress.fully_published(),
+            "incomplete PASSIVE is not publication: {progress:?}"
         );
         assert!(
             wal_exceeds_journal_size_limit(&conn, progress.log),
