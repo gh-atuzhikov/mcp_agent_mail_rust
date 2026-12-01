@@ -504,23 +504,27 @@ fn run(config: &Config, kind: journal_scan::Kind, shutdown: &AtomicBool) {
                 ),
             }
         }
-        let [ack, release] = match Cx::current() {
-            Some(cx) => fastmcp_core::runtime::poll_on_cx(
-                &cx,
-                replay_snapshots(
+        let [ack, release] = Cx::current().map_or_else(
+            || {
+                [
+                    Err("durable replay has no runtime context".to_string()),
+                    Err("durable replay has no runtime context".to_string()),
+                ]
+            },
+            |cx| {
+                fastmcp_core::runtime::poll_on_cx(
                     &cx,
-                    pool.as_ref(),
-                    config,
-                    &mut cursors,
-                    shutdown,
-                    snapshots,
-                ),
-            ),
-            None => [
-                Err("durable replay has no runtime context".to_string()),
-                Err("durable replay has no runtime context".to_string()),
-            ],
-        };
+                    replay_snapshots(
+                        &cx,
+                        pool.as_ref(),
+                        config,
+                        &mut cursors,
+                        shutdown,
+                        snapshots,
+                    ),
+                )
+            },
+        );
         let result = match kind {
             journal_scan::Kind::Ack => ack,
             journal_scan::Kind::Release => release,

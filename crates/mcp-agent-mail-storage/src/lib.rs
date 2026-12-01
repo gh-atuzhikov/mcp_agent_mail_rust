@@ -29761,7 +29761,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(metadata.len(), 1);
-        assert!(!paths.is_empty());
+        assert_ne!(paths, Vec::<String>::new());
         assert_eq!(
             fs::read(archive.repo_root.join(metadata[0].path.as_ref().unwrap())).unwrap(),
             b"outside"
@@ -29808,7 +29808,11 @@ mod tests {
             process_markdown_images(&archive, &config, &base_dir, &body, EmbedPolicy::File)
                 .unwrap();
         assert_eq!(rendered, body);
-        assert!(metadata.is_empty() && paths.is_empty());
+        assert!(
+            metadata.is_empty(),
+            "unexpected attachment metadata: {metadata:?}"
+        );
+        assert_eq!(paths, Vec::<String>::new());
         assert!(!archive.root.join("attachments/files").exists());
         assert!(!archive.root.join("attachments/_manifests").exists());
     }

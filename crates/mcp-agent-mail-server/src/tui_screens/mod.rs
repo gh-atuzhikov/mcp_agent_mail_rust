@@ -167,10 +167,7 @@ pub(crate) fn console_overseer_profile_matches(
                 "am-tui",
                 "human",
                 "Human operator composing messages in TUI"
-            ) | (
-                "am-tui",
-                "human",
-                "Human operator providing guidance and oversight to agents"
+                    | "Human operator providing guidance and oversight to agents"
             ) | (
                 "WebUI",
                 "Human",
@@ -247,10 +244,10 @@ pub(crate) fn operator_task(
         // The runtime cannot construct an application completion message for
         // a panicking closure. Settle pending UI state even in that case;
         // writes may already have succeeded, so never promise a safe retry.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match runtime {
-            Some(runtime) => runtime.block_on(async { run() }),
-            None => Err("Operator runtime unavailable; reopen the console".to_string()),
-        })).unwrap_or_else(|_| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.map_or_else(
+            || Err("Operator runtime unavailable; reopen the console".to_string()),
+            |runtime| runtime.block_on(async { run() }),
+        ))).unwrap_or_else(|_| {
             Err("Operator task stopped unexpectedly; refresh and check mailbox state before retrying".to_string())
         });
         MailScreenMsg::OperatorCompleted {

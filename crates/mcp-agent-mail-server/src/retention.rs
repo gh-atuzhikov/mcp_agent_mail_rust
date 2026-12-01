@@ -16,6 +16,7 @@ pub use archive::{
 };
 
 /// Start archive maintenance, durable-intent replay and active lease repair.
+///
 /// Repeated starts do not create additional workers.
 /// Joined workers retain this serving runtime and borrow its drivers through
 /// explicit contexts, without occupying its executor during blocking loops.
