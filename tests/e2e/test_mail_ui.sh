@@ -53,7 +53,7 @@ if ! e2e_start_server_with_logs "${DB_PATH}" "${STORAGE_ROOT}" "mail_ui" \
     "PROJECT_ALLOWED_ROOTS=${PROJECT_DIR}" \
     "AM_ALLOW_EPHEMERAL_PROJECT_ROOTS=1" \
     "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0" \
-    "HTTP_RBAC_ENABLED=0" \
+    "HTTP_RBAC_ENABLED=1" \
     "HTTP_RATE_LIMIT_ENABLED=0"; then
     e2e_fail "server failed to start (port not open)"
     e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
@@ -131,7 +131,7 @@ PY
 
 write_policy_trace() {
     HTTP_BEARER_TOKEN="${TOKEN}" HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=0 \
-    HTTP_RBAC_ENABLED=0 HTTP_RATE_LIMIT_ENABLED=0 \
+    HTTP_RBAC_ENABLED=1 HTTP_RATE_LIMIT_ENABLED=0 \
     python3 - "${POLICY_TRACE_FILE}" \
         "${E2E_ARTIFACT_DIR}/mail_index_status.txt" \
         "${E2E_ARTIFACT_DIR}/mail_no_auth_status.txt" \
@@ -161,7 +161,7 @@ payload = {
     "suite": "mail_ui",
     "policy_inputs": {
         "http_allow_localhost_unauthenticated": os.getenv("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "0"),
-        "http_rbac_enabled": os.getenv("HTTP_RBAC_ENABLED", "0"),
+        "http_rbac_enabled": os.getenv("HTTP_RBAC_ENABLED", "1"),
         "http_rate_limit_enabled": os.getenv("HTTP_RATE_LIMIT_ENABLED", "0"),
         "http_bearer_token_configured": bool(os.getenv("HTTP_BEARER_TOKEN")),
     },
