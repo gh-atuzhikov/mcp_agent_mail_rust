@@ -416,6 +416,44 @@ else
     failures=$((failures + 1))
 fi
 
+# The independent local helper must refuse before Cargo, network or destination
+# access. An empty PATH proves refusal does not depend on any external command.
+for delivery in file stdin; do
+for mode in release debug force; do
+    case_root="$scratch/local-policy-$delivery-$mode"
+    mkdir -p "$case_root/home" "$case_root/empty-path"
+    local_args=()
+    case "$mode" in
+        debug) local_args+=(--debug) ;;
+        force) local_args+=(--force --from-source --version "$VERSION" \
+            --source-revision 0123456789abcdef0123456789abcdef01234567) ;;
+    esac
+    output="$ARTIFACT_DIR/local-policy-$delivery-$mode.log"
+    rc=0
+    if [ "$delivery" = file ]; then
+        env -i HOME="$case_root/home" PATH="$case_root/empty-path" \
+            DEST="$case_root/destination" CARGO_TARGET_DIR="$case_root/target" \
+            FORCE_INSTALL=1 FROM_SOURCE=1 AM_INSTALL_FORCE=1 \
+            "$BASH" "$REPO_ROOT/install-local.sh" "${local_args[@]}" \
+            < /dev/null > "$output" 2>&1 || rc=$?
+    else
+        env -i HOME="$case_root/home" PATH="$case_root/empty-path" \
+            DEST="$case_root/destination" CARGO_TARGET_DIR="$case_root/target" \
+            FORCE_INSTALL=1 FROM_SOURCE=1 AM_INSTALL_FORCE=1 \
+            "$BASH" -s -- "${local_args[@]}" \
+            < "$REPO_ROOT/install-local.sh" > "$output" 2>&1 || rc=$?
+    fi
+    if [ "$rc" -ne 2 ] || [ -e "$case_root/destination" ] || \
+       [ -e "$case_root/target" ] || \
+       ! grep -Fq 'Unpinned local installation is disabled' "$output"; then
+        failures=$((failures + 1))
+        printf 'FAIL: local installer refusal %s %s exit=%s\n' "$delivery" "$mode" "$rc" >&2
+    else
+        printf 'PASS: local installer refusal %s %s\n' "$delivery" "$mode"
+    fi
+done
+done
+
 # The fork rejects binary and unpinned source installation before destination
 # admission. These real entrypoint negatives must not install or fetch anything.
 policy_cases=0

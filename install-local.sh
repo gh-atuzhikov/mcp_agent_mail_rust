@@ -14,6 +14,11 @@
 
 set -euo pipefail
 
+printf '%s\n' \
+  'Unpinned local installation is disabled in this fork.' \
+  'Use a reviewed local install.sh with --from-source --version <reviewed-fork-tag> --source-revision <full-40-character-fork-commit>.' >&2
+exit 2
+
 DEST="${DEST:-$HOME/.local/bin}"
 PROFILE="release"
 PROFILE_FLAG="--release"
