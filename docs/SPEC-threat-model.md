@@ -48,6 +48,13 @@ for the implementation and validation split.
 | Supply-chain attacker | Controls or influences an upstream dependency, installer delivery path, or release artifact | execute arbitrary code, alter security-sensitive behavior |
 | Physical-access attacker | Has access to the disk or unlocked machine | read archives, databases, env files, or exported bundles |
 
+Ordinary HTTP agent credentials do not authorize operator web mutations.
+Those require the separate `HTTP_OPERATOR_BEARER_TOKEN` or a browser session
+issued from that credential. Operator web actions deliberately act without the
+target agent's MCP proof; their credential is an operator trust boundary, as is
+the OS account running the CLI/TUI. JWT writer roles alone do not grant this
+operator authority. Mailbox reads remain instance-wide rather than tenant-scoped.
+
 ## Attack Surfaces
 
 | Surface | Trust boundary | Main risks |

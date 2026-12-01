@@ -55,6 +55,16 @@ reader/writer roles and human mailbox views are instance-wide, and product
 aggregates can read existing mailbox records. Use separate instances and OS
 accounts when that separation is required.
 
+Web commands require a separate server-only `HTTP_OPERATOR_BEARER_TOKEN` of at
+least 32 bytes, distinct from `HTTP_BEARER_TOKEN`. Ordinary bearer credentials
+and JWT writer roles can read the web UI but cannot mutate it. Without an
+operator credential, web commands are disabled. Keep this credential out of
+agent client configuration; it does not replace MCP authentication and cannot
+authenticate MCP calls. A browser session issued from it can send HumanOverseer
+interventions and mark agents' mail read without their MCP ownership proofs.
+Give that authority only to trusted operators. Local CLI/TUI operator actions
+remain subject to the private OS-account trust boundary.
+
 Session identity and fail-closed sending are enabled by default. Authenticate
 each HTTP request, initialize the MCP session, retain `Mcp-Session-Id`, and
 establish the agent identities that session may use. A name alone grants no
@@ -168,15 +178,18 @@ rejected. The localhost bypass flag and disabled RBAC are rejected at startup.
 Untrusted browser Origins are rejected across routes; CORS requires explicit
 origins and cannot use `*`. Configure rate limiting for the expected workload.
 
-Open `/mail` or `/mail/login` without credentials in the URL and enter the bearer
-credential in the sign-in form. `POST /mail/auth/session` requires Authorization,
+Open `/mail` or `/mail/login` without credentials in the URL. Enter the separate
+operator credential to enable web commands; ordinary agent credentials provide
+web reads only. `POST /mail/auth/session` requires Authorization,
 JSON and a trusted Origin; `POST /mail/auth/logout` revokes the presented session.
 The resulting cookie is HttpOnly, SameSite=Strict and scoped to `/mail`. Sessions
 expire after 30 minutes idle, eight hours absolute, or the authenticating JWT's
 expiry, whichever occurs first. Logout, process restart and a changed configured
 authentication authority invalidate sessions. Cookie credentials never authorize
 MCP calls or override an explicitly invalid Authorization header. `/mail` reads
-require a configured reader or writer role; mutations require a writer role.
+require a configured reader or writer role; mutations additionally require
+operator authority from the separate credential. JWT writer roles alone do not
+grant that authority.
 The `/web-dashboard` namespace remains deferred.
 
 Rotate credentials previously exposed in query strings and remove those URLs

@@ -175,7 +175,7 @@ def run(args):
     rejected_archive = work / "rejected-http-archive"
     rejected_database = work / "rejected-http.sqlite3"
     rejected = subprocess.run(
-        [binary, "serve", "--host", "127.0.0.1", "--port", str(port)],
+        [binary, "serve", "--no-tui", "--host", "127.0.0.1", "--port", str(port)],
         env=dict(env, HTTP_BEARER_TOKEN="", STORAGE_ROOT=str(rejected_archive),
                  DATABASE_URL=f"sqlite://{rejected_database}"),
         cwd=work, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -192,7 +192,7 @@ def run(args):
         rejected_archive = work / f"rejected-operator-{case}-archive"
         rejected_database = work / f"rejected-operator-{case}.sqlite3"
         rejected = subprocess.run(
-            [binary, "serve", "--host", "127.0.0.1", "--port", str(port)],
+            [binary, "serve", "--no-tui", "--host", "127.0.0.1", "--port", str(port)],
             env=dict(env, HTTP_OPERATOR_BEARER_TOKEN=invalid_operator,
                      STORAGE_ROOT=str(rejected_archive),
                      DATABASE_URL=f"sqlite://{rejected_database}"),
@@ -235,7 +235,7 @@ def run(args):
         finally:
             connection.close()
 
-    with child([binary, "serve", "--host", "127.0.0.1", "--port", str(port)],
+    with child([binary, "serve", "--no-tui", "--host", "127.0.0.1", "--port", str(port)],
                env, work, work / "http.log") as process:
         deadline = time.monotonic() + 60
         while True:
@@ -297,7 +297,12 @@ def run(args):
         def inbox(auth):
             status, _, body = request("GET", "/mail/api/unified-inbox?limit=100", auth)
             require(status == 200, f"authenticated inbox read failed: {status}")
-            return {message["id"]: message for message in json.loads(body)["messages"]}
+            messages = json.loads(body)["messages"]
+            # Relative age is rendered at request time. Keep all content and
+            # receipt fields when comparing durable state across refusals.
+            for message in messages:
+                message.pop("created_relative", None)
+            return {message["id"]: message for message in messages}
 
         def roster():
             result = mcp_read(bearer, "resources/read", {"uri": f"resource://agents/{project_slug}"})

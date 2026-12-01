@@ -696,6 +696,10 @@ HTTP requires a bearer credential of at least 32 bytes or JWT authentication
 with configured issuer/audience and bounded `iat`/`exp` claims. Localhost bypass
 and disabled RBAC are rejected. Open `/mail` without a query credential and use
 its sign-in form; the resulting private cookie cannot authenticate MCP calls.
+Web commands require a separate server-only `HTTP_OPERATOR_BEARER_TOKEN`, at
+least 32 bytes and distinct from the agent bearer credential. Agent credentials
+and JWT writer roles grant web reads, not operator mutations. Keep the operator
+credential out of agent client settings; use it in the browser sign-in form.
 Remote browser sign-in requires a trusted loopback TLS proxy and an explicitly
 allowed HTTPS origin. Plain HTTP loopback cookies trust other local listeners
 because browser cookies have no port boundary.
@@ -1539,7 +1543,10 @@ through `HTTP_BEARER_TOKEN_FILE`) or configured JWT authentication, including on
 loopback. Tokens, JWT claims, roles and browser trust must satisfy
 [`SECURITY.md`](SECURITY.md#http-and-browser-migration). The localhost bypass and
 disabled RBAC are refused. Open the browser sign-in page without credentials in
-the URL. These controls do not isolate hostile clients sharing the same OS
+the URL. Web mutations require the separate `HTTP_OPERATOR_BEARER_TOKEN` or its
+browser session; ordinary agent bearer credentials and JWT writer roles cannot
+send operator interventions or change read receipts through the web UI. Without
+an operator credential, the web UI is read-only. These controls do not isolate hostile clients sharing the same OS
 account or bearer credential.
 
 ### Browsing conversations
