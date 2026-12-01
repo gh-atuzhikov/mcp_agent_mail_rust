@@ -75263,6 +75263,9 @@ startup_timeout_sec = 42
         let original =
             mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.to_str().unwrap()).unwrap();
         mcp_agent_mail_db::recovery_state::ensure_checkpoint(&original, &storage_root).unwrap();
+        // Receipt/contact authority does not establish the issued cursor
+        // ceiling. Capture that separate witness from the healthy source too.
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(&original, &storage_root).unwrap();
         drop(original);
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
@@ -75277,7 +75280,7 @@ startup_timeout_sec = 42
         let output = capture.drain_to_string();
         assert!(
             result.is_ok(),
-            "repair should recover explicit target: {output}"
+            "repair should recover explicit target: {result:?}; {output}"
         );
         assert!(
             output.contains(&storage_root.display().to_string()),
@@ -75287,10 +75290,24 @@ startup_timeout_sec = 42
             !env_db_path.exists(),
             "env default db should remain untouched when explicit targets are supplied"
         );
+        assert!(
+            output.contains("Delivery cursor reset floor:"),
+            "recovery should reset cursors using the explicit target's witness: {output}"
+        );
 
         let repaired =
             open_db_sync_with_database_url_and_storage_root(&db_url, Some(&storage_root))
                 .expect("open repaired explicit db");
+        let cursor_rows = repaired
+            .query_sync(
+                "SELECT MIN(pruned_through_seq) AS floor FROM inbox_delivery_cursor_state",
+                &[],
+            )
+            .expect("query recovered cursor floor");
+        assert!(
+            cursor_rows[0].get_named::<i64>("floor").unwrap() > 0,
+            "recovered cursors must advance beyond the healthy source's witnessed ceiling"
+        );
         let project_rows = repaired
             .query_sync("SELECT COUNT(*) AS cnt FROM projects", &[])
             .expect("query reconstructed projects");
