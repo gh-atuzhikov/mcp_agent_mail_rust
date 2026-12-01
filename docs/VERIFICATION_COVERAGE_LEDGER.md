@@ -81,6 +81,13 @@ establishes attribution. APFS stopped during compilation without a verdict.
 These results remain visible and do not establish durability/performance
 closure or Windows ACL isolation.
 
+Legacy optional console/TUI, archive and API-parity shell adapters still contain
+startup fixtures that the hardened server rejects. Their non-strict adapter
+results or missing terminal-tool skips cannot qualify those live surfaces.
+The required HTTP and share lanes need their actual authenticated fixtures to
+pass; unrelated legacy adapters remain a disclosed migration gap rather than
+evidence of an authentication bypass or successful UI execution.
+
 The Linux native job for `c87cd21c` passed locked production, portable and
 all-target compilation, strict clippy, formatting, real binary builds and the
 required installer boundary suite. Its real-process stdio acceptance passed

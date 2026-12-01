@@ -9558,7 +9558,7 @@ mod resource_shape_tests {
             || {
                 run_async(|cx| async move {
                     let pool = seed_pool();
-                    let project_key = crate::test_support::project_key("shared-resource-parity");
+                    let project_key = crate::test_support::project_key("shared resource parity");
                     let project = ensure_project(&cx, &pool, &project_key).await;
                     let project_id = project.id.unwrap();
                     let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
@@ -9717,7 +9717,7 @@ mod resource_shape_tests {
                 run_async(|cx| async move {
                     crate::test_support::prepare_mailbox_before_outage(&cx).await;
                     let pool = seed_pool();
-                    let project_key = crate::test_support::project_key("priority-inbox-resource");
+                    let project_key = crate::test_support::project_key("priority inbox resource");
                     let project = ensure_project(&cx, &pool, &project_key).await;
                     let project_id = project.id.expect("project id");
                     let agent = register_agent(&cx, &pool, project_id, "BlueLake").await;

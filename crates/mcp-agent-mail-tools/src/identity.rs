@@ -4221,7 +4221,7 @@ pub async fn rotate_agent_token(
 
 /// Revoke only the bearer credential, preserving agent history and sessions.
 #[tool(
-    description = "Revoke an agent's bearer credential without deleting or retiring the identity. Requires its current non-empty registration_token on every transport; neither pane nor session ownership substitutes for that token. The token is cleared atomically, and stale credentials cannot overwrite a concurrent rotation or authorize sends, replies, or further credential changes. Returns {project_id, agent_id, name, token_status: 'revoked', registration_token_returned: false}; no secret is returned. Existing MCP session ownership and the trusted-local tokenless messaging default remain unchanged. Use the existing authorized registration/operator path to issue a new credential after revocation."
+    description = "Revoke an agent's bearer credential without deleting or retiring the identity. Requires its current non-empty registration_token on every transport; neither pane nor session ownership substitutes for that token. The token is cleared atomically, and stale credentials cannot overwrite a concurrent rotation or authorize sends, replies, or further credential changes. Returns {project_id, agent_id, name, token_status: 'revoked', registration_token_returned: false}; no secret is returned. Existing MCP session ownership remains valid; revocation does not terminate held session proofs. Tokenless messaging still requires the configured ownership proof. Use an already authorized session or trusted operator recovery to issue a new credential after revocation."
 )]
 pub async fn revoke_agent_token(
     ctx: &McpContext,
