@@ -42,6 +42,8 @@ where
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
             ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
+            ("MESSAGING_SESSION_IDENTITY", "true"),
+            ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true"),
         ],
         || {
             Config::reset_cached();
@@ -315,7 +317,7 @@ fn test_auto_contact_send_leaves_no_pending_intro_and_names_the_approved_tuple()
         // Answering with the requester's home project instead of the approved
         // tuple is a lookup miss on a healthy mailbox: NOT_FOUND, and the
         // envelope must not claim reads are unsafe or block edits.
-        let home_key = format!("/tmp/{scenario}-home-{}", unique_suffix());
+        let home_key = crate::project_fixture(&format!("{scenario}-home-{}", unique_suffix()));
         setup_project_and_agents(&ctx, &home_key, &["GreenCastle"]).await;
         let err = respond_contact(
             &ctx,

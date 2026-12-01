@@ -40,6 +40,8 @@ where
             ("DATABASE_URL", database_url.as_str()),
             ("STORAGE_ROOT", storage_root.as_str()),
             ("PROJECT_ALLOWED_ROOTS", projects.path().to_str().unwrap()),
+            ("MESSAGING_SESSION_IDENTITY", "true"),
+            ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "true"),
         ],
         || {
             Config::reset_cached();
