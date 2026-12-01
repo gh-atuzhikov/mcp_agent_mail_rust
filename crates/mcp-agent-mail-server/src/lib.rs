@@ -2824,10 +2824,13 @@ enum HttpHealthProbeFailure {
 /// Returns an error when no runtime owns the current execution or the runtime
 /// refuses to admit a new request context.
 pub fn runtime_request_cx(budget: Budget) -> std::io::Result<Cx> {
-    Runtime::current_handle()
+    let cx = Runtime::current_handle()
         .ok_or_else(|| std::io::Error::other("request context requires an owned runtime"))?
         .try_request_cx_with_budget(budget)
-        .map_err(|error| std::io::Error::other(error.to_string()))
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    fastmcp_core::runtime::with_caller_context(&cx, || {
+        Cx::current().ok_or_else(|| std::io::Error::other("request context is unavailable"))
+    })
 }
 
 /// Synchronously probe whether a live Agent Mail HTTP server is answering
@@ -20533,6 +20536,18 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn security_runtime_request_context_retains_the_host_capability_ceiling() {
+        use asupersync::cx::cap::{CapSet, CapSetRuntimeMask};
+
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        runtime.block_on(async {
+            let _restriction = Cx::push_restriction(CapSet::<true, true, true, false, true>::MASK);
+            let request = runtime_request_cx(Budget::INFINITE).unwrap();
+            assert!(!request.capabilities().io);
+        });
+    }
     static DISPATCH_PERMIT_TEST_LOCK: Mutex<()> = Mutex::new(());
     static COMPOSE_WRITE_BARRIER_TEST_LOCK: Mutex<()> = Mutex::new(());
     static REDIS_RATE_LIMIT_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -20604,26 +20619,38 @@ mod tests {
             let baseline_writers = mcp_agent_mail_db::write_barrier::active_writer_count();
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let dispatch = std::thread::spawn(move || {
-                let result = block_on(mcp_agent_mail_tools::messaging::send_message(
-                    &crate::tui_screens::operator_tool_context().expect("owned operator runtime"),
-                    slug,
-                    tui_compose::OVERSEER_AGENT_NAME.to_string(),
-                    vec!["BlueLake".to_string()],
-                    "compose write lease".to_string(),
-                    "compose write lease body".to_string(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("normal".to_string()),
-                    Some(false),
-                    Some("compose-write-lease".to_string()),
-                    None,
-                    None,
-                    None,
-                    None,
-                    Some("compose-write-lease-delivery".to_string()),
-                ));
+                let runtime = RuntimeBuilder::multi_thread()
+                    .worker_threads(2)
+                    .build()
+                    .expect("operator delivery runtime");
+                let result = runtime.block_on(async {
+                    let ctx = crate::tui_screens::operator_tool_context_for(
+                        &slug,
+                        tui_compose::OVERSEER_AGENT_NAME,
+                    )
+                    .expect("owned operator actor");
+                    mcp_agent_mail_tools::messaging::send_message(
+                        &ctx,
+                        slug,
+                        tui_compose::OVERSEER_AGENT_NAME.to_string(),
+                        vec!["BlueLake".to_string()],
+                        "compose write lease".to_string(),
+                        "compose write lease body".to_string(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("normal".to_string()),
+                        Some(false),
+                        Some("compose-write-lease".to_string()),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some("compose-write-lease-delivery".to_string()),
+                    )
+                    .await
+                });
                 done_tx.send(()).unwrap();
                 result
             });
