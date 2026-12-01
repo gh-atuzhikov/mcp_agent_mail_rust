@@ -88,78 +88,122 @@ run_server_canary() {
     local server_binary="$4"
     local status_path="$5"
 
-    local project_path="/tmp/am-atc-perf-canary"
-    local fifo="${output_dir}/server_canary.stdin.$$"
     local stdout_path="${output_dir}/server_canary_stdio.jsonl"
     local stderr_path="${output_dir}/server_canary_stderr.log"
-    local writer_rc=0
-    local server_rc=0
-    local status="completed"
-    local reason="server stdio canary completed"
 
-    mkfifo "${fifo}"
+    python3 - "${db_path}" "${storage_root}" "${server_binary}" "${status_path}" \
+        "${stdout_path}" "${stderr_path}" "${PROJECT_ROOT}" <<'PY'
+import json
+import os
+import pathlib
+import selectors
+import subprocess
+import sys
+import time
 
-    set +e
-    if [ -n "${server_binary}" ]; then
-        DATABASE_URL="sqlite:///${db_path}" \
-        STORAGE_ROOT="${storage_root}" \
-        AM_ATC_WRITE_MODE=live \
-        TUI_ENABLED=false \
-        RUST_LOG=error \
-        "${server_binary}" serve-stdio <"${fifo}" >"${stdout_path}" 2>"${stderr_path}" &
-    else
-        (
-            cd "${PROJECT_ROOT}" &&
-            DATABASE_URL="sqlite:///${db_path}" \
-            STORAGE_ROOT="${storage_root}" \
-            AM_ATC_WRITE_MODE=live \
-            TUI_ENABLED=false \
-            RUST_LOG=error \
-            cargo run -p mcp-agent-mail-cli --bin am -- serve-stdio
-        ) <"${fifo}" >"${stdout_path}" 2>"${stderr_path}" &
-    fi
-    local server_pid=$!
+db_path, storage_root, binary, status_path, stdout_path, stderr_path, source_root = sys.argv[1:]
+runtime_root = pathlib.Path(db_path).resolve().parent
+project = runtime_root / "server-canary-project"
+home = runtime_root / "server-canary-home"
+for directory in (project, home):
+    directory.mkdir(mode=0o700)
+project = project.resolve(strict=True)
+env = dict(os.environ, HOME=str(home), XDG_CONFIG_HOME=str(home / "config"),
+           DATABASE_URL=f"sqlite:///{db_path}", STORAGE_ROOT=storage_root,
+           PROJECT_ALLOWED_ROOTS=str(project), AM_ALLOW_EPHEMERAL_PROJECT_ROOTS="1",
+           MESSAGING_SESSION_IDENTITY="true", MESSAGING_FAIL_CLOSED_SEND_PROFILE="true",
+           AM_ATC_WRITE_MODE="live", ATC_LEARNING_DISABLED="0", TUI_ENABLED="false",
+           RUST_LOG="error")
+command = ([binary, "serve-stdio"] if binary else
+           ["cargo", "run", "--locked", "-p", "mcp-agent-mail-cli", "--bin", "am", "--", "serve-stdio"])
+status, reason = "completed", "real stdio canary registered both actors, sent and retrieved its message"
+process = None
+try:
+    with open(stdout_path, "wb") as transcript, open(stderr_path, "wb") as stderr:
+        process = subprocess.Popen(command, cwd=source_root, env=env, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=stderr)
+        pending = bytearray()
 
-    {
-        printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"atc-perf-gate","version":"1"}}}'
-        sleep 0.5
-        printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ensure_project","arguments":{"human_key":"/tmp/am-atc-perf-canary"}}}'
-        sleep 0.4
-        printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"register_agent","arguments":{"project_key":"/tmp/am-atc-perf-canary","name":"BlueLake","program":"bench","model":"bench","task_description":"server atc canary"}}}'
-        sleep 0.4
-        printf '%s\n' '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"register_agent","arguments":{"project_key":"/tmp/am-atc-perf-canary","name":"RedFox","program":"bench","model":"bench","task_description":"server atc canary"}}}'
-        sleep 0.4
-        printf '%s\n' '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"send_message","arguments":{"project_key":"/tmp/am-atc-perf-canary","sender_name":"BlueLake","to":["RedFox"],"subject":"ATC perf gate server canary","body_md":"ATC perf gate server canary","thread_id":"ATC-CANARY"}}}'
-        sleep 2
-    } >"${fifo}" &
-    local writer_pid=$!
+        def rpc(identifier, method, params):
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", "id": identifier,
+                                            "method": method, "params": params}).encode() + b"\n")
+            process.stdin.flush()
+            deadline = time.monotonic() + 60
+            with selectors.DefaultSelector() as selector:
+                selector.register(process.stdout, selectors.EVENT_READ)
+                while time.monotonic() < deadline:
+                    while b"\n" in pending:
+                        line, _, remaining = pending.partition(b"\n")
+                        pending[:] = remaining
+                        response = json.loads(line)
+                        if response.get("id") == identifier:
+                            if "error" in response or "result" not in response:
+                                raise AssertionError(f"{method} failed: {response}")
+                            return response["result"]
+                    if not selector.select(max(0, deadline - time.monotonic())):
+                        raise AssertionError(f"stdio timeout: {method}")
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        raise AssertionError(f"stdio exited before {method} response")
+                    transcript.write(chunk)
+                    transcript.flush()
+                    pending.extend(chunk)
+            raise AssertionError(f"stdio timeout: {method}")
 
-    wait "${writer_pid}"
-    writer_rc=$?
-    sleep 2
-    kill "${server_pid}" 2>/dev/null
-    wait "${server_pid}"
-    server_rc=$?
-    set -e
+        def tool(identifier, name, arguments):
+            result = rpc(identifier, "tools/call", {"name": name, "arguments": arguments})
+            if result.get("isError"):
+                raise AssertionError(f"{name} failed: {result}")
+            return json.loads(result["content"][0]["text"])
 
-    if [ "${writer_rc}" -ne 0 ]; then
-        status="writer_failed"
-        reason="stdio canary writer exited with code ${writer_rc}"
-    elif [ "${server_rc}" -ne 0 ] && [ "${server_rc}" -ne 143 ]; then
-        status="server_failed"
-        reason="stdio canary server exited with code ${server_rc}"
-    elif ! grep -q '"id":5' "${stdout_path}" 2>/dev/null; then
-        status="missing_send_response"
-        reason="stdio canary did not observe a send_message response"
-    fi
-
-    write_server_canary_status \
-        "${status_path}" \
-        "${status}" \
-        "${reason}" \
-        "${stdout_path}" \
-        "${stderr_path}" \
-        "${project_path}"
+        try:
+            rpc(1, "initialize", {"protocolVersion": "2024-11-05", "capabilities": {},
+                                  "clientInfo": {"name": "atc-perf-gate", "version": "1"}})
+            process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+            process.stdin.flush()
+            tool(2, "ensure_project", {"human_key": str(project)})
+            for identifier, name in ((3, "BlueLake"), (4, "RedFox")):
+                tool(identifier, "register_agent", {"project_key": str(project), "name": name,
+                     "program": "bench", "model": "bench", "return_registration_token": False,
+                     "task_description": "server atc canary"})
+            sent = tool(5, "send_message", {"project_key": str(project), "sender_name": "BlueLake",
+                        "to": ["RedFox"], "subject": "ATC perf gate server canary",
+                        "body_md": "ATC perf gate server canary", "thread_id": "ATC-CANARY"})
+            message_id = sent["message_id"]
+            if (type(message_id) is not int or message_id <= 0
+                    or sent.get("verified_sender") is not True
+                    or sent.get("sender_verification") != "session"):
+                raise AssertionError(f"send lacked a committed session-owned receipt: {sent}")
+            inbox = tool(6, "fetch_inbox", {"project_key": str(project), "agent_name": "RedFox",
+                                          "include_bodies": True})
+            if not any(row.get("id") == message_id and row.get("body_md") == "ATC perf gate server canary"
+                       for row in inbox):
+                raise AssertionError("recipient inbox did not retrieve the committed canary message")
+            time.sleep(2)
+        finally:
+            process.stdin.close()
+            process.stdin = None
+            try:
+                tail, _ = process.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.terminate()
+                try:
+                    tail, _ = process.communicate(timeout=15)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    tail, _ = process.communicate(timeout=15)
+                transcript.write(tail)
+                raise AssertionError("stdio canary did not shut down after EOF")
+            transcript.write(tail)
+            if process.returncode != 0:
+                raise AssertionError(f"stdio canary exited with code {process.returncode}")
+except Exception as error:
+    status, reason = "server_failed", str(error)
+pathlib.Path(status_path).write_text(json.dumps({
+    "status": status, "reason": reason, "stdout": stdout_path,
+    "stderr": stderr_path, "project": str(project),
+}, indent=2) + "\n", encoding="utf-8")
+PY
 }
 
 while [ $# -gt 0 ]; do
@@ -648,6 +692,11 @@ if failures:
 elif bench_rc not in (0, 3):
     status = "benchmark_failed"
     reason = f"`am bench` exited with code {bench_rc}."
+
+server_canary = read_server_canary_status()
+if status == "pass" and server_canary["status"] not in {"completed", "skipped"}:
+    status = "runtime_error"
+    reason = f"Real stdio canary failed: {server_canary['reason']}"
 
 overhead_regressions = [c["name"] for c in comparisons if c["overhead_regression"]]
 if baseline_regressions:
