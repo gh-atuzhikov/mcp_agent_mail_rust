@@ -6971,6 +6971,8 @@ first body
 
         let mut config = MessageBrowserScreen::runtime_config_from_state(Some(&state));
         config.project_allowed_roots = vec![project_root];
+        mcp_agent_mail_storage::ensure_archive(&config, "ahead-project")
+            .expect("initialize real writable Git archive");
         MessageBrowserScreen::ensure_compose_sender("ahead-project", &config)
             .expect("ensure compose sender");
 
@@ -9681,18 +9683,39 @@ first body
         conn.execute_sync(
             "INSERT INTO agents (id, project_id, name, program, model, task_description, \
              inception_ts, last_active_ts, contact_policy, reaper_exempt, registration_token) \
-             VALUES (10, 77, 'HumanOverseer', 'retained-program', 'retained-model', \
-                     '[deregistered note] ordinary operator task', 1, 1, 'contacts_only', 1, ?)",
+             VALUES (10, 77, 'HumanOverseer', 'am-tui', 'human', \
+                     'Human operator composing messages in TUI', 1, 1, 'contacts_only', 1, ?)",
             &[Value::Text(token.into())],
         )
         .unwrap();
+        assert!(
+            MessageBrowserScreen::ensure_compose_sender("proj", &config)
+                .unwrap_err()
+                .contains("collides"),
+            "a token-bearing namesake is not a console identity"
+        );
+        let collision = conn
+            .query_sync(
+                "SELECT last_active_ts, registration_token FROM agents WHERE id = 10",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(collision[0].get_named::<i64>("last_active_ts").unwrap(), 1);
+        assert!(
+            collision[0]
+                .get_named::<String>("registration_token")
+                .unwrap()
+                == token
+        );
+        conn.execute_raw("UPDATE agents SET registration_token = NULL WHERE id = 10")
+            .unwrap();
         let repo = git2::Repository::init(&config.storage_root).unwrap();
         let relative = Path::new("projects/proj/agents/HumanOverseer/profile.json");
         let mut profile = serde_json::json!({
             "name": "HumanOverseer",
-            "program": "retained-program",
-            "model": "retained-model",
-            "task_description": "[deregistered note] ordinary operator task",
+            "program": "am-tui",
+            "model": "human",
+            "task_description": "Human operator composing messages in TUI",
             "inception_ts": "2026-01-01T00:00:00Z",
             "last_active_ts": "2026-01-02T00:00:00Z",
             "contact_policy": "contacts_only",
