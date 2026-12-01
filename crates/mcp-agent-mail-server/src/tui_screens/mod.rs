@@ -24,6 +24,7 @@ pub mod tool_metrics;
 
 use asupersync::Cx;
 use fastmcp::prelude::McpContext;
+#[cfg(test)]
 use fastmcp_core::block_on;
 use ftui::layout::Rect;
 use ftui_runtime::program::Cmd;
@@ -91,11 +92,10 @@ pub fn contains_ci(text: &str, query_lower: &str) -> bool {
 /// operator's so the agent is not recorded as active
 /// (`tool_util::operator_context`). Create this context inside an
 /// [`operator_task`] so tool admission and database waits stay off the UI loop.
-pub(crate) fn operator_tool_context() -> McpContext {
-    let cx = block_on(async {
-        Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
-    });
-    mcp_agent_mail_tools::tool_util::operator_context(cx)
+pub(crate) fn operator_tool_context() -> Result<McpContext, String> {
+    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE)
+        .map_err(|error| error.to_string())?;
+    Ok(mcp_agent_mail_tools::tool_util::operator_context(cx))
 }
 
 /// An operator task's human-readable outcome and screen-specific result data.
@@ -161,11 +161,15 @@ pub(crate) fn operator_task(
     run: impl FnOnce() -> Result<OperatorTaskResult, String> + Send + 'static,
 ) -> Cmd<MailScreenMsg> {
     let operation = operation.to_string();
+    let runtime = crate::tui_state_handle().and_then(|state| state.runtime());
     Cmd::task_named(format!("operator:{operation}"), move || {
         // The runtime cannot construct an application completion message for
         // a panicking closure. Settle pending UI state even in that case;
         // writes may already have succeeded, so never promise a safe retry.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match runtime {
+            Some(runtime) => runtime.block_on(async { run() }),
+            None => Err("Operator runtime unavailable; reopen the console".to_string()),
+        })).unwrap_or_else(|_| {
             Err("Operator task stopped unexpectedly; refresh and check mailbox state before retrying".to_string())
         });
         MailScreenMsg::OperatorCompleted {
@@ -230,6 +234,45 @@ fn drain_operator_test_archive_writes() -> OperatorTestArchiveDrain {
     }
 }
 
+#[cfg(test)]
+static OPERATOR_RUNTIME_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+struct OperatorTestRuntime {
+    runtime: asupersync::runtime::Runtime,
+    previous: Option<std::sync::Arc<crate::tui_bridge::TuiSharedState>>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl OperatorTestRuntime {
+    fn new() -> Self {
+        let lock = OPERATOR_RUNTIME_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .worker_threads(1)
+            .build()
+            .expect("owned operator runtime");
+        let state = crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::get());
+        state.set_runtime(runtime.clone());
+        let previous = crate::tui_state_handle();
+        crate::set_tui_state_handle(Some(state));
+        Self {
+            runtime,
+            previous,
+            _lock: lock,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for OperatorTestRuntime {
+    fn drop(&mut self) {
+        crate::set_tui_state_handle(self.previous.take());
+    }
+}
+
 /// Run `f` against a fresh file-backed mailbox in a tempdir, with the tool
 /// layer's `DATABASE_URL` and `STORAGE_ROOT` pointing at it. `f` receives the
 /// absolute key of a project directory inside that tempdir. Archive workers
@@ -249,11 +292,13 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
             &[
                 ("DATABASE_URL", database_url.as_str()),
                 ("STORAGE_ROOT", storage_root.as_str()),
+                ("PROJECT_ALLOWED_ROOTS", project_key.as_str()),
                 // The project root is a `.tmpXXXXXX` tempdir inside this isolated
                 // mailbox, which the ephemeral-root guard otherwise refuses.
                 ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
             ],
             || {
+                let runtime = OperatorTestRuntime::new();
                 mcp_agent_mail_storage::wbq_start();
                 let before = drain_operator_test_archive_writes();
                 mcp_agent_mail_storage::clear_durability_degraded();
@@ -265,7 +310,7 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
                     mcp_agent_mail_storage::archive_backlog_recover(
                         &mcp_agent_mail_core::Config::get(),
                     );
-                    f(&project_key)
+                    runtime.runtime.block_on(async { f(&project_key) })
                 }));
                 // Keep the test's mailbox authority and filesystem alive until
                 // publishers have stopped and their final Git work is flushed.
@@ -310,7 +355,7 @@ pub(crate) fn with_operator_test_mailbox<T>(f: impl FnOnce(&str) -> T) -> T {
 /// contact policy, through the tools. Returns the project's slug.
 #[cfg(test)]
 pub(crate) fn seed_operator_test_project(project_key: &str, agents: &[&str]) -> String {
-    let ctx = operator_tool_context();
+    let ctx = operator_tool_context().expect("owned operator test runtime");
     let project: serde_json::Value = serde_json::from_str(
         &block_on(mcp_agent_mail_tools::ensure_project(
             &ctx,
@@ -887,6 +932,7 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        let _runtime = OperatorTestRuntime::new();
         let ran = Arc::new(AtomicBool::new(false));
         let worker_ran = Arc::clone(&ran);
         let cmd = operator_task(MailScreenId::Messages, "acknowledge", move || {
@@ -919,6 +965,7 @@ mod tests {
 
     #[test]
     fn operator_task_panic_returns_a_failure_completion() {
+        let _runtime = OperatorTestRuntime::new();
         let cmd = operator_task(MailScreenId::Reservations, "release", || {
             panic!("failure after a possible partial write")
         });

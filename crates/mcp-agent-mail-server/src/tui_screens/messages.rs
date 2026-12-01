@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use asupersync::Cx;
-use fastmcp::prelude::McpContext;
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use ftui::layout::Rect;
 use ftui::text::{Line, Span, Text};
 use ftui::widgets::Widget;
@@ -1801,35 +1801,34 @@ impl MessageBrowserScreen {
                     payload.thread_id = Some(format!("tui-{micros}"));
                 }
 
-                let cx = block_on(async {
-                    Cx::current()
-                        .expect("Runtime::block_on installs an ambient Cx for the polled future")
-                });
-                let ctx = McpContext::new(cx, 1);
-                block_on(mcp_agent_mail_tools::messaging::send_message(
-                    &ctx,
-                    payload.project_slug.clone(),
-                    COMPOSE_SENDER_NAME.to_string(),
-                    payload.to.clone(),
-                    payload.subject.clone(),
-                    payload.body_md.clone(),
-                    if payload.cc.is_empty() {
-                        None
-                    } else {
-                        Some(payload.cc.clone())
-                    },
-                    None,
-                    None,
-                    None,
-                    Some(payload.importance.clone()),
-                    Some(payload.ack_required),
-                    payload.thread_id.clone(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None, // idempotency_key
-                ))
+                let ctx = operator_tool_context()?;
+                poll_on_cx(
+                    ctx.cx(),
+                    mcp_agent_mail_tools::messaging::send_message(
+                        &ctx,
+                        payload.project_slug.clone(),
+                        COMPOSE_SENDER_NAME.to_string(),
+                        payload.to.clone(),
+                        payload.subject.clone(),
+                        payload.body_md.clone(),
+                        if payload.cc.is_empty() {
+                            None
+                        } else {
+                            Some(payload.cc.clone())
+                        },
+                        None,
+                        None,
+                        None,
+                        Some(payload.importance.clone()),
+                        Some(payload.ack_required),
+                        payload.thread_id.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None, // idempotency_key
+                    ),
+                )
                 .map_err(|error| error.to_string())?;
                 let to_summary = if payload.to.is_empty() {
                     if let Some(first) = payload.cc.first() {
@@ -1903,27 +1902,33 @@ impl MessageBrowserScreen {
                             .collect::<Result<Vec<_>, _>>()
                     })?
                 };
-                let ctx = operator_tool_context();
+                let ctx = operator_tool_context()?;
                 let mut receipts = 0_usize;
                 for plan in plans {
                     let id = plan.message_id;
                     for agent in plan.recipients {
                         let project = plan.project_key.clone();
                         let result = if acknowledge {
-                            block_on(mcp_agent_mail_tools::messaging::acknowledge_message(
-                                &ctx,
-                                project,
-                                agent.clone(),
-                                id,
-                                None,
-                            ))
+                            poll_on_cx(
+                                ctx.cx(),
+                                mcp_agent_mail_tools::messaging::acknowledge_message(
+                                    &ctx,
+                                    project,
+                                    agent.clone(),
+                                    id,
+                                    None,
+                                ),
+                            )
                         } else {
-                            block_on(mcp_agent_mail_tools::messaging::mark_message_read(
-                                &ctx,
-                                project,
-                                agent.clone(),
-                                id,
-                            ))
+                            poll_on_cx(
+                                ctx.cx(),
+                                mcp_agent_mail_tools::messaging::mark_message_read(
+                                    &ctx,
+                                    project,
+                                    agent.clone(),
+                                    id,
+                                ),
+                            )
                         };
                         result.map_err(|err| {
                             format!(
@@ -2039,28 +2044,27 @@ impl MessageBrowserScreen {
                 verify_form_mailbox_source(&config, Some(displayed_source))?;
                 Self::ensure_compose_sender(&context.project_slug, &config)?;
 
-                let cx = block_on(async {
-                    Cx::current()
-                        .expect("Runtime::block_on installs an ambient Cx for the polled future")
-                });
-                let ctx = McpContext::new(cx, 1);
-                block_on(mcp_agent_mail_tools::messaging::reply_message(
-                    &ctx,
-                    context.project_slug.clone(),
-                    context.message_id,
-                    COMPOSE_SENDER_NAME.to_string(),
-                    body_md,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    ack_required,
-                    None,
-                    None,
-                    None, // sender_token
-                    None, // idempotency_key
-                ))
+                let ctx = operator_tool_context()?;
+                poll_on_cx(
+                    ctx.cx(),
+                    mcp_agent_mail_tools::messaging::reply_message(
+                        &ctx,
+                        context.project_slug.clone(),
+                        context.message_id,
+                        COMPOSE_SENDER_NAME.to_string(),
+                        body_md,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        ack_required,
+                        None,
+                        None,
+                        None, // sender_token
+                        None, // idempotency_key
+                    ),
+                )
                 .map_err(|error| error.to_string())?;
                 let thread = context.thread_id.as_deref().unwrap_or("derived");
                 let ack = if ack_required == Some(true) {
@@ -4451,10 +4455,12 @@ fn run_message_search_via_service(
     let pool_cfg = DbPoolConfig::from_env();
     let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
         .map_err(|e| format!("failed to initialize DB pool: {e}"))?;
-    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE);
-    match block_on(mcp_agent_mail_db::search_service::execute_search_simple(
-        &cx, &pool, query,
-    )) {
+    let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE)
+        .map_err(|error| error.to_string())?;
+    match poll_on_cx(
+        &cx,
+        mcp_agent_mail_db::search_service::execute_search_simple(&cx, &pool, query),
+    ) {
         asupersync::Outcome::Ok(resp) => Ok(resp),
         asupersync::Outcome::Err(e) => Err(e.to_string()),
         asupersync::Outcome::Cancelled(_) => Err("request cancelled".to_string()),
@@ -11152,7 +11158,7 @@ first body
     fn send_to_bluelake_cc_redfox(project_key: &str, subject: &str) -> i64 {
         let sent: serde_json::Value = serde_json::from_str(
             &block_on(mcp_agent_mail_tools::messaging::send_message(
-                &operator_tool_context(),
+                &operator_tool_context().expect("owned operator runtime"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 vec!["BlueLake".to_string()],
@@ -11325,7 +11331,7 @@ first body
         }
         let sent: serde_json::Value = serde_json::from_str(
             &block_on(mcp_agent_mail_tools::messaging::send_message(
-                &operator_tool_context(),
+                &operator_tool_context().expect("owned operator runtime"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 recipients,

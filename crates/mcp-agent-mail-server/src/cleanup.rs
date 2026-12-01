@@ -11,7 +11,9 @@
 #![forbid(unsafe_code)]
 
 use asupersync::{Cx, Outcome};
+#[cfg(test)]
 use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::{Config, pattern_overlap::CompiledPattern};
 use mcp_agent_mail_db::{
     DbPool, DbPoolConfig, FileReservationRow, create_pool, now_micros,
@@ -195,7 +197,7 @@ fn checkout_cleanup_pool(
 /// seed an identity after releasing a row or turn an unreadable identity into
 /// legacy publication. An absent table/row is the explicit unseeded case.
 fn cleanup_archive_generation(cx: &Cx, pool: &DbPool) -> Result<Option<String>, String> {
-    let conn = match block_on(pool.acquire(cx)) {
+    let conn = match poll_on_cx(cx, pool.acquire(cx)) {
         Outcome::Ok(conn) => conn,
         Outcome::Err(error) => {
             return Err(format!(
@@ -252,7 +254,7 @@ fn cleanup_archive_generation(cx: &Cx, pool: &DbPool) -> Result<Option<String>, 
 /// Start the file reservation cleanup worker (if enabled).
 ///
 /// Must be called at most once. Subsequent calls are no-ops.
-pub fn start(config: &Config) {
+pub fn start(config: &Config, runtime: &asupersync::runtime::Runtime) {
     if !config.file_reservations_cleanup_enabled {
         return;
     }
@@ -269,12 +271,14 @@ pub fn start(config: &Config) {
     }
     if worker.is_none() {
         let config = config.clone();
+        let runtime = runtime.clone();
         SHUTDOWN.store(false, Ordering::Release);
         match std::thread::Builder::new()
             .name("file-res-cleanup".into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
             .spawn(move || {
-                cleanup_loop(&config);
+                let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+                fastmcp_core::runtime::with_caller_context(&cx, || cleanup_loop(&cx, &config));
             }) {
             Ok(handle) => {
                 *worker = Some(handle);
@@ -332,7 +336,7 @@ impl CleanupWorkerState {
         }
     }
 
-    fn run_cycle(&mut self, config: &Config) -> Result<(usize, usize), String> {
+    fn run_cycle(&mut self, cx: &Cx, config: &Config) -> Result<(usize, usize), String> {
         self.retire_closed_pool();
         if self.pool.is_none() {
             self.pool = Some(
@@ -341,7 +345,7 @@ impl CleanupWorkerState {
             );
         }
         let pool = self.pool.as_ref().expect("cleanup pool was created");
-        let result = run_cleanup_cycle_with_cache(config, pool, &mut self.probe_cache);
+        let result = run_cleanup_cycle_with_cache(cx, config, pool, &mut self.probe_cache);
         // A recovery can retire this engine during a scan. Keep live engines
         // over transient admission failures, but never pin a terminally closed
         // one until process restart. Failed construction is retried next cycle.
@@ -350,7 +354,7 @@ impl CleanupWorkerState {
     }
 }
 
-fn cleanup_loop(config: &Config) {
+fn cleanup_loop(cx: &Cx, config: &Config) {
     let interval =
         std::time::Duration::from_secs(config.file_reservations_cleanup_interval_seconds.max(5));
     let startup_delay = interval.min(std::time::Duration::from_secs(8));
@@ -379,7 +383,7 @@ fn cleanup_loop(config: &Config) {
         }
 
         // Run one cleanup cycle, suppressing all errors (legacy: never crash server).
-        match state.run_cycle(config) {
+        match state.run_cycle(cx, config) {
             Ok((projects_scanned, released)) => {
                 info!(
                     event = "file_reservations_cleanup",
@@ -425,31 +429,27 @@ fn sleep_with_shutdown(duration: std::time::Duration) -> bool {
 #[cfg(test)]
 fn run_cleanup_cycle(config: &Config, pool: &DbPool) -> Result<(usize, usize), String> {
     let mut probe_cache = CleanupProbeCache::default();
-    run_cleanup_cycle_with_cache(config, pool, &mut probe_cache)
+    let runtime = asupersync::runtime::RuntimeBuilder::new()
+        .worker_threads(1)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    run_cleanup_cycle_with_cache(&cx, config, pool, &mut probe_cache)
 }
 
 fn run_cleanup_cycle_with_cache(
+    cx: &Cx,
     config: &Config,
     pool: &DbPool,
     probe_cache: &mut CleanupProbeCache,
 ) -> Result<(usize, usize), String> {
-    // This worker runs on a dedicated OS thread outside the async runtime, so
-    // there is no parent Cx to derive from. Borrow the runtime-backed ambient
-    // Cx<cap::All> that `Runtime::block_on` installs (INFINITE budget, correct
-    // for a long-running worker that must never be cancelled by budget
-    // exhaustion) instead of the test-only `Cx::for_testing()` constructor,
-    // which is gated behind `test-internals`. The Cx is Arc-backed, so the
-    // clone returned here stays valid across the later block_on calls below.
-    let cx = block_on(async {
-        Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
-    });
-    initialize_cleanup_pool(&cx, pool)?;
+    initialize_cleanup_pool(cx, pool)?;
     // Capture the source before selecting any work. Each mutation reacquires
     // admission and proves this identity again; slow workspace/Git probes do
     // not retain a writer which a recovery promotion would have to drain.
     let (generation, project_ids) = {
-        let scope = CleanupArchiveScope::begin(&cx, pool)?;
-        let project_ids = match block_on(project_ids_with_active_reservations(&cx, pool)) {
+        let scope = CleanupArchiveScope::begin(cx, pool)?;
+        let project_ids = match poll_on_cx(cx, project_ids_with_active_reservations(cx, pool)) {
             Outcome::Ok(ids) => ids,
             other => return Err(format!("failed to list projects: {other:?}")),
         };
@@ -459,13 +459,12 @@ fn run_cleanup_cycle_with_cache(
     let mut total_released = 0usize;
 
     for pid in &project_ids {
-        cleanup_checkpoint(&cx)?;
+        cleanup_checkpoint(cx)?;
         // Phase 1: release expired and capture its terminal artifacts under
         // the same short generation lease, before probing the workspace.
         {
-            let scope =
-                CleanupArchiveScope::begin_for_generation(&cx, pool, generation.as_deref())?;
-            let expired_ids = match block_on(release_expired_reservations(&cx, pool, *pid)) {
+            let scope = CleanupArchiveScope::begin_for_generation(cx, pool, generation.as_deref())?;
+            let expired_ids = match poll_on_cx(cx, release_expired_reservations(cx, pool, *pid)) {
                 Outcome::Ok(ids) => ids,
                 Outcome::Err(err) => {
                     warn!(
@@ -493,7 +492,7 @@ fn run_cleanup_cycle_with_cache(
             };
             total_released += expired_ids.len();
             if !expired_ids.is_empty()
-                && let Err(err) = write_cleanup_artifacts(config, &scope, &cx, *pid, &expired_ids)
+                && let Err(err) = write_cleanup_artifacts(config, &scope, cx, *pid, &expired_ids)
             {
                 warn!(
                     project_id = *pid,
@@ -508,7 +507,7 @@ fn run_cleanup_cycle_with_cache(
         // Phase 2: classify without a writer lease. The release transaction
         // revalidates every captured reservation, heartbeat and mail fact, and
         // the fresh scope rejects a mailbox promoted during the external scan.
-        let scan = match collect_stale_reservations(config, pool, &cx, *pid, probe_cache) {
+        let scan = match collect_stale_reservations(config, pool, cx, *pid, probe_cache) {
             Ok(scan) => scan,
             Err(err) => {
                 warn!(
@@ -522,8 +521,8 @@ fn run_cleanup_cycle_with_cache(
         if scan.candidates.is_empty() {
             continue;
         }
-        let scope = CleanupArchiveScope::begin_for_generation(&cx, pool, generation.as_deref())?;
-        let stale_ids = match scan.release(&cx, &scope, *pid) {
+        let scope = CleanupArchiveScope::begin_for_generation(cx, pool, generation.as_deref())?;
+        let stale_ids = match scan.release(cx, &scope, *pid) {
             Ok(ids) => ids,
             Err(err) => {
                 warn!(
@@ -536,7 +535,7 @@ fn run_cleanup_cycle_with_cache(
         };
         total_released += stale_ids.len();
         if !stale_ids.is_empty()
-            && let Err(err) = write_cleanup_artifacts(config, &scope, &cx, *pid, &stale_ids)
+            && let Err(err) = write_cleanup_artifacts(config, &scope, cx, *pid, &stale_ids)
         {
             warn!(
                 project_id = *pid,
@@ -556,14 +555,14 @@ fn run_cleanup_cycle_with_cache(
     // horizon. The git archive retains the audit history, so this is
     // non-destructive. `0` days disables the prune (historical behavior).
     if config.file_reservations_retention_days > 0 {
-        let _scope = CleanupArchiveScope::begin_for_generation(&cx, pool, generation.as_deref())?;
+        let _scope = CleanupArchiveScope::begin_for_generation(cx, pool, generation.as_deref())?;
         let retention_us = i64::try_from(config.file_reservations_retention_days)
             .unwrap_or(30)
             .saturating_mul(86_400)
             .saturating_mul(1_000_000);
         let older_than_us = now_micros().saturating_sub(retention_us);
-        match block_on(async {
-            prune_released_file_reservations(&cx, pool, None, older_than_us).await
+        match poll_on_cx(cx, async {
+            prune_released_file_reservations(cx, pool, None, older_than_us).await
         }) {
             Outcome::Ok(deleted) => {
                 if deleted > 0 {
@@ -632,15 +631,18 @@ impl StaleReservationScan {
         // release transaction must therefore revalidate the captured evidence,
         // including activity committed after the last probe and before admission.
         scope.verify(cx)?;
-        match block_on(queries::release_stale_reservations(
+        match poll_on_cx(
             cx,
-            scope.pool,
-            project_id,
-            &self.candidates,
-            self.observed_at,
-            self.inactivity_us,
-            self.grace_us,
-        )) {
+            queries::release_stale_reservations(
+                cx,
+                scope.pool,
+                project_id,
+                &self.candidates,
+                self.observed_at,
+                self.inactivity_us,
+                self.grace_us,
+            ),
+        ) {
             Outcome::Ok(released_ids) => Ok(released_ids),
             other => Err(format!("failed to release stale reservations: {other:?}")),
         }
@@ -763,7 +765,7 @@ fn stale_agent_observation(
     // Cleanup may revoke a live claim. A process-local cached profile cannot
     // establish inactivity after another writer refreshes the heartbeat or
     // enables reaper exemption.
-    let agent = match block_on(queries::get_agent_by_id_fresh(cx, pool, agent_id)) {
+    let agent = match poll_on_cx(cx, queries::get_agent_by_id_fresh(cx, pool, agent_id)) {
         Outcome::Ok(agent)
             if agent.id == Some(agent_id)
                 && agent.project_id == project_id
@@ -774,7 +776,10 @@ fn stale_agent_observation(
         }
         _ => return None,
     };
-    match block_on(get_agent_last_mail_activity(cx, pool, agent_id, project_id)) {
+    match poll_on_cx(
+        cx,
+        get_agent_last_mail_activity(cx, pool, agent_id, project_id),
+    ) {
         Outcome::Ok(last_mail) if last_mail.is_none_or(|ts| now.saturating_sub(ts) > grace_us) => {
             Some(StaleAgentObservation {
                 last_active_ts: agent.last_active_ts,
@@ -802,7 +807,9 @@ fn active_reservations_for_stale_cleanup(
     project_id: i64,
     now: i64,
 ) -> Result<Vec<FileReservationRow>, String> {
-    match block_on(async { list_unreleased_file_reservations(cx, pool, project_id).await }) {
+    match poll_on_cx(cx, async {
+        list_unreleased_file_reservations(cx, pool, project_id).await
+    }) {
         Outcome::Ok(rows) => Ok(rows
             .into_iter()
             .filter(|row| row.expires_ts > now)
@@ -812,7 +819,9 @@ fn active_reservations_for_stale_cleanup(
 }
 
 fn stale_cleanup_workspace(cx: &Cx, pool: &DbPool, project_id: i64) -> Result<PathBuf, String> {
-    match block_on(async { queries::get_project_by_id(cx, pool, project_id).await }) {
+    match poll_on_cx(cx, async {
+        queries::get_project_by_id(cx, pool, project_id).await
+    }) {
         Outcome::Ok(project) => {
             let workspace = PathBuf::from(project.human_key);
             if workspace.as_os_str().is_empty() {
@@ -1484,15 +1493,15 @@ fn write_cleanup_artifacts(
 ) -> Result<(), String> {
     scope.verify(cx)?;
     let pool = scope.pool;
-    let Outcome::Ok(project) =
-        block_on(async { queries::get_project_by_id(cx, pool, project_id).await })
-    else {
+    let Outcome::Ok(project) = poll_on_cx(cx, async {
+        queries::get_project_by_id(cx, pool, project_id).await
+    }) else {
         return Err("project lookup failed".into());
     };
 
-    let Outcome::Ok(target_reservations) =
-        block_on(async { queries::get_reservations_by_ids(cx, pool, released_ids).await })
-    else {
+    let Outcome::Ok(target_reservations) = poll_on_cx(cx, async {
+        queries::get_reservations_by_ids(cx, pool, released_ids).await
+    }) else {
         return Err("failed to list reservations for artifact generation".into());
     };
     let found_ids = target_reservations
@@ -1514,7 +1523,7 @@ fn write_cleanup_artifacts(
                 ));
             }
             // We need the agent name, which isn't in FileReservationRow, so we look it up
-            let agent_name = match block_on(async {
+            let agent_name = match poll_on_cx(cx, async {
                 queries::get_agent_by_id_fresh(cx, pool, row.agent_id).await
             }) {
                 Outcome::Ok(agent) if agent.project_id == project_id => agent.name,
@@ -2105,7 +2114,7 @@ mod tests {
         // gets a terminal diagnosis; every old engine is nevertheless retired.
         let _diagnosis = pool.try_recover_from_corruption("database disk image is malformed");
         assert!(pool.is_closed(), "recovery must really retire the engine");
-        assert_eq!(state.run_cycle(&config).unwrap(), (1, 1));
+        assert_eq!(state.run_cycle(&cx, &config).unwrap(), (1, 1));
         let replacement = state.pool.as_ref().unwrap();
         assert!(!replacement.is_closed());
         assert!(replacement.is_initialized());
@@ -2125,7 +2134,7 @@ mod tests {
         assert!(rows[0].released_ts.is_some());
         let engine = replacement.engine_identity_key();
         let writer = mcp_agent_mail_db::write_barrier::begin_write_activity();
-        assert_eq!(state.run_cycle(&config).unwrap(), (0, 0));
+        assert_eq!(state.run_cycle(&cx, &config).unwrap(), (0, 0));
         drop(writer);
         assert_eq!(state.pool.as_ref().unwrap().engine_identity_key(), engine);
     }

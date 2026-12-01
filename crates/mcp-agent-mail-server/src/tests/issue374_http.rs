@@ -167,7 +167,7 @@ fn seed_mailbox(count: i64) -> (Config, DbPool) {
     config.http_rbac_enabled = false;
     let pool = mcp_agent_mail_db::get_or_create_pool(&DbPoolConfig::from_env())
         .expect("real live mailbox pool");
-    let cx = runtime_request_cx(Budget::INFINITE);
+    let (_runtime, cx) = owned_test_context(Budget::INFINITE);
     let conn = block_on(pool.acquire(&cx))
         .into_result()
         .expect("seed checkout");
@@ -216,7 +216,7 @@ fn seed_mailbox(count: i64) -> (Config, DbPool) {
 }
 
 fn assert_receipts_unchanged(pool: &DbPool, count: i64) {
-    let cx = runtime_request_cx(Budget::INFINITE);
+    let (_runtime, cx) = owned_test_context(Budget::INFINITE);
     let conn = block_on(pool.acquire(&cx))
         .into_result()
         .expect("witness checkout");
@@ -504,7 +504,7 @@ fn gh374_http_inbox_stays_responsive_during_reconciliation() {
             let mut server = NativeServer::start(config.clone());
             let stop = AtomicBool::new(false);
             let reads = AtomicU64::new(0);
-            let cx = runtime_request_cx(Budget::INFINITE);
+            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
             let mut cursor = ReconcileCursor::settled_before(mcp_agent_mail_db::now_micros());
             let mut repairs = 0;
             let mut repair_windows = Vec::new();
@@ -708,7 +708,7 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
                     .unwrap()
                     .engine_identity_key()
             );
-            let cx = runtime_request_cx(Budget::INFINITE);
+            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
             let lease = block_on(read_pool.acquire(&cx))
                 .into_result()
                 .expect("hold only read connection");

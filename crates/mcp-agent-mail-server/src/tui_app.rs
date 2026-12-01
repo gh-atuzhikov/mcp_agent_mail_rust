@@ -15152,7 +15152,7 @@ first body
             let send = |thread: &str| {
                 let sent: serde_json::Value = serde_json::from_str(
                     &fastmcp_core::block_on(mcp_agent_mail_tools::messaging::send_message(
-                        &operator_tool_context(),
+                        &operator_tool_context().expect("owned operator runtime"),
                         project_key.to_string(),
                         "GreenCastle".to_string(),
                         vec!["BlueLake".to_string()],

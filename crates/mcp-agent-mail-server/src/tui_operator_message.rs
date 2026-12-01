@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::sqlmodel_core::{Error as SqlError, Row, Value};
@@ -393,26 +393,30 @@ pub fn send_compose(
     }
 
     let summary = format!("Message sent in project {}", envelope.project.slug);
-    let response = block_on(mcp_agent_mail_tools::messaging::send_message(
-        &operator_tool_context(),
-        envelope.project.slug,
-        envelope.sender_name,
-        envelope.to,
-        envelope.subject,
-        envelope.body_md,
-        (!envelope.cc.is_empty()).then_some(envelope.cc),
-        (!envelope.bcc.is_empty()).then_some(envelope.bcc),
-        None,
-        None,
-        Some(envelope.importance),
-        Some(envelope.ack_required),
-        envelope.thread_id,
-        None,
-        None,
-        None,
-        None,
-        Some(idempotency_key),
-    ))
+    let ctx = operator_tool_context()?;
+    let response = poll_on_cx(
+        ctx.cx(),
+        mcp_agent_mail_tools::messaging::send_message(
+            &ctx,
+            envelope.project.slug,
+            envelope.sender_name,
+            envelope.to,
+            envelope.subject,
+            envelope.body_md,
+            (!envelope.cc.is_empty()).then_some(envelope.cc),
+            (!envelope.bcc.is_empty()).then_some(envelope.bcc),
+            None,
+            None,
+            Some(envelope.importance),
+            Some(envelope.ack_required),
+            envelope.thread_id,
+            None,
+            None,
+            None,
+            None,
+            Some(idempotency_key),
+        ),
+    )
     .map_err(|error| error.to_string())?;
     let data = serde_json::from_str(&response).map_err(|error| {
         format!("Cannot read delivery receipt; retry this draft safely: {error}")

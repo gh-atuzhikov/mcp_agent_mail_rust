@@ -144,7 +144,10 @@ use asupersync::runtime::{JoinHandle as AsyncJoinHandle, Runtime, RuntimeBuilder
 use asupersync::time::{sleep, timeout, wall_now};
 use asupersync::{Budget, Cx};
 use fastmcp::prelude::*;
-use fastmcp_core::{McpError, McpErrorCode, SessionState, block_on};
+#[cfg(test)]
+use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
+use fastmcp_core::{McpError, McpErrorCode, SessionState};
 use fastmcp_protocol::{Icon, JsonRpcError, JsonRpcRequest, JsonRpcResponse, ToolAnnotations};
 use fastmcp_server::{BoxFuture, Session};
 use fastmcp_transport::http::{
@@ -1137,6 +1140,17 @@ struct StartupWorkerScope {
     workers: Arc<StartupWorkers>,
 }
 
+impl StartupWorkerScope {
+    fn with_runtime(runtime: &Runtime) -> Self {
+        Self {
+            workers: Arc::new(StartupWorkers {
+                runtime: Some(runtime.clone()),
+                ..StartupWorkers::default()
+            }),
+        }
+    }
+}
+
 impl Drop for StartupWorkerScope {
     fn drop(&mut self) {
         self.workers.shutdown();
@@ -1145,6 +1159,7 @@ impl Drop for StartupWorkerScope {
 
 #[derive(Default)]
 struct StartupWorkers {
+    runtime: Option<Runtime>,
     state: Mutex<StartupWorkersState>,
     joined: Condvar,
 }
@@ -1241,10 +1256,14 @@ impl StartupWorkers {
         }
         let control = Arc::new(StartupWorkerControl::default());
         let worker_control = Arc::clone(&control);
+        let runtime = self.runtime.clone();
         let handle = std::thread::Builder::new()
             .name(name.into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
-            .spawn(move || work(worker_control))?;
+            .spawn(move || match runtime {
+                Some(runtime) => runtime.block_on(async { work(worker_control) }),
+                None => work(worker_control),
+            })?;
         state.workers.push((control, handle));
         Ok(())
     }
@@ -1348,11 +1367,14 @@ fn run_startup_search_backfill(
 
     // Certify coverage using the same serving pool after publication. Bind the
     // native waiter to the existing startup cancellation owner.
-    let cx = runtime_request_cx(Budget::new().with_timeout(wall_now(), Duration::from_secs(2)));
+    let Ok(cx) = runtime_request_cx(Budget::new().with_timeout(wall_now(), Duration::from_secs(2)))
+    else {
+        return false;
+    };
     let Ok(_context_guard) = control.bind_native_context(&cx) else {
         return false;
     };
-    let observed = block_on(async {
+    let observed = poll_on_cx(&cx, async {
         timeout(
             wall_now(),
             Duration::from_secs(2),
@@ -2237,7 +2259,11 @@ async fn initialize_stdio_database(
     Ok(pool)
 }
 
-pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io::Result<()> {
+pub async fn run_stdio(
+    cx: &Cx,
+    config: &mcp_agent_mail_core::Config,
+    runtime: &Runtime,
+) -> std::io::Result<()> {
     config.validate_user_env_authority()?;
     let mut cancelled = || cx.is_cancel_requested();
     ensure_startup_not_cancelled(&mut cancelled)?;
@@ -2266,7 +2292,7 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     // otherwise race its schema migrations. Retain the pool for the session so
     // tool calls can reuse its initialized connections through the weak cache.
     let _runtime_database_pool = initialize_stdio_database(cx, config).await?;
-    let startup_scope = StartupWorkerScope::default();
+    let startup_scope = StartupWorkerScope::with_runtime(runtime);
 
     // Enable global query tracker if instrumentation is on.
     if config.instrumentation_enabled {
@@ -2280,11 +2306,11 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     maintenance::start(config);
     start_archive_write_queues(config);
     retention::anchor_settled_writes();
-    retention::start(config);
+    retention::start(config, runtime);
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
     atc::init_global_atc(config);
-    start_atc_operator_runtime(config);
+    start_atc_operator_runtime(config, runtime);
 
     // Start background backfill for Search V3 if enabled.
     spawn_startup_search_backfill(config, &startup_scope.workers);
@@ -2789,27 +2815,14 @@ enum HttpHealthProbeFailure {
 
 /// Request-scoped [`Cx`] for production code (br-kp1in.31).
 ///
-/// Asupersync 0.5 made `Cx::for_request*` test-only (br-asupersync-ovztin):
-/// those constructors minted an ambient all-capability context with no
-/// runtime drivers. Production contexts must come from a runtime so they carry
-/// its drivers and capability mask. Inside a runtime (HTTP tasks,
-/// `Runtime::block_on` bodies) this uses the runtime driving the current
-/// thread. Elsewhere it mints from `fastmcp_core`'s per-thread runtime, which
-/// is exactly the runtime a subsequent `fastmcp_core::block_on` on this thread
-/// drives, so timers and I/O registered through the context stay live.
-/// The CLI uses it too; every production crate enables `test-internals` only
-/// as a dev-dependency, so this is the one sanctioned way to mint a context.
-pub fn runtime_request_cx(budget: Budget) -> Cx {
-    if let Some(cx) =
-        Runtime::current_handle().and_then(|handle| handle.try_request_cx_with_budget(budget).ok())
-    {
-        return cx;
-    }
-    block_on(async move {
-        Runtime::current_handle()
-            .expect("fastmcp_core::block_on installs its per-thread runtime as current")
-            .request_cx_with_budget(budget)
-    })
+/// Contexts retain their actual runtime's drivers and capability mask. A caller
+/// outside an owned runtime must arrange that ownership explicitly; this helper
+/// never creates a private runtime or returns an undriven context.
+pub fn runtime_request_cx(budget: Budget) -> std::io::Result<Cx> {
+    Runtime::current_handle()
+        .ok_or_else(|| std::io::Error::other("request context requires an owned runtime"))?
+        .try_request_cx_with_budget(budget)
+        .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
 /// Synchronously probe whether a live Agent Mail HTTP server is answering
@@ -3093,6 +3106,7 @@ fn run_http_headless_supervisor(
     config: mcp_agent_mail_core::Config,
     control_rx: Option<HttpServerControl>,
     on_ready: Option<HttpReadyCallback>,
+    runtime: Runtime,
 ) -> std::io::Result<()> {
     // The standalone headless process owns its signal policy. Embedders using
     // run_http_with_control retain their caller-supplied shutdown authority.
@@ -3116,7 +3130,6 @@ fn run_http_headless_supervisor(
         workers = resolve_http_runtime_worker_threads(),
         "HTTP server supervisor started"
     );
-    let runtime = build_http_runtime()?;
     let result_rx =
         spawn_http_supervisor_task(runtime.handle(), config, None, control_rx, None, on_ready)?;
     // Serving has no deadline. Once signalled, request the normal supervisor
@@ -3158,6 +3171,7 @@ type HttpReadyCallback = Box<dyn FnOnce(&mcp_agent_mail_core::Config) + Send>;
 pub struct PreparedHttpStartup {
     config: mcp_agent_mail_core::Config,
     on_ready: Option<HttpReadyCallback>,
+    runtime: Runtime,
 }
 
 impl PreparedHttpStartup {
@@ -3266,15 +3280,18 @@ fn prepare_http_startup_with_cancellation(
     config.validate_user_env_authority()?;
     ensure_startup_not_cancelled(cancelled)?;
     validate_http_security(config)?;
+    let runtime = build_http_runtime()?;
     install_crash_marker_panic_hook(config.storage_root.clone());
-    let probe_report = startup_checks::run_startup_probes_with_cancellation(config, cancelled);
+    let probe_report = runtime.block_on(async {
+        startup_checks::run_startup_probes_with_cancellation(config, cancelled)
+    });
     // The report preserves probe diagnostics; retain cancellation's IO kind so
     // controlled startup can return normally without launching any workers.
     ensure_startup_not_cancelled(cancelled)?;
     if !probe_report.is_ok() {
         return Err(std::io::Error::other(probe_report.format_errors()));
     }
-    ensure_boot_archive_preflight_pass(config)?;
+    runtime.block_on(async { ensure_boot_archive_preflight_pass(config) })?;
 
     if config.instrumentation_enabled {
         mcp_agent_mail_db::QUERY_TRACKER.enable(Some(config.instrumentation_slow_query_ms));
@@ -3283,6 +3300,7 @@ fn prepare_http_startup_with_cancellation(
     Ok(PreparedHttpStartup {
         config: config.clone(),
         on_ready: None,
+        runtime,
     })
 }
 
@@ -4353,9 +4371,14 @@ impl TuiDeferredWorkerProgress {
         }
     }
 
-    fn start_db_if_needed(&self, config: &mcp_agent_mail_core::Config, workers: &StartupWorkers) {
+    fn start_db_if_needed(
+        &self,
+        config: &mcp_agent_mail_core::Config,
+        workers: &StartupWorkers,
+        runtime: &Runtime,
+    ) {
         if self.claim_db_start() {
-            start_tui_db_background_workers(config, workers);
+            start_tui_db_background_workers(config, workers, runtime);
         }
     }
 
@@ -4400,12 +4423,16 @@ fn start_tui_non_db_background_workers(config: &mcp_agent_mail_core::Config) {
     disk_monitor::start(config);
 }
 
-fn start_tui_db_background_workers(config: &mcp_agent_mail_core::Config, workers: &StartupWorkers) {
+fn start_tui_db_background_workers(
+    config: &mcp_agent_mail_core::Config,
+    workers: &StartupWorkers,
+    runtime: &Runtime,
+) {
     init_search_bridge(config, workers);
-    cleanup::start(config);
-    ack_ttl::start(config);
+    cleanup::start(config, runtime);
+    ack_ttl::start(config, runtime);
     tool_metrics::start(config);
-    retention::start(config);
+    retention::start(config, runtime);
     maintenance::start(config);
     if config.integrity_check_on_startup {
         integrity_guard::defer_next_proactive_backup();
@@ -4506,10 +4533,16 @@ fn spawn_tui_deferred_background_workers(
     let progress = Arc::new(TuiDeferredWorkerProgress::default());
     let worker_progress = Arc::clone(&progress);
     let workers = Arc::clone(workers);
+    let runtime = tui_state.runtime();
     match std::thread::Builder::new()
         .name("tui-deferred-workers".into())
         .stack_size(mcp_agent_mail_core::worker_stack_size())
         .spawn(move || {
+            let Some(runtime) = runtime else {
+                worker_tui_state
+                    .push_console_log("Background workers require the console runtime".to_string());
+                return;
+            };
             if !wait_for_tui_first_paint(&worker_tui_state) {
                 return;
             }
@@ -4517,7 +4550,7 @@ fn spawn_tui_deferred_background_workers(
             if !wait_for_tui_db_readiness(&worker_tui_state) {
                 return;
             }
-            worker_progress.start_db_if_needed(&worker_config, &workers);
+            worker_progress.start_db_if_needed(&worker_config, &workers, &runtime);
             if sleep_with_tui_shutdown(&worker_tui_state, TUI_ADVISORY_CONSISTENCY_IDLE_GRACE) {
                 return;
             }
@@ -4831,10 +4864,23 @@ pub fn run_http_with_control(
 
 fn run_http_supervised(
     startup: PreparedHttpStartup,
-    mut control_rx: Option<HttpServerControl>,
+    control_rx: Option<HttpServerControl>,
 ) -> std::io::Result<()> {
-    let PreparedHttpStartup { config, on_ready } = startup;
-    let config = &config;
+    let PreparedHttpStartup {
+        config,
+        on_ready,
+        runtime,
+    } = startup;
+    runtime
+        .block_on(async { run_http_supervised_on_runtime(&config, on_ready, control_rx, &runtime) })
+}
+
+fn run_http_supervised_on_runtime(
+    config: &mcp_agent_mail_core::Config,
+    on_ready: Option<HttpReadyCallback>,
+    mut control_rx: Option<HttpServerControl>,
+    runtime: &Runtime,
+) -> std::io::Result<()> {
     config.validate_user_env_authority()?;
     install_crash_marker_panic_hook(config.storage_root.clone());
     // Initialize console theme from parsed config (includes persisted envfile values).
@@ -4860,7 +4906,7 @@ fn run_http_supervised(
         }
         Err(error) => return Err(error),
     };
-    let startup_scope = StartupWorkerScope::default();
+    let startup_scope = StartupWorkerScope::with_runtime(runtime);
 
     // br-5mnkl: run the DB readiness warmup on a bounded background thread so a
     // pathologically slow recovery can never wedge the listener bind. The
@@ -4877,12 +4923,12 @@ fn run_http_supervised(
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
     atc::init_global_atc(config);
-    start_atc_operator_runtime(config);
+    start_atc_operator_runtime(config, runtime);
 
-    cleanup::start(config);
-    ack_ttl::start(config);
+    cleanup::start(config, runtime);
+    ack_ttl::start(config, runtime);
     tool_metrics::start(config);
-    retention::start(config);
+    retention::start(config, runtime);
     maintenance::start(config);
     integrity_guard::start(config);
     disk_monitor::start(config);
@@ -4894,7 +4940,8 @@ fn run_http_supervised(
     // Keep headless HTTP (`serve --no-tui`) under the same supervised restart
     // policy as the TUI path so long-lived operator sessions self-heal from
     // transport starvation or listener crashes.
-    let result = run_http_headless_supervisor(config.clone(), control_rx, on_ready);
+    let result =
+        run_http_headless_supervisor(config.clone(), control_rx, on_ready, runtime.clone());
     clear_startup_readiness_fast_path();
 
     startup_scope.workers.shutdown();
@@ -4942,16 +4989,26 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         return run_http_supervised(startup, None);
     }
 
-    let PreparedHttpStartup { config, on_ready } = startup;
-    let config = &config;
+    let PreparedHttpStartup {
+        config,
+        on_ready,
+        runtime,
+    } = startup;
+    runtime.block_on(async { run_http_with_tui_on_runtime(&config, on_ready, &runtime) })
+}
 
+fn run_http_with_tui_on_runtime(
+    config: &mcp_agent_mail_core::Config,
+    on_ready: Option<HttpReadyCallback>,
+    http_runtime: &Runtime,
+) -> std::io::Result<()> {
     // ── 1. Pre-flight: theme, probes, instrumentation ──────────────
     let _ = theme::init_console_theme_from_config(config.console_theme);
     mcp_agent_mail_core::pre_intern_policies();
 
     // Preparation already ran the probes before runtime activity locks.
     let _runtime_mailbox_locks = acquire_runtime_mailbox_activity_locks(config, || false)?;
-    let startup_scope = StartupWorkerScope::default();
+    let startup_scope = StartupWorkerScope::with_runtime(http_runtime);
 
     let _ = startup_checks::write_listener_pid_hint(&config.http_host, config.http_port);
     log_active_database(config);
@@ -4961,19 +5018,12 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
     start_archive_write_queues(config);
     retention::anchor_settled_writes();
     atc::init_global_atc(config);
-    start_atc_operator_runtime(config);
+    start_atc_operator_runtime(config, http_runtime);
 
     // ── 3. Shared TUI state (replaces StartupDashboard) ─────────────
     let tui_state = tui_bridge::TuiSharedState::new(config);
     apply_latest_boot_archive_preflight_snapshot(&tui_state);
-    let http_runtime = match build_http_runtime() {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            stop_atc_operator_runtime();
-            shutdown_archive_write_queues();
-            return Err(err);
-        }
-    };
+    tui_state.set_runtime(http_runtime.clone());
     set_tui_state_handle(Some(Arc::clone(&tui_state)));
 
     // ── 4. HTTP runtime + supervisor task (supports mode switching) ─
@@ -4992,7 +5042,6 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         Ok(result_rx) => result_rx,
         Err(err) => {
             set_tui_state_handle(None);
-            drop(http_runtime);
             stop_atc_operator_runtime();
             shutdown_archive_write_queues();
             return Err(err);
@@ -5055,7 +5104,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         deferred_workers.progress.start_non_db_if_needed(config);
         deferred_workers
             .progress
-            .start_db_if_needed(config, &startup_scope.workers);
+            .start_db_if_needed(config, &startup_scope.workers, http_runtime);
         deferred_workers
             .progress
             .start_advisory_if_needed(config, &startup_scope.workers);
@@ -5081,7 +5130,6 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
             HTTP_SUPERVISOR_SHUTDOWN_RECV_BUDGET,
         );
         startup_scope.workers.shutdown();
-        drop(http_runtime);
 
         retention::shutdown();
         tool_metrics::shutdown();
@@ -5116,7 +5164,6 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         HTTP_SUPERVISOR_SHUTDOWN_RECV_BUDGET,
     );
     startup_scope.workers.shutdown();
-    drop(http_runtime);
 
     // Shutdown background workers
     set_tui_state_handle(None);
@@ -13385,7 +13432,9 @@ impl HttpState {
             return self.error_response(&req, 404, "Not Found");
         }
 
-        let auth_cx = self.request_cx();
+        let Ok(auth_cx) = self.request_cx() else {
+            return self.error_response(&req, 503, "Request runtime unavailable");
+        };
 
         if path == "/mail/login" && matches!(req.method, Http1Method::Get) {
             return self.browser_login_response(&req, 200);
@@ -13936,7 +13985,9 @@ impl HttpState {
     }
 
     fn handle_mail_dispatch(&self, req: &Http1Request, path: &str) -> Http1Response {
-        let cx = self.request_cx();
+        let Ok(cx) = self.request_cx() else {
+            return self.error_response(req, 503, "Request runtime unavailable");
+        };
         self.handle_mail_dispatch_with_cx(req, path, &cx)
     }
 
@@ -14034,7 +14085,9 @@ impl HttpState {
         // Capture response-shaping context before `req` moves into the worker.
         let cors_origin = self.cors_origin(&req);
         let dispatch_timeout_secs = self.request_timeout_secs;
-        let dispatch_cx = self.request_cx();
+        let Ok(dispatch_cx) = self.request_cx() else {
+            return self.error_response(&req, 503, "Request runtime unavailable");
+        };
         let worker_cx = dispatch_cx.clone();
         let method_label = format!("mail-ui:{path}");
         let result = run_cancellable_blocking_dispatch(
@@ -14120,7 +14173,7 @@ impl HttpState {
         }
     }
 
-    fn request_cx(&self) -> Cx {
+    fn request_cx(&self) -> Result<Cx, McpError> {
         let budget = if self.request_timeout_secs == 0 {
             Budget::INFINITE
         } else {
@@ -14128,6 +14181,7 @@ impl HttpState {
             Budget::new().with_deadline(deadline)
         };
         runtime_request_cx(budget)
+            .map_err(|error| McpError::new(McpErrorCode::InternalError, error.to_string()))
     }
 
     async fn check_bearer_auth_with_cx(
@@ -15000,10 +15054,16 @@ document.getElementById('login').addEventListener('submit', async event => {
             // `fastmcp_core::block_on`, which refuses to nest inside a bridge
             // that may already be polling this future.
             let id = request.id.clone();
+            let cx = match self.request_cx() {
+                Ok(cx) => cx,
+                Err(error) => {
+                    return id
+                        .map(|id| JsonRpcResponse::error(Some(id), JsonRpcError::from(error)));
+                }
+            };
             let outcome = std::thread::scope(|scope| {
                 scope
                     .spawn(|| {
-                        let cx = self.request_cx();
                         let cancel = DispatchCancel::new();
                         self.dispatch_inner_with_cx(request, session, &cx, &cancel)
                     })
@@ -15045,7 +15105,12 @@ document.getElementById('login').addEventListener('submit', async event => {
         };
 
         let dispatch_timeout_secs = self.request_timeout_secs;
-        let dispatch_cx = self.request_cx();
+        let dispatch_cx = match self.request_cx() {
+            Ok(cx) => cx,
+            Err(error) => {
+                return id.map(|id| JsonRpcResponse::error(Some(id), JsonRpcError::from(error)));
+            }
+        };
         let worker_cx = dispatch_cx.clone();
         let result = run_cancellable_blocking_dispatch(
             method.clone(),
@@ -15068,7 +15133,7 @@ document.getElementById('login').addEventListener('submit', async event => {
     /// Synchronous stateless dispatch (tests drive the dispatcher directly).
     #[cfg(test)]
     fn dispatch_inner(&self, request: JsonRpcRequest) -> Result<serde_json::Value, McpError> {
-        let cx = self.request_cx();
+        let cx = self.request_cx()?;
         let cancel = DispatchCancel::new();
         self.dispatch_inner_with_cx(request, None, &cx, &cancel)
     }
@@ -15222,13 +15287,11 @@ document.getElementById('login').addEventListener('submit', async event => {
                 // dispatch layer drives. FastMCP 03b52745 made the router
                 // handlers async (it no longer blocks inside the library);
                 // drive them here exactly as its former sync wrappers did.
-                let result = block_on(self.router.handle_tools_call(
-                    &request_ctx,
-                    params,
-                    session_state,
-                    None,
-                    None,
-                ));
+                let result = poll_on_cx(
+                    cx,
+                    self.router
+                        .handle_tools_call(&request_ctx, params, session_state, None, None),
+                );
                 dispatch_checkpoint(cx, cancel)?;
 
                 let (queries, query_time_ms, per_table_sorted) =
@@ -15379,13 +15442,16 @@ document.getElementById('login').addEventListener('submit', async event => {
                 // Extract format from resource URI query params (TOON support)
                 let format_value = extract_format_from_uri(&params.uri);
                 dispatch_checkpoint(cx, cancel)?;
-                let out = block_on(self.router.handle_resources_read(
-                    &request_ctx,
-                    &params,
-                    session_state,
-                    None,
-                    None,
-                ))?;
+                let out = poll_on_cx(
+                    cx,
+                    self.router.handle_resources_read(
+                        &request_ctx,
+                        &params,
+                        session_state,
+                        None,
+                        None,
+                    ),
+                )?;
                 dispatch_checkpoint(cx, cancel)?;
                 let mut value = serde_json::to_value(out).map_err(McpError::from)?;
                 apply_toon_to_content(
@@ -15407,13 +15473,11 @@ document.getElementById('login').addEventListener('submit', async event => {
             }
             "prompts/get" => {
                 let params: fastmcp_protocol::GetPromptParams = parse_params(request.params)?;
-                let out = block_on(self.router.handle_prompts_get(
-                    &request_ctx,
-                    params,
-                    session_state,
-                    None,
-                    None,
-                ))?;
+                let out = poll_on_cx(
+                    cx,
+                    self.router
+                        .handle_prompts_get(&request_ctx, params, session_state, None, None),
+                )?;
                 serde_json::to_value(out).map_err(McpError::from)
             }
             "tasks/list" | "tasks/get" | "tasks/cancel" | "tasks/submit" => {
@@ -18507,8 +18571,17 @@ fn probe_serving_mail_pool(
     lexical_required: bool,
 ) -> MailReadinessProbe {
     let started = Instant::now();
-    let cx =
-        runtime_request_cx(Budget::new().with_timeout(wall_now(), MAIL_READINESS_PROBE_BUDGET));
+    let cx = match runtime_request_cx(
+        Budget::new().with_timeout(wall_now(), MAIL_READINESS_PROBE_BUDGET),
+    ) {
+        Ok(cx) => cx,
+        Err(error) => {
+            return MailReadinessProbe {
+                database: Err(error.to_string()),
+                lexical: LexicalReadiness::Initializing,
+            };
+        }
+    };
     // This is the same nonblocking activity admission used by normal mail
     // operations. A healthy connection cannot bypass an exclusive recovery
     // owner. Retain the guard through the lexical source observation as well.
@@ -18523,7 +18596,7 @@ fn probe_serving_mail_pool(
     };
     let database = (|| {
         let _admitted = activity.as_ref().map_err(Clone::clone)?;
-        let acquired = block_on(async {
+        let acquired = poll_on_cx(&cx, async {
             timeout(wall_now(), MAIL_READINESS_PROBE_BUDGET, pool.acquire(&cx)).await
         });
         let conn = match acquired {
@@ -18563,7 +18636,7 @@ fn probe_serving_mail_pool(
         // Validate source revision/coverage through the actual pool; this
         // never starts a file-backed index rebuild or an archive scan.
         let remaining = MAIL_READINESS_PROBE_BUDGET.saturating_sub(started.elapsed());
-        let observed = block_on(async {
+        let observed = poll_on_cx(&cx, async {
             timeout(
                 wall_now(),
                 remaining,
@@ -19058,13 +19131,14 @@ fn readiness_check_with_integrity_and_startup_control(
         Budget::INFINITE
     } else {
         Budget::new().with_timeout(wall_now(), Duration::from_secs(2))
-    });
+    })
+    .map_err(|error| error.to_string())?;
     let _context_guard = control
         .map(|control| control.bind_native_context(&cx))
         .transpose()?;
     checkpoint()?;
     let pool = create_pool(&db_config).map_err(|e| e.to_string())?;
-    let conn = match block_on(pool.acquire(&cx)) {
+    let conn = match poll_on_cx(&cx, pool.acquire(&cx)) {
         asupersync::Outcome::Ok(c) => c,
         asupersync::Outcome::Err(e) => {
             let error = e.to_string();
@@ -20362,8 +20436,7 @@ mod tests {
     }
 
     /// br-kp1in.31: production request contexts come from a runtime and carry
-    /// its drivers, outside a runtime (fastmcp's per-thread runtime) and inside
-    /// one (the runtime driving the thread), with the caller's budget intact,
+    /// its drivers inside the runtime driving the thread, with the budget intact,
     /// and timers registered through them actually fire.
     #[test]
     fn runtime_request_cx_is_runtime_backed_and_keeps_its_budget() {
@@ -20375,24 +20448,19 @@ mod tests {
             "precondition: test thread is not inside a runtime"
         );
         let outside = runtime_request_cx(deadline_budget);
-        assert_eq!(outside.budget().deadline, deadline_budget.deadline);
-        assert!(!outside.is_cancel_requested());
         assert!(
-            outside.timer_driver().is_some(),
-            "a context minted outside a runtime must still carry live drivers"
-        );
-        let started = std::time::Instant::now();
-        block_on(await_timer_on_cx_driver(&outside, TIMER_NANOS));
-        assert!(
-            started.elapsed() >= std::time::Duration::from_nanos(TIMER_NANOS),
-            "the timer completed only once its driver fired it"
+            outside.is_err(),
+            "missing runtime ownership must be reported"
         );
 
         let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
         let started = std::time::Instant::now();
         let inside = runtime.block_on(async {
             assert!(Runtime::current_handle().is_some());
-            let inside = runtime_request_cx(Budget::INFINITE);
+            let bounded = runtime_request_cx(deadline_budget).expect("owned runtime");
+            assert_eq!(bounded.budget().deadline, deadline_budget.deadline);
+            assert!(!bounded.is_cancel_requested());
+            let inside = runtime_request_cx(Budget::INFINITE).expect("owned runtime");
             await_timer_on_cx_driver(&inside, TIMER_NANOS).await;
             inside
         });
@@ -20411,6 +20479,15 @@ mod tests {
     static DISPATCH_PERMIT_TEST_LOCK: Mutex<()> = Mutex::new(());
     static COMPOSE_WRITE_BARRIER_TEST_LOCK: Mutex<()> = Mutex::new(());
     static REDIS_RATE_LIMIT_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    fn owned_test_context(budget: Budget) -> (Runtime, Cx) {
+        let runtime = RuntimeBuilder::new()
+            .worker_threads(1)
+            .build()
+            .expect("owned test runtime");
+        let cx = runtime.request_cx_with_budget(budget);
+        (runtime, cx)
+    }
 
     #[test]
     fn compose_delivery_tool_holds_write_lease_through_transaction_completion() {
@@ -20471,7 +20548,7 @@ mod tests {
             let (done_tx, done_rx) = std::sync::mpsc::channel();
             let dispatch = std::thread::spawn(move || {
                 let result = block_on(mcp_agent_mail_tools::messaging::send_message(
-                    &crate::tui_screens::operator_tool_context(),
+                    &crate::tui_screens::operator_tool_context().expect("owned operator runtime"),
                     slug,
                     tui_compose::OVERSEER_AGENT_NAME.to_string(),
                     vec!["BlueLake".to_string()],
@@ -21848,9 +21925,9 @@ mod tests {
     fn dropped_dispatch_cancels_its_worker_without_releasing_the_permit() {
         with_serialized_dispatch_permits(|| {
             for timeout_secs in [0, 3600] {
-                let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+                let (_dispatch_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
                 let worker_cx = dispatch_cx.clone();
-                let unrelated_cx = runtime_request_cx(Budget::INFINITE);
+                let (_unrelated_runtime, unrelated_cx) = owned_test_context(Budget::INFINITE);
                 let cancel = DispatchCancel::new();
                 let permit = DispatchPermit::try_acquire().expect("permit available");
                 let shared_permit = Arc::new(Mutex::new(Some(permit)));
@@ -22024,7 +22101,7 @@ mod tests {
     #[test]
     fn pre_cancelled_blocking_dispatch_never_enters_work() {
         with_serialized_dispatch_permits(|| {
-            let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+            let (_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
             let cancel = DispatchCancel::new();
             cancel.request(&dispatch_cx);
             let permit = DispatchPermit::try_acquire().expect("permit available");
@@ -22083,7 +22160,7 @@ mod tests {
                         // FastMCP bridge. Reusing the worker must also leave that
                         // bridge usable after unwinding.
                         block_on(async move {
-                            let cx = runtime_request_cx(Budget::INFINITE);
+                            let cx = runtime_request_cx(Budget::INFINITE).expect("owned runtime");
                             dispatch_checkpoint(&cx, &cancel)?;
                             await_timer_on_cx_driver(&cx, 1_000_000).await;
                             if outcome == "panic" {
@@ -22807,7 +22884,7 @@ mod tests {
         with_serialized_dispatch_permits(|| {
             for timeout_secs in [0, 3600] {
                 for outcome in ["success", "error", "panic"] {
-                    let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+                    let (_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
                     let cancel = DispatchCancel::new();
                     let permit = DispatchPermit::try_acquire().expect("permit available");
                     let shared_permit = Arc::new(Mutex::new(Some(permit)));
@@ -22873,7 +22950,7 @@ mod tests {
             mcp_agent_mail_core::config::with_process_env_overrides_for_test(
                 &[("AM_DISPATCH_HARD_GRACE_SECS", "5")],
                 || {
-                    let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+                    let (_runtime, dispatch_cx) = owned_test_context(Budget::INFINITE);
                     let cancel = DispatchCancel::new();
                     let permit = DispatchPermit::try_acquire().expect("permit available");
                     let permit_id = permit.id;
@@ -23064,7 +23141,8 @@ mod tests {
             )
             .expect("a running worker needs a hard-grace watchdog");
 
-            cancel.request(&runtime_request_cx(Budget::INFINITE));
+            let (_runtime, request_cx) = owned_test_context(Budget::INFINITE);
+            cancel.request(&request_cx);
             release_tx.send(()).expect("release the cooperative worker");
             block_on(receiver).expect_err("worker observes cancellation");
             let finished = Instant::now();
@@ -23663,7 +23741,8 @@ mod tests {
         integrity_guard::start(&config);
         disk_monitor::start(&config);
         maintenance::start(&config);
-        retention::start(&config);
+        let runtime = build_http_runtime().expect("owned service runtime");
+        retention::start(&config, &runtime);
         let deadline = Instant::now() + Duration::from_secs(5);
         while live_services().len() != 8 {
             assert!(
@@ -23743,7 +23822,8 @@ mod tests {
         let config = prepared_http_test_config();
         assert!(live_retention_workers().is_empty());
         let _cleanup = StopRetention;
-        retention::start(&config);
+        let runtime = build_http_runtime().expect("owned retention runtime");
+        retention::start(&config, &runtime);
         let deadline = Instant::now() + Duration::from_secs(5);
         while live_retention_workers().len() != 5 {
             assert!(
@@ -24158,7 +24238,8 @@ mod tests {
         let worker_cx = cx.clone();
         let (result_tx, result_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let _ = result_tx.send(block_on(run_stdio(&worker_cx, &config)));
+            let runtime = build_http_runtime().expect("owned stdio test runtime");
+            let _ = result_tx.send(runtime.block_on(run_stdio(&worker_cx, &config, &runtime)));
         });
         let early = result_rx.recv_timeout(Duration::from_millis(1300));
         let stayed_waiting = matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
@@ -25332,7 +25413,7 @@ first body
         with_health_serving_env(&config, || {
             let pool = create_pool(&DbPoolConfig::from_env())
                 .expect("one-connection serving/readiness pool");
-            let cx = runtime_request_cx(Budget::INFINITE);
+            let (_runtime, cx) = owned_test_context(Budget::INFINITE);
 
             for tui in [false, true] {
                 let held = block_on(pool.acquire(&cx))
@@ -25451,7 +25532,7 @@ first body
         ).expect("seed retained mail in two projects");
         drop(conn);
         let pool = create_pool(&DbPoolConfig::from_env()).expect("actual serving pool");
-        let cx = runtime_request_cx(Budget::INFINITE);
+        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
         drop(
             block_on(pool.acquire(&cx))
                 .into_result()
@@ -26359,7 +26440,7 @@ first body
             create_pool(&db_config)
         }
         .expect("real serving pool");
-        let cx = runtime_request_cx(Budget::INFINITE);
+        let (_runtime, cx) = owned_test_context(Budget::INFINITE);
         let conn = block_on(pool.acquire(&cx))
             .into_result()
             .expect("initialize actual pool");
@@ -33271,7 +33352,8 @@ first body
         let response = block_on(async {
             let cx = runtime_request_cx(
                 Budget::INFINITE.with_timeout(wall_now(), Duration::from_secs(1)),
-            );
+            )
+            .expect("owned request runtime");
             timeout(
                 wall_now(),
                 Duration::from_secs(5),
@@ -37362,7 +37444,7 @@ first body
             };
             with_health_serving_env(&config, || {
                 let pool = create_pool(&DbPoolConfig::from_env()).expect("serving pool");
-                let cx = runtime_request_cx(Budget::INFINITE);
+                let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                 let project = block_on(mcp_agent_mail_db::queries::ensure_project(
                     &cx,
                     &pool,
@@ -37470,7 +37552,7 @@ first body
                     // A real unavailable serving pool must still replace that
                     // success with a failure. The supervisor refresh is not a
                     // stale-success exemption, and transport liveness survives.
-                    let cx = runtime_request_cx(Budget::INFINITE);
+                    let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                     let held = block_on(pool.acquire(&cx))
                         .into_result()
                         .expect("hold the sole serving connection");
@@ -37529,7 +37611,7 @@ first body
                     .expect("owned readiness runtime");
                 state.health_refresh_scheduler =
                     Some(health_enrichment_scheduler(runtime.handle()));
-                let cx = runtime_request_cx(Budget::INFINITE);
+                let cx = runtime.request_cx_with_budget(Budget::INFINITE);
                 let held = block_on(pool.acquire(&cx))
                     .into_result()
                     .expect("hold sole live lease");
@@ -37638,7 +37720,7 @@ first body
             next_config.database_pool_size = Some(2);
             with_health_serving_env(&next_config, || {
                 let second = create_pool(&DbPoolConfig::from_env()).expect("next serving pool");
-                let cx = runtime_request_cx(Budget::INFINITE);
+                let (_runtime, cx) = owned_test_context(Budget::INFINITE);
                 drop(
                     block_on(second.acquire(&cx))
                         .into_result()

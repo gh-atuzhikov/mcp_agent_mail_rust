@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use fastmcp_core::block_on;
+use fastmcp_core::runtime::poll_on_cx;
 use ftui::layout::{Breakpoint, Constraint, Flex, Rect, ResponsiveLayout};
 use ftui::text::display_width;
 use ftui::widgets::StatefulWidget;
@@ -653,15 +653,19 @@ impl ContactsScreen {
         });
         operator_task(MailScreenId::Contacts, operation, move || {
             task_guard.started();
-            block_on(mcp_agent_mail_tools::respond_contact(
-                &operator_tool_context(),
-                link.to_project_slug.clone(),
-                link.to_agent.clone(),
-                link.from_agent.clone(),
-                (!link.from_project_slug.is_empty()).then(|| link.from_project_slug.clone()),
-                accept,
-                None,
-            ))
+            let ctx = operator_tool_context()?;
+            poll_on_cx(
+                ctx.cx(),
+                mcp_agent_mail_tools::respond_contact(
+                    &ctx,
+                    link.to_project_slug.clone(),
+                    link.to_agent.clone(),
+                    link.from_agent.clone(),
+                    (!link.from_project_slug.is_empty()).then(|| link.from_project_slug.clone()),
+                    accept,
+                    None,
+                ),
+            )
             .map_err(|err| err.to_string())?;
             let status = if accept { "approved" } else { "blocked" };
             let summary = format!("{} → {} {status}", link.from_agent, link.to_agent);
@@ -1963,7 +1967,7 @@ mod tests {
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
             let slug = seed_operator_test_project(project_key, &["BlueLake", "GreenCastle"]);
             block_on(mcp_agent_mail_tools::request_contact(
-                &operator_tool_context(),
+                &operator_tool_context().expect("owned operator runtime"),
                 project_key.to_string(),
                 "GreenCastle".to_string(),
                 "BlueLake".to_string(),
