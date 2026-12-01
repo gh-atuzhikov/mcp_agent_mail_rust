@@ -145,7 +145,8 @@ allowing the lint. Neither run qualifies the subsequent fixture changes.
 At `d350da3d`, Linux passed locked production, portable and all-target checks,
 strict clippy, formatting, real binary builds, installer boundaries and all
 nine actual-process stdio/HTTP security acceptance groups in run `46617526378`.
-Its full regression run exposed additional failures and remains unqualified.
+Its full regression run completed with 22,168 tests: 21,961 passed (12 slow,
+two flaky), 207 failed and 57 were skipped. It remains unqualified.
 GitHub cancelled macOS before acquiring a runner, citing hosted arm64 capacity;
 no macOS test executed in that run. The service probes used isolated synthetic
 mailboxes and do not establish browser-engine or TLS-proxy behavior.
@@ -170,6 +171,29 @@ remain. These changes require native execution; no corpus was regenerated.
 Compound registration macros can still commit a rotation before a later nested
 failure or lost response prevents the CLI from retaining it. The cookbook
 records that recovery limit; request-local ownership does not make them atomic.
+
+Retention failures on that Linux host include an opaque `/proc/1131/fd/0`
+permission denial. The real reader scanner correctly refuses strict deletion
+and empty-directory reclamation without complete visibility; an unlink with
+unobserved readers must not claim reclaimed capacity. No process metadata was
+captured to identify that process. These failures remain open rather than
+replacing the scanner, assuming isolation or weakening accounting assertions.
+The bounded-memory gate also failed at both unread-body scales: measured RSS
+growth was 54,604 and 59,792 KiB against the unchanged 32-MiB ceiling. Neither
+loss is attributed to infrastructure or waived. Lexical continuation after an
+entire candidate page moves out of scope also still misses expected remaining
+rows; its assertions remain unchanged. The writer storm timed out on its first
+attempt and passed the retry; that is flaky evidence, not a timeout fix.
+
+Empty project allowlists now produce the existing typed empty SQL projection
+without irrelevant text/LIMIT bindings, including on the legacy message path.
+The previous constant-false parameterized query failed with `datatype mismatch`
+instead of returning its required empty result. Real-DB positive membership and
+empty-scope assertions remain. Readiness observation preserves the actual
+generation minted by mailbox admission. Foreign-index fixtures retain separate
+recovery roots and copy the actual owner's index into the other private root,
+requiring both original and copied marker/metadata bytes to remain unchanged.
+Native validation of these corrections is pending.
 
 The fixture corrections retain precise rejection evidence: malformed tool
 arguments require typed root-validation errors, real registration precedes
