@@ -711,6 +711,14 @@ For contact auto-accept, retain independent proofs for both actors and leave
 represent the target. `AGENT_MAIL_REQUIRE_EXPLICIT_SENDER_TOKEN` may refuse cache
 reuse, so deployments enforcing it need explicit private proof handling.
 
+Owned daemon operations verify that the returned roster identifies the requested
+project before loading or rotating a credential. An exact project slug or absolute
+human key is accepted; a different absolute alias requires both local paths to
+canonicalize to the same project. An exact remote human key need not exist on the
+CLI host, but an unresolvable remote alias is refused. The current resource route
+can decode literal percent escapes or `?` in a path ambiguously. Such requests
+refuse a mismatched roster; use the project's actual slug for those paths.
+
 On Unix, sender credential saves sync the file before atomic replacement, then
 sync the identity directory and newly created ancestor links through their
 existing directory anchor. A directory-sync error is reported even if the new
