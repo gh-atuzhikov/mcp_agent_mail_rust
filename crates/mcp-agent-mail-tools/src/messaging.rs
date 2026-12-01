@@ -6740,23 +6740,21 @@ mod tests {
         F: FnOnce(Cx, DbPool) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        let _lock = MESSAGING_THREAD_ID_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let dir = tempfile::tempdir().expect("messaging test tempdir");
-        let db_path = dir.path().join(db_name);
-        let cfg = DbPoolConfig {
-            database_url: format!("sqlite://{}", db_path.display()),
-            ..DbPoolConfig::default()
-        };
-        let pool = DbPool::new(&cfg).expect("messaging test pool");
-        let rt = RuntimeBuilder::current_thread()
-            .build()
-            .expect("build runtime");
-        rt.block_on(async {
-            let cx = Cx::current().expect("runtime installs messaging test context");
-            f(cx, pool).await;
-        });
+        crate::test_support::with_isolated_mailbox(
+            &MESSAGING_THREAD_ID_TEST_LOCK,
+            db_name,
+            &[],
+            |_| {
+                let pool = DbPool::new(&DbPoolConfig::from_env()).expect("messaging test pool");
+                let rt = RuntimeBuilder::current_thread()
+                    .build()
+                    .expect("build runtime");
+                rt.block_on(async {
+                    let cx = Cx::current().expect("runtime installs messaging test context");
+                    f(cx, pool).await;
+                });
+            },
+        );
     }
 
     async fn ensure_project_row(cx: &Cx, pool: &DbPool, human_key: &str) -> ProjectRow {
@@ -6799,6 +6797,37 @@ mod tests {
             Outcome::Ok(agent) => agent,
             other => panic!("register_agent({name}, None) failed: {other:?}"),
         }
+    }
+
+    /// Establish actor ownership through the real registration tool. Raw DB
+    /// fixture rows remain useful for peers but confer no session authority.
+    async fn register_actor(ctx: &McpContext, project: &ProjectRow, name: &str) -> AgentRow {
+        crate::register_agent(
+            ctx,
+            project.human_key.clone(),
+            "codex-cli".to_string(),
+            "gpt-5".to_string(),
+            Some(name.to_string()),
+            Some("messaging thread-id test".to_string()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .await
+        .expect("register the session's acting identity");
+        queries::get_agent(
+            ctx.cx(),
+            &get_db_pool().expect("actor pool"),
+            project.id.unwrap(),
+            name,
+        )
+        .await
+        .into_result()
+        .expect("registered actor row")
     }
 
     fn seed_handled_archive_inbox(

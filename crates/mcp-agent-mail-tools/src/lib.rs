@@ -4278,18 +4278,34 @@ pub(crate) mod test_support {
 
     impl IsolatedMailbox {
         pub fn project_key(&self, label: &str) -> String {
-            let path = std::path::Path::new(label);
-            assert!(
-                path.components().count() == 1
-                    && matches!(
-                        path.components().next(),
-                        Some(std::path::Component::Normal(_))
-                    )
-            );
-            let path = self.project_root.join(path);
-            std::fs::create_dir_all(&path).expect("materialize authorized project fixture");
-            path.to_str().expect("UTF-8 project fixture").to_string()
+            project_key_in(&self.project_root, label)
         }
+    }
+
+    /// Materialize a project only within the harness's explicit operator root.
+    pub fn project_key(label: &str) -> String {
+        let config = mcp_agent_mail_core::Config::get();
+        project_key_in(
+            config
+                .project_allowed_roots
+                .first()
+                .expect("test harness must explicitly authorize its project root"),
+            label,
+        )
+    }
+
+    fn project_key_in(root: &std::path::Path, label: &str) -> String {
+        let path = std::path::Path::new(label);
+        assert!(
+            path.components().count() == 1
+                && matches!(
+                    path.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+        );
+        let path = root.join(path);
+        std::fs::create_dir_all(&path).expect("materialize authorized project fixture");
+        path.to_str().expect("UTF-8 project fixture").to_string()
     }
 
     #[derive(Debug)]
