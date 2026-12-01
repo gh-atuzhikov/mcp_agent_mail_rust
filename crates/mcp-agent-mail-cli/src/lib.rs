@@ -21372,7 +21372,55 @@ fn handle_file_reservations_mutation_locally(
         let cx = asupersync::Cx::current().ok_or_else(|| {
             CliError::Other("reservation runtime did not install a context".into())
         })?;
-        let ctx = McpContext::new(cx, 1);
+        let ctx = McpContext::with_state(cx, 1, fastmcp::SessionState::new());
+        let (project_key, agent_name) = match action {
+            FileReservationsCommand::Reserve { project, agent, .. }
+            | FileReservationsCommand::Renew { project, agent, .. }
+            | FileReservationsCommand::Release { project, agent, .. } => (project, agent),
+            _ => {
+                return Err(CliError::InvalidArgument(
+                    "reservation reads require the read-only command path".into(),
+                ));
+            }
+        };
+        let pool = mcp_agent_mail_tools::tool_util::get_db_pool_for_request(&ctx)
+            .map_err(mcp_error_to_cli_error)?;
+        let project =
+            mcp_agent_mail_tools::tool_util::resolve_existing_project(&ctx, &pool, project_key)
+                .await
+                .map_err(mcp_error_to_cli_error)?;
+        let (actor, deregistered_at) = outcome_to_result(
+            mcp_agent_mail_db::queries::get_agent_for_operator(
+                ctx.cx(),
+                &pool,
+                project.id.unwrap_or(0),
+                agent_name,
+            )
+            .await,
+        )?;
+        // The offline ownership lock remains held through the tool mutation.
+        // Naming an actor never proves it: bind only a current credential from
+        // the normal private CLI identity resolver, without rotating its token.
+        let token =
+            match resolve_sender_token(&config, &project.human_key, &actor.name, None, None)? {
+                Some(token) => Some(token),
+                None => resolve_sender_token(&config, project_key, &actor.name, None, None)?,
+            };
+        if actor.retired_at.is_some()
+            || deregistered_at.is_some()
+            || !token.as_deref().is_some_and(|provided| {
+                actor.registration_token.as_deref().is_some_and(|stored| {
+                    !stored.is_empty()
+                        && mcp_agent_mail_core::setup::constant_time_str_eq(provided, stored)
+                })
+            })
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "Reservation mutation requires the active agent's current sender token. Use {AGENT_MAIL_SENDER_TOKEN_ENV} or the private credential saved by agents register."
+            )));
+        }
+        ctx.ensure_live().map_err(mcp_error_to_cli_error)?;
+        mcp_agent_mail_tools::session_identity::bind(&ctx, &actor);
         let (tool, result) = match action {
             FileReservationsCommand::Reserve {
                 project,
@@ -80490,16 +80538,61 @@ startup_timeout_sec = 42
         );
     }
 
+    fn seed_owned_reservations_db(db_path: &Path) -> mcp_agent_mail_db::DbConn {
+        let conn = seed_acks_and_reservations_db(db_path);
+        let storage_root = db_path.parent().unwrap().join("archive");
+        let project_root = db_path.parent().unwrap().join("project");
+        std::fs::create_dir_all(&project_root).expect("private reservation project");
+        let project_root = project_root.canonicalize().expect("canonical project");
+        let project_key = project_root.to_str().unwrap();
+        // The shared read-only fixture keeps its historical slug; mutations
+        // require a real canonical directory with explicit operator admission.
+        conn.execute_sync(
+            "UPDATE projects SET human_key = ? WHERE id = 1",
+            &[mcp_agent_mail_db::sqlmodel::Value::Text(
+                project_key.to_string(),
+            )],
+        )
+        .expect("seed actual reservation project path");
+        let config = Config {
+            storage_root,
+            ..Default::default()
+        };
+        for actor in ["BlueLake", "RedFox"] {
+            let token = format!("private-reservation-fixture-{actor}-credential");
+            conn.execute_sync(
+                "UPDATE agents SET registration_token = ? WHERE project_id = 1 AND name = ?",
+                &[
+                    mcp_agent_mail_db::sqlmodel::Value::Text(token.clone()),
+                    mcp_agent_mail_db::sqlmodel::Value::Text(actor.to_string()),
+                ],
+            )
+            .expect("seed matching actor credential");
+            write_sender_identity_token_record(&config, project_key, actor, &token)
+                .expect("retain private actor credential");
+        }
+        conn
+    }
+
     fn run_file_reservations_mutation_in_fixture(
         db_path: &Path,
         action: FileReservationsCommand,
     ) -> CliResult<()> {
         let database_url = format!("sqlite:///{}", db_path.display());
         let storage_root = db_path.parent().unwrap().join("archive");
+        let project_root = db_path.parent().unwrap().join("project");
+        let project_root = project_root
+            .canonicalize()
+            .expect("seeded canonical project");
+        let project_key = project_root.to_str().unwrap();
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(
             &[
                 ("DATABASE_URL", &database_url),
                 ("STORAGE_ROOT", storage_root.to_str().unwrap()),
+                ("PROJECT_ALLOWED_ROOTS", project_key),
+                ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+                ("AGENT_MAIL_SENDER_TOKEN", ""),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
                 ("HTTP_HOST", "127.0.0.1"),
                 ("HTTP_PORT", "0"),
                 ("AGENT_MAIL_URL", "http://127.0.0.1:0/mcp/"),
@@ -80568,13 +80661,84 @@ startup_timeout_sec = 42
     }
 
     #[test]
+    fn integration_file_reservations_require_current_actor_credential_before_mutation() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for state in ["missing", "wrong", "revoked"] {
+            let dir = tempfile::tempdir().unwrap();
+            let db_path = dir.path().join("test.sqlite3");
+            let conn = seed_owned_reservations_db(&db_path);
+            let project = dir.path().join("project").canonicalize().unwrap();
+            let config = Config {
+                storage_root: dir.path().join("archive"),
+                ..Default::default()
+            };
+            match state {
+                "missing" | "wrong" => {
+                    write_sender_identity_token_record(
+                        &config,
+                        project.to_str().unwrap(),
+                        "RedFox",
+                        if state == "missing" {
+                            ""
+                        } else {
+                            "wrong-credential"
+                        },
+                    )
+                    .unwrap();
+                }
+                "revoked" => {
+                    conn.execute_sync(
+                        "UPDATE agents SET registration_token = NULL WHERE id = 2",
+                        &[],
+                    )
+                    .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let result = run_file_reservations_mutation_in_fixture(
+                &db_path,
+                FileReservationsCommand::Reserve {
+                    project: "test-proj".to_string(),
+                    agent: "RedFox".to_string(),
+                    paths: vec!["proof-denied/**".to_string()],
+                    ttl: 3600,
+                    exclusive: true,
+                    shared: false,
+                    reason: "credential refusal witness".to_string(),
+                },
+            );
+            let error = result.expect_err("unproved actor must not reserve");
+            assert!(
+                error.to_string().contains("current sender token"),
+                "{state}: {error}"
+            );
+            let rows = conn
+                .query_sync(
+                    "SELECT COUNT(*) AS n FROM file_reservations WHERE path_pattern = 'proof-denied/**'",
+                    &[],
+                )
+                .unwrap();
+            let count: i64 = rows[0].get_named("n").unwrap();
+            assert_eq!(count, 0, "{state}: unexpected reservation rows: {rows:?}");
+            assert!(
+                !config
+                    .storage_root
+                    .join("projects/test-proj/file_reservations")
+                    .exists()
+            );
+        }
+    }
+
+    #[test]
     fn integration_file_reservations_reserve_creates_entries() {
         let _guard = stdio_capture_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -80626,7 +80790,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         for agent in ["BlueLake", "RedFox"] {
             run_file_reservations_mutation_in_fixture(
                 &db_path,
@@ -80694,7 +80858,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "DELETE FROM projects WHERE id = ?",
             &[sqlmodel_core::Value::BigInt(1)],
@@ -80747,7 +80911,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         // BlueLake already has src/api/*.rs exclusive — RedFox requesting overlapping path.
         let capture = ftui_runtime::StdioCapture::install().unwrap();
@@ -80793,7 +80957,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -80843,7 +81007,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         // Inject damage after migration: v23 intentionally scrubs pre-existing
         // orphan leases during upgrade, which is a different behavior.
         migrate_seeded_test_db(&conn, "orphan reservation holder fixture");
@@ -80900,7 +81064,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -80933,7 +81097,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         // Get original expiry.
         let before = conn
@@ -80983,7 +81147,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "UPDATE file_reservations SET path_pattern = ? WHERE id = 1",
             &[sqlmodel_core::Value::Text("src/**/*.rs".to_string())],
@@ -81033,7 +81197,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -81075,7 +81239,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "UPDATE file_reservations SET path_pattern = ? WHERE id = 1",
             &[sqlmodel_core::Value::Text("src/**/*.rs".to_string())],
@@ -81128,7 +81292,7 @@ startup_timeout_sec = 42
         let release = |ids: Vec<i64>| {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("test.sqlite3");
-            drop(seed_acks_and_reservations_db(&db_path));
+            drop(seed_owned_reservations_db(&db_path));
             let capture = ftui_runtime::StdioCapture::install().unwrap();
             let result = run_file_reservations_mutation_in_fixture(
                 &db_path,
@@ -81178,7 +81342,7 @@ startup_timeout_sec = 42
         let renew = |ids: Vec<i64>| {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().join("test.sqlite3");
-            drop(seed_acks_and_reservations_db(&db_path));
+            drop(seed_owned_reservations_db(&db_path));
             let capture = ftui_runtime::StdioCapture::install().unwrap();
             let result = run_file_reservations_mutation_in_fixture(
                 &db_path,
@@ -81298,7 +81462,7 @@ startup_timeout_sec = 42
         // Renew: the literal value matches nothing, the split parts renew id 1.
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
             &db_path,
@@ -81346,7 +81510,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
         conn.execute_sync(
             "UPDATE file_reservations SET path_pattern = ? WHERE id = 1",
             &[sqlmodel_core::Value::Text("docs/a,b.md".to_string())],
@@ -81378,7 +81542,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let release = run_file_reservations_mutation_in_fixture(
@@ -81441,7 +81605,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        let conn = seed_acks_and_reservations_db(&db_path);
+        let conn = seed_owned_reservations_db(&db_path);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
         let result = run_file_reservations_mutation_in_fixture(
@@ -81727,7 +81891,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let result = run_file_reservations_mutation_in_fixture(
             &db_path,
@@ -81751,7 +81915,7 @@ startup_timeout_sec = 42
             .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("test.sqlite3");
-        drop(seed_acks_and_reservations_db(&db_path));
+        drop(seed_owned_reservations_db(&db_path));
 
         let result = run_file_reservations_mutation_in_fixture(
             &db_path,

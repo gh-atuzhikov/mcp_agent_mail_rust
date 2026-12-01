@@ -62,9 +62,45 @@ impl TestEnv {
         format!("sqlite:///{}", self.db_path.display())
     }
 
+    fn project_key(&self) -> String {
+        let project = self.tmp.path().join("project");
+        std::fs::create_dir_all(&project).expect("private project directory");
+        project
+            .canonicalize()
+            .expect("canonical project")
+            .display()
+            .to_string()
+    }
+
+    fn seed_reservation_actor(&self, conn: &mcp_agent_mail_db::DbConn) {
+        insert_agent(conn, 1, 1, "BlueLake", "claude-code", "opus-4.6");
+        conn.execute_sync(
+            "UPDATE agents SET registration_token = ? WHERE id = 1",
+            &[SqlValue::Text(
+                "private-semantic-reservation-actor-token".to_string(),
+            )],
+        )
+        .expect("seed matching reservation actor token");
+    }
+
+    fn reservation_env(&self) -> Vec<(String, String)> {
+        let mut env = self.base_env();
+        env.push((
+            "AGENT_MAIL_SENDER_TOKEN".to_string(),
+            "private-semantic-reservation-actor-token".to_string(),
+        ));
+        env.push(("MESSAGING_SESSION_IDENTITY".to_string(), "true".to_string()));
+        env
+    }
+
     fn base_env(&self) -> Vec<(String, String)> {
         vec![
             ("DATABASE_URL".to_string(), self.database_url()),
+            ("PROJECT_ALLOWED_ROOTS".to_string(), self.project_key()),
+            (
+                "AM_ALLOW_EPHEMERAL_PROJECT_ROOTS".to_string(),
+                "1".to_string(),
+            ),
             (
                 "STORAGE_ROOT".to_string(),
                 self.storage_root.display().to_string(),
@@ -459,12 +495,12 @@ fn sc_contact_policy_db_parity() {
 fn sc_file_reservations_db_parity() {
     let env = TestEnv::new();
     let conn = init_schema(&env.db_path);
-    insert_project(&conn, 1, "test-proj", "/tmp/test-proj");
-    insert_agent(&conn, 1, 1, "BlueLake", "claude-code", "opus-4.6");
+    insert_project(&conn, 1, "test-proj", &env.project_key());
+    env.seed_reservation_actor(&conn);
     drop(conn);
 
     let out = run_am(
-        &env.base_env(),
+        &env.reservation_env(),
         &[
             "file_reservations",
             "reserve",
@@ -544,8 +580,8 @@ fn sc_file_reservations_db_parity() {
 fn sc_file_reservations_release_db_parity() {
     let env = TestEnv::new();
     let conn = init_schema(&env.db_path);
-    insert_project(&conn, 1, "test-proj", "/tmp/test-proj");
-    insert_agent(&conn, 1, 1, "BlueLake", "claude-code", "opus-4.6");
+    insert_project(&conn, 1, "test-proj", &env.project_key());
+    env.seed_reservation_actor(&conn);
 
     // Pre-seed a reservation.
     let now = mcp_agent_mail_db::timestamps::now_micros();
@@ -570,7 +606,7 @@ fn sc_file_reservations_release_db_parity() {
     drop(conn);
 
     let out = run_am(
-        &env.base_env(),
+        &env.reservation_env(),
         &[
             "file_reservations",
             "release",
@@ -602,8 +638,8 @@ fn sc_file_reservations_release_db_parity() {
 fn sc_file_reservations_release_multi_value_db_parity() {
     let env = TestEnv::new();
     let conn = init_schema(&env.db_path);
-    insert_project(&conn, 1, "test-proj", "/tmp/test-proj");
-    insert_agent(&conn, 1, 1, "BlueLake", "claude-code", "opus-4.6");
+    insert_project(&conn, 1, "test-proj", &env.project_key());
+    env.seed_reservation_actor(&conn);
     let now = mcp_agent_mail_db::timestamps::now_micros();
     for (id, pattern) in [
         (1, "src/**"),
@@ -646,7 +682,7 @@ fn sc_file_reservations_release_multi_value_db_parity() {
     };
 
     let out = run_am(
-        &env.base_env(),
+        &env.reservation_env(),
         &[
             "file_reservations",
             "release",
@@ -669,7 +705,7 @@ fn sc_file_reservations_release_multi_value_db_parity() {
     );
 
     let out = run_am(
-        &env.base_env(),
+        &env.reservation_env(),
         &[
             "file_reservations",
             "release",
