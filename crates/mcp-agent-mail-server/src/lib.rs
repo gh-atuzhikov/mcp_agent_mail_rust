@@ -27816,7 +27816,7 @@ first body
     }
 
     #[test]
-    fn cors_origin_wildcard_uses_star_without_credentials() {
+    fn cors_empty_allowlist_denies_unlisted_origin_without_credentials() {
         let config = mcp_agent_mail_core::Config {
             http_cors_enabled: true,
             http_cors_origins: Vec::new(),
@@ -27829,7 +27829,7 @@ first body
             "/health/liveness",
             &[("Origin", "http://example.com")],
         );
-        assert_eq!(state.cors_origin(&req), Some("*".to_string()));
+        assert_eq!(state.cors_origin(&req), None);
     }
 
     #[test]
@@ -30222,12 +30222,21 @@ first body
         let req = make_request(
             Http1Method::Get,
             "/health/liveness",
-            &[("Origin", "http://example.com")],
+            &[
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
         );
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 200);
         assert!(response_header(&resp, "access-control-allow-origin").is_none());
         assert!(response_header(&resp, "vary").is_none());
+        let hostile = make_request(
+            Http1Method::Get,
+            "/health/liveness",
+            &[("Host", "127.0.0.1:8765"), ("Origin", "http://example.com")],
+        );
+        assert_eq!(block_on(state.handle(hostile)).status, 403);
     }
 
     #[test]
@@ -32546,14 +32555,15 @@ first body
     }
 
     #[test]
-    fn http_delete_api_returns_method_not_allowed() {
+    fn http_delete_api_without_session_returns_not_found() {
         let config = authenticated_routing_config();
         let state = build_state(config);
         let req = authenticated_routing_request(Http1Method::Delete, "/api", &[]);
         let resp = block_on(state.handle(req));
-        assert_eq!(resp.status, 405);
+        assert_eq!(resp.status, 404);
+        assert!(response_header(&resp, "mcp-session-id").is_none());
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("json response");
-        assert_eq!(body["detail"], "Method Not Allowed");
+        assert_eq!(body["detail"], "Not Found");
     }
 
     #[test]
