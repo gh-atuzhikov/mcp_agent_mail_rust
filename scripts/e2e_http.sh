@@ -1261,12 +1261,18 @@ e2e_assert_contains \
 
 e2e_case_banner "HTTP send_message survives and server remains ready"
 PAYLOAD_RUN6_SEND="$(jsonrpc_tools_call_payload "send_message" "$(
-python3 - <<'PY' "${PROJECT_DIR6}" "${STORAGE6}/.identity"
-import json, pathlib, sys
+python3 - <<'PY' "${PROJECT_DIR6}" "${STORAGE6}/.identity" "${DB6}"
+import json, pathlib, sqlite3, sys
 proj=sys.argv[1]
+with sqlite3.connect(pathlib.Path(sys.argv[3]).resolve().as_uri() + "?mode=ro", uri=True) as conn:
+    projects = conn.execute("SELECT slug FROM projects WHERE human_key = ?", (proj,)).fetchall()
+if len(projects) != 1 or not projects[0][0]:
+    raise SystemExit("CLI registration did not retain exactly one intended project")
+project_slug = projects[0][0]
 records = [json.loads(path.read_text()) for path in pathlib.Path(sys.argv[2]).glob("*.json")]
-tokens = [record["sender_token"] for record in records if record.get("agent_name") == "BlueLake"]
-if len(tokens) != 1 or not tokens[0]:
+tokens = [record["sender_token"] for record in records
+          if record.get("agent_name") == "bluelake" and record.get("project_key") == project_slug]
+if len(tokens) != 1 or not isinstance(tokens[0], str) or not tokens[0]:
     raise SystemExit("CLI registration did not retain exactly one BlueLake proof")
 print(json.dumps({
   "project_key": proj,
