@@ -5,6 +5,7 @@
 
 use super::*;
 use mcp_agent_mail_core::Config;
+use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
 use mcp_agent_mail_db::{DbPool, DbPoolConfig};
 use mcp_agent_mail_storage::recovery::message_reconcile::database::{
     ReconcileCursor, reconcile_message_batch,
@@ -17,6 +18,13 @@ use std::process::{Child, Command, Stdio};
 const HTTP_BOUND: Duration = Duration::from_secs(40);
 const WAIT_BOUND: Duration = Duration::from_secs(5);
 const MIN_READ_SAMPLES: u64 = 32;
+
+struct InboxSession {
+    id: String,
+    protocol: String,
+    project: String,
+    _tokens: Vec<String>,
+}
 
 struct NativeServer {
     runtime: Runtime,
@@ -164,24 +172,48 @@ fn message_body(id: i64) -> String {
     format!("gh374-body-{id}:{}", "x".repeat(3 * 1024))
 }
 
-fn seed_mailbox(count: i64) -> (Config, DbPool) {
+fn seed_mailbox(count: i64) -> (Config, DbPool, Vec<(String, String)>) {
     let mut config = prepared_http_test_config();
     config.http_path = "/mcp/".into();
     config.http_rate_limit_enabled = false;
     config.http_jwt_enabled = false;
     config.http_rbac_enabled = true;
+    config.project_allowed_roots = Config::from_env().project_allowed_roots;
+    let project = config
+        .project_allowed_roots
+        .first()
+        .expect("private approved project");
     let pool = mcp_agent_mail_db::get_or_create_pool(&DbPoolConfig::from_env())
         .expect("real live mailbox pool");
     let (_runtime, cx) = owned_test_context(Budget::INFINITE);
     let conn = block_on(pool.acquire(&cx))
         .into_result()
         .expect("seed checkout");
+    conn.execute_sync(
+        "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'gh374-http',?,1)",
+        &[SqlValue::Text(project.to_string_lossy().into_owned())],
+    )
+    .expect("seed approved project");
     conn.execute_raw(
-        "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'gh374-http','/gh374-http',1); \
-         INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+        "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
          (1,1,'BlueLake','test','test',1,1),(2,1,'GreenStone','test','test',1,1), \
          (3,1,'RedFox','test','test',1,1)",
-    ).expect("seed identities");
+    )
+    .expect("seed identities");
+    let mut actor_tokens = Vec::new();
+    for name in ["GreenStone", "RedFox"] {
+        let token = mcp_agent_mail_core::setup::generate_registration_token()
+            .expect("private fixture proof");
+        conn.execute_sync(
+            "UPDATE agents SET registration_token = ? WHERE name = ?",
+            &[
+                SqlValue::Text(token.clone()),
+                SqlValue::Text(name.to_string()),
+            ],
+        )
+        .unwrap();
+        actor_tokens.push((name.to_string(), token));
+    }
     // Repair refuses a threaded row with no surviving bundle unless its archive
     // metadata is recorded, so record the empty metadata of a fresh send.
     for first in (1..=count).step_by(128) {
@@ -217,7 +249,162 @@ fn seed_mailbox(count: i64) -> (Config, DbPool) {
         .into_result()
         .expect("real database generation")
         .expect("file-backed generation");
-    (config, pool)
+    (config, pool, actor_tokens)
+}
+
+fn initialize_inbox_session(
+    server: &NativeServer,
+    bearer: &str,
+    config: &Config,
+    pool: &DbPool,
+    actor_tokens: &[(String, String)],
+) -> InboxSession {
+    use asupersync::http::h1::{HttpClient, Method, RetryPolicy};
+
+    server.runtime.block_on(async {
+        let cx = runtime_request_cx(Budget::INFINITE).unwrap();
+        let client = HttpClient::builder()
+            .no_redirects()
+            .retry_policy(RetryPolicy::None)
+            .cookie_store(false)
+            .max_body_size(1024 * 1024)
+            .build();
+        let endpoint = format!("http://127.0.0.1:{}/mcp/", server.port);
+        let mut headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            (
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            ),
+            ("Authorization".into(), format!("Bearer {bearer}")),
+        ];
+        let initialize = json!({"jsonrpc":"2.0", "id":"gh374-initialize", "method":"initialize",
+            "params":{"protocolVersion":"2025-06-18", "capabilities":{},
+                "clientInfo":{"name":"gh374-owned-reader", "version":"1"}}});
+        let response = client
+            .request_with_timeout(
+                &cx,
+                Method::Post,
+                &endpoint,
+                headers.clone(),
+                initialize.to_string().into_bytes(),
+                HTTP_BOUND,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let initialized: Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(initialized["id"], "gh374-initialize");
+        assert!(initialized.get("error").is_none());
+        let mut ids = response
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("mcp-session-id"));
+        let id = ids.next().expect("real initialized session").1.clone();
+        assert!(ids.next().is_none());
+        assert!(
+            !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_graphic())
+        );
+        let protocol = initialized["result"]["protocolVersion"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!protocol.is_empty() && protocol.bytes().all(|byte| byte.is_ascii_graphic()));
+        headers.push(("Mcp-Session-Id".into(), id.clone()));
+        headers.push(("MCP-Protocol-Version".into(), protocol.clone()));
+        let notification = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_vec();
+        let response = client
+            .request_with_timeout(
+                &cx,
+                Method::Post,
+                &endpoint,
+                headers.clone(),
+                notification,
+                HTTP_BOUND,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 202);
+        assert!(response.body.is_empty());
+        let mut tokens = Vec::new();
+        for (name, token) in actor_tokens {
+            // R1 corpus seeding retained each existing actor's current token.
+            // Only the actual authenticated registration establishes ownership.
+            let register = json!({"jsonrpc":"2.0", "id":name, "method":"tools/call",
+                "params":{"name":"register_agent", "arguments":{
+                    "project_key":"gh374-http", "name":name, "program":"test", "model":"test",
+                    "registration_token":token, "return_registration_token":true}}});
+            let response = client
+                .request_with_timeout(
+                    &cx,
+                    Method::Post,
+                    &endpoint,
+                    headers.clone(),
+                    register.to_string().into_bytes(),
+                    HTTP_BOUND,
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            let response: Value = serde_json::from_slice(&response.body).unwrap();
+            assert!(
+                response.get("error").is_none(),
+                "owned reader registration must succeed"
+            );
+            assert!(
+                response["result"]["isError"] != true,
+                "owned reader registration must succeed"
+            );
+            let actor: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(actor["name"], name.as_str());
+            tokens.push(
+                actor["registration_token"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let conn = pool.acquire(&cx).await.into_result().unwrap();
+        assert_eq!(
+            conn.query_sync(
+                "SELECT COUNT(*) AS n FROM agents WHERE inception_ts != 1",
+                &[]
+            )
+            .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            0
+        );
+        for ((name, _), token) in actor_tokens.iter().zip(&tokens) {
+            let rows = conn
+                .query_sync(
+                    "SELECT registration_token FROM agents WHERE project_id = 1 AND name = ?",
+                    &[SqlValue::Text(name.clone())],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(mcp_agent_mail_core::setup::constant_time_str_eq(
+                &rows[0].get_named::<String>("registration_token").unwrap(),
+                token,
+            ));
+        }
+        // Restore the read-only fixture's activity baseline after setup, before
+        // any timers or held leases. Incarnations and current proofs stay live.
+        conn.execute_raw("UPDATE agents SET last_active_ts = 1")
+            .unwrap();
+        assert_eq!(config.project_allowed_roots.len(), 1);
+        InboxSession {
+            id,
+            protocol,
+            project: config.project_allowed_roots[0]
+                .to_string_lossy()
+                .into_owned(),
+            _tokens: tokens,
+        }
+    })
 }
 
 fn assert_receipts_unchanged(pool: &DbPool, count: i64) {
@@ -257,7 +444,13 @@ fn assert_receipts_unchanged(pool: &DbPool, count: i64) {
     assert_eq!(rows[0].get_named::<i64>("activity").unwrap(), 0);
 }
 
-fn read_inbox(port: u16, bearer: &str, agent: &str, bodies: bool) -> (Value, Instant, Instant) {
+fn read_inbox(
+    port: u16,
+    bearer: &str,
+    session: &InboxSession,
+    agent: &str,
+    bodies: bool,
+) -> (Value, Instant, Instant) {
     let started = Instant::now();
     let deadline = started + HTTP_BOUND;
     let body = serde_json::to_vec(&json!({
@@ -273,7 +466,10 @@ fn read_inbox(port: u16, bearer: &str, agent: &str, bodies: bool) -> (Value, Ins
         stream,
         "POST /mcp/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
          Accept: application/json\r\nAuthorization: Bearer {bearer}\r\n\
+         Mcp-Session-Id: {}\r\nMCP-Protocol-Version: {}\r\n\
          Connection: close\r\nContent-Length: {}\r\n\r\n",
+        session.id,
+        session.protocol,
         body.len(),
     )
     .unwrap();
@@ -318,7 +514,7 @@ fn read_inbox(port: u16, bearer: &str, agent: &str, bodies: bool) -> (Value, Ins
     (response, started, Instant::now())
 }
 
-fn assert_inbox(response: &Value, agent: &str, bodies: bool, count: i64) {
+fn assert_inbox(response: &Value, session: &InboxSession, agent: &str, bodies: bool, count: i64) {
     assert!(response.get("error").is_none(), "{response:#}");
     let contents = response["result"]["contents"]
         .as_array()
@@ -326,7 +522,7 @@ fn assert_inbox(response: &Value, agent: &str, bodies: bool, count: i64) {
     assert_eq!(contents.len(), 1);
     let inbox: Value = serde_json::from_str(contents[0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(inbox["agent"], agent);
-    assert_eq!(inbox["project"], "/gh374-http");
+    assert_eq!(inbox["project"], session.project);
     assert_eq!(inbox["count"], 5);
     let messages = inbox["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 5);
@@ -492,14 +688,37 @@ fn gh374_http_inbox_stays_responsive_during_reconciliation() {
     ) {
         return;
     }
+    let project = std::env::current_dir().unwrap().join("project-gh374");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-        &[("DATABASE_POOL_SIZE", "2"), ("DATABASE_MAX_OVERFLOW", "0")],
+        &[
+            ("DATABASE_POOL_SIZE", "2"),
+            ("DATABASE_MAX_OVERFLOW", "0"),
+            ("PROJECT_ALLOWED_ROOTS", &project),
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
+        ],
         || {
             let large = std::env::var("AM_TEST_GH374_LARGE_MAILBOX").as_deref() == Ok("1");
             let count = if large { 25_100 } else { 600 };
-            let (config, pool) = seed_mailbox(count);
+            let (config, pool, actor_tokens) = seed_mailbox(count);
             let bearer = config.http_bearer_token.clone().expect("fixture bearer");
             mcp_agent_mail_storage::ensure_archive(&config, "gh374-http").unwrap();
+            let mut server = NativeServer::start(config.clone());
+            let session = initialize_inbox_session(&server, &bearer, &config, &pool, &actor_tokens);
+            assert!(matches!(
+                mcp_agent_mail_storage::wbq_flush_status(),
+                mcp_agent_mail_storage::WbqFlushOutcome::Drained
+                    | mcp_agent_mail_storage::WbqFlushOutcome::NoQueue
+            ));
+            assert_eq!(
+                mcp_agent_mail_storage::flush_async_commits_with_timeout(Duration::from_secs(30)),
+                mcp_agent_mail_storage::AsyncCommitFlushStatus::Drained
+            );
             let repo = git2::Repository::open(&config.storage_root).unwrap();
             let head_before = repo.head().unwrap().target();
             let blob = repo.blob(b"ordinary operator staging\n").unwrap();
@@ -508,7 +727,6 @@ fn gh374_http_inbox_stays_responsive_during_reconciliation() {
             repo.index().unwrap().write().unwrap();
             let mut git = GitWriter::start(&config.storage_root);
             let held_index = std::fs::read(repo.path().join("index")).unwrap();
-            let mut server = NativeServer::start(config.clone());
             let stop = AtomicBool::new(false);
             let reads = AtomicU64::new(0);
             let (_runtime, cx) = owned_test_context(Budget::INFINITE);
@@ -528,8 +746,8 @@ fn gh374_http_inbox_stays_responsive_during_reconciliation() {
                         let agent = if n % 2 == 0 { "GreenStone" } else { "RedFox" };
                         let bodies = n % 4 < 2;
                         let (response, start, end) =
-                            read_inbox(server.port, &bearer, agent, bodies);
-                        assert_inbox(&response, agent, bodies, count);
+                            read_inbox(server.port, &bearer, &session, agent, bodies);
+                        assert_inbox(&response, &session, agent, bodies, count);
                         assert!(
                             end - start < Duration::from_secs(30),
                             "large inbox exceeded dispatch deadline"
@@ -692,18 +910,28 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
     ) {
         return;
     }
+    let project = std::env::current_dir().unwrap().join("project-gh374");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     mcp_agent_mail_core::config::with_process_env_overrides_for_test(
         &[
             ("DATABASE_POOL_SIZE", "1"),
             ("DATABASE_MAX_OVERFLOW", "0"),
             ("DATABASE_POOL_TIMEOUT", "60"),
+            ("PROJECT_ALLOWED_ROOTS", &project),
+            ("AM_ALLOW_EPHEMERAL_PROJECT_ROOTS", "1"),
         ],
         || {
-            let (config, pool) = seed_mailbox(8);
+            let (config, pool, actor_tokens) = seed_mailbox(8);
             let bearer = config.http_bearer_token.clone().expect("fixture bearer");
-            let mut server = NativeServer::start(config);
-            let (warm, _, _) = read_inbox(server.port, &bearer, "GreenStone", true);
-            assert_inbox(&warm, "GreenStone", true, 8);
+            let mut server = NativeServer::start(config.clone());
+            let session = initialize_inbox_session(&server, &bearer, &config, &pool, &actor_tokens);
+            let (warm, _, _) = read_inbox(server.port, &bearer, &session, "GreenStone", true);
+            assert_inbox(&warm, &session, "GreenStone", true, 8);
             let read_config = DbPoolConfig {
                 run_migrations: false,
                 warmup_connections: 0,
@@ -722,7 +950,8 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
                 .into_result()
                 .expect("hold only read connection");
             let (response, start, end) = std::thread::scope(|scope| {
-                let request = scope.spawn(|| read_inbox(server.port, &bearer, "GreenStone", true));
+                let request =
+                    scope.spawn(|| read_inbox(server.port, &bearer, &session, "GreenStone", true));
                 let deadline = Instant::now() + WAIT_BOUND;
                 loop {
                     if read_pool.pool_stats().pending_requests > 0
@@ -792,8 +1021,8 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
             let mut followup_ms = Vec::new();
             for bodies in [false, true] {
                 let (response, read_start, read_end) =
-                    read_inbox(server.port, &bearer, "GreenStone", bodies);
-                assert_inbox(&response, "GreenStone", bodies, 8);
+                    read_inbox(server.port, &bearer, &session, "GreenStone", bodies);
+                assert_inbox(&response, &session, "GreenStone", bodies, 8);
                 assert!(
                     read_end - read_start < Duration::from_secs(30),
                     "post-timeout inbox read exceeded dispatch deadline"
