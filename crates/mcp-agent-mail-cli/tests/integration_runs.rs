@@ -26,7 +26,7 @@ fn repo_root() -> PathBuf {
 }
 
 fn artifacts_dir() -> PathBuf {
-    repo_root().join("tests/artifacts/cli/integration")
+    repo_root().join(".slop/security/cli-integration")
 }
 
 fn write_artifact(case: &str, args: &[&str], out: &Output) {
@@ -92,6 +92,10 @@ impl TestEnv {
     fn base_env(&self) -> Vec<(String, String)> {
         vec![
             ("DATABASE_URL".to_string(), self.database_url()),
+            (
+                "PROJECT_ALLOWED_ROOTS".to_string(),
+                self.tmp.path().display().to_string(),
+            ),
             (
                 "STORAGE_ROOT".to_string(),
                 self.storage_root.display().to_string(),
