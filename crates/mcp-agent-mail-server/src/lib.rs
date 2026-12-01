@@ -29822,9 +29822,9 @@ first body
 
     #[test]
     fn mail_ws_state_upgrade_request_returns_not_supported_detail() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/ws-state",
             &[("Connection", "Upgrade"), ("Upgrade", "websocket")],
@@ -29841,9 +29841,9 @@ first body
 
     #[test]
     fn mail_ws_input_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/mail/ws-input", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/mail/ws-input", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("deferred json");
@@ -29852,9 +29852,9 @@ first body
 
     #[test]
     fn web_dashboard_route_returns_501_deferred_html() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/web-dashboard", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/web-dashboard", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
         assert_eq!(
@@ -29868,9 +29868,9 @@ first body
 
     #[test]
     fn web_dashboard_state_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let req = make_request(Http1Method::Get, "/web-dashboard/state", &[]);
+        let req = authenticated_routing_request(Http1Method::Get, "/web-dashboard/state", &[]);
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).expect("deferred json");
@@ -29880,9 +29880,9 @@ first body
 
     #[test]
     fn web_dashboard_input_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = authenticated_routing_config();
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/web-dashboard/input", &[]);
+        let mut req = authenticated_routing_request(Http1Method::Post, "/web-dashboard/input", &[]);
         req.body = br#"{"type":"Input","data":{"kind":"Key","key":"j","modifiers":0}}"#.to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
@@ -29892,9 +29892,24 @@ first body
 
     #[test]
     fn mail_ws_input_post_returns_501_deferred() {
-        let config = mcp_agent_mail_core::Config::default();
+        let config = mcp_agent_mail_core::Config {
+            http_operator_bearer_token: Some("deferred-browser-private-operator-credential".into()),
+            ..authenticated_routing_config()
+        };
         let state = build_state(config);
-        let mut req = make_request(Http1Method::Post, "/mail/ws-input", &[]);
+        let mut req = make_request(
+            Http1Method::Post,
+            "/mail/ws-input",
+            &[
+                (
+                    "Authorization",
+                    "Bearer deferred-browser-private-operator-credential",
+                ),
+                ("Content-Type", "application/json"),
+                ("Host", "127.0.0.1:8765"),
+                ("Origin", "http://127.0.0.1:8765"),
+            ],
+        );
         req.body = br#"{"events": [{"type":"Ping"}]}"#.to_vec();
         let resp = block_on(state.handle(req));
         assert_eq!(resp.status, 501);
@@ -29911,10 +29926,10 @@ first body
         ));
         let config = mcp_agent_mail_core::Config {
             storage_root,
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
             "/mail/archive/browser/demo/file?path=messages/missing.md",
             &[],
@@ -29938,12 +29953,12 @@ first body
         ));
         let config = mcp_agent_mail_core::Config {
             storage_root,
-            ..Default::default()
+            ..authenticated_routing_config()
         };
         let state = build_state(config);
-        let req = make_request(
+        let req = authenticated_routing_request(
             Http1Method::Get,
-            "/mail/archive/time-travel/snapshot?project=demo&agent=bad_name&timestamp=2026-02-11T12:30",
+            "/mail/archive/time-travel/snapshot?project=demo&agent=..&timestamp=2026-02-11T12:30",
             &[],
         );
         let resp = block_on(state.handle(req));
