@@ -216,7 +216,7 @@ struct BrowserSession {
 /// Browser credentials are independent from MCP sessions and never authorize
 /// MCP calls. Only hashes of random cookie values are retained in memory.
 #[derive(Default)]
-pub(super) struct BrowserSessionRegistry {
+pub struct BrowserSessionRegistry {
     sessions: asupersync::sync::Mutex<HashMap<[u8; 32], BrowserSession>>,
 }
 

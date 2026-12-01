@@ -7,11 +7,13 @@ on:
     branches: [main]
     paths:
       - install.sh
+      - install-local.sh
       - tests/installer/test_install_exit_status.sh
       - .github/workflows/installer-exit.yml
   pull_request:
     paths:
       - install.sh
+      - install-local.sh
       - tests/installer/test_install_exit_status.sh
       - .github/workflows/installer-exit.yml
   workflow_dispatch:
@@ -51,6 +53,7 @@ jobs:
           name: installer-exit-${{ runner.os }}
           path: |
             install.sh
+            install-local.sh
             tests/installer/test_install_exit_status.sh
             .slop/installer-exit-evidence.tar.gz
           include-hidden-files: true

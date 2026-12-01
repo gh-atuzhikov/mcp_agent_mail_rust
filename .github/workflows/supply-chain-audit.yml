@@ -220,6 +220,24 @@ jobs:
           cargo build --locked -p mcp-agent-mail -p mcp-agent-mail-cli --bins
           echo "${PWD}/target/debug" >> "$GITHUB_PATH"
 
+      - name: Enforce installer admission and lock boundaries
+        id: installer_boundaries
+        shell: /bin/bash --noprofile --norc -e {0}
+        run: /bin/bash tests/installer/test_install_exit_status.sh --unit
+
+      - name: Package installer boundary evidence without following symlinks
+        if: always() && (steps.installer_boundaries.outcome == 'success' || steps.installer_boundaries.outcome == 'failure')
+        run: COPYFILE_DISABLE=1 tar -czf .slop/security/installer-evidence.tar.gz -C .slop installer-exit
+
+      - name: Preserve required installer boundary evidence
+        if: always() && (steps.installer_boundaries.outcome == 'success' || steps.installer_boundaries.outcome == 'failure')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: security-installer-${{ matrix.os }}
+          include-hidden-files: true
+          path: .slop/security/installer-evidence.tar.gz
+          if-no-files-found: error
+
       - name: Require real workspace test tools
         run: |
           set -euo pipefail
