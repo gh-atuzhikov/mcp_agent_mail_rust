@@ -27,27 +27,27 @@ authors = ["Jeff Emanuel"]
 
 [workspace.dependencies]
 # Required internal dependencies (local projects)
-fastmcp = { version = "0.13.0", package = "fastmcp-rust" }
-fastmcp-core = "0.13.0"
-fastmcp-server = "0.13.0"
-fastmcp-transport = "0.13.0"
-fastmcp-protocol = "0.13.0"
+fastmcp = { version = "=0.14.0", package = "fastmcp-rust" }
+fastmcp-core = "=0.14.0"
+fastmcp-server = "=0.14.0"
+fastmcp-transport = "=0.14.0"
+fastmcp-protocol = "=0.14.0"
 
-# br-5lgwn: the mailbox engine, SQLModel and FastMCP share Asupersync 0.5.
-asupersync = { version = "=0.5.0", features = ["tls-webpki-roots"] }
+# The security dependency family shares one Asupersync 0.6.2 Cx identity.
+asupersync = { version = "=0.6.2", features = ["tls-webpki-roots"] }
 # GH#372: 0.4.13 fixes descending-key index page amplification in persisted
 # tool metrics. Existing bloated mailboxes need an explicit offline VACUUM.
-fsqlite = "=0.4.13"
-fsqlite-types = "=0.4.13"
+fsqlite = "=0.5.1"
+fsqlite-types = "=0.5.1"
 
-sqlmodel = "=0.5.1"
-sqlmodel-core = "=0.5.1"
-sqlmodel-query = "=0.5.1"
-sqlmodel-schema = "=0.5.1"
-sqlmodel-session = "=0.5.1"
-sqlmodel-pool = "=0.5.1"
-sqlmodel-frankensqlite = "=0.5.1"
-sqlmodel-sqlite = "=0.5.1"
+sqlmodel = "=0.6.0"
+sqlmodel-core = "=0.6.0"
+sqlmodel-query = "=0.6.0"
+sqlmodel-schema = "=0.6.0"
+sqlmodel-session = "=0.6.0"
+sqlmodel-pool = "=0.6.0"
+sqlmodel-frankensqlite = "=0.6.0"
+sqlmodel-sqlite = "=0.6.0"
 
 ftui = { version = "0.7.0", default-features = false, features = ["runtime", "extras"] }
 ftui-runtime = { version = "0.7.0" }
@@ -130,8 +130,8 @@ walkdir = "2"
 tantivy = { git = "https://github.com/quickwit-oss/tantivy", rev = "1f32c1a8af0eb9d68bd3f5576caf20941364b657" }
 indexmap = "2"
 nix = "0.32.0"
-rustix = { version = "1.1.5", features = ["fs"] }
-url = "2.5.8"
+rustix = { version = "=1.1.6", features = ["fs"] }
+url = "=2.5.9"
 signal-hook = "0.4.4"
 winsafe = { version = "=0.0.29", features = ["kernel"] }
 # Windows stdout readiness without reader threads or optional async adapters.
@@ -143,17 +143,17 @@ socketpair = { version = "=0.19.8", default-features = false }
 # those currently include FastEmbed, which pulls hf-hub/reqwest/hyper/tokio.
 # Downstream crates opt into the exact no-Tokio subfeatures they need.
 #
-# Pin Cargo's source itself: a sibling clone can drift even when its directory
-# is named after a release (GH325). Keep this revision aligned with dist.yml's
-# FRANKENSEARCH_COMMIT and the container/source-installer provenance record.
+# Pin published sources and retain their checksums in Cargo.lock. The 0.8.0
+# package was published from dist.yml's FRANKENSEARCH_COMMIT; no sibling
+# checkout or moving Git branch participates in the dependency graph.
 # The reranker consumes the caller's Cx, so its runtime must move together
-# with SQLModel and FastMCP to Asupersync 0.5.
-# This revision also shares FastMCP's exact rustix 1.1.5 requirement.
-frankensearch = { version = "0.6.1", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "616c9a7a6bdada97d81f760808996911ba3be294", default-features = false, features = ["lexical-tantivy"] }
-frankensearch-core = { version = "0.3.1", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "616c9a7a6bdada97d81f760808996911ba3be294" }
-frankensearch-embed = { version = "0.3.1", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "616c9a7a6bdada97d81f760808996911ba3be294", default-features = false }
-frankensearch-index = { version = "0.3.1", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "616c9a7a6bdada97d81f760808996911ba3be294" }
-frankensearch-fusion = { version = "0.3.1", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "616c9a7a6bdada97d81f760808996911ba3be294" }
+# with SQLModel and FastMCP to Asupersync 0.6.2.
+# This revision also shares FastMCP's fixed rustix 1.1.6 requirement.
+frankensearch = { version = "=0.8.0", default-features = false, features = ["lexical-tantivy"] }
+frankensearch-core = "=0.5.0"
+frankensearch-embed = { version = "=0.5.0", default-features = false }
+frankensearch-index = "=0.5.0"
+frankensearch-fusion = "=0.5.0"
 
 # Two-tier search dependencies (legacy, being replaced by frankensearch)
 half = "2"
@@ -204,30 +204,28 @@ strip = "symbols"        # Remove debug symbols from production binary
 inherits = "release"     # Benchmarks use same optimizations as release
 
 [patch.crates-io]
-# br-wyfa9: return HTTP errors before closing malformed request heads. Keep
-# all consumers on one Asupersync 0.5 identity; the registry 0.5.0 predates
-# this upstream repair, while 0.6 changes the shared Cx type graph.
-# Include the upstream resume-factory Send repair required by our toolchain.
-asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2946438a5d2bd164c9aee73a5ea079afe0c13907" }
-# br-kp1in.52: bind VACUUM's headers to its schema/row hydration transaction.
-# GH#387 / FrankenSQLite#537: recover bounded zero-filled WAL certificate tails.
-# Validate enclosing records before rejecting false EOF boundaries in those tails.
-# This core-only backport preserves the existing 0.4.14 package and dependencies;
-# the other 19 engine packages stay on their locked registry versions.
-fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f" }
-# br-kp1in.87 / br-oiok2: retain cancellation-safe waiter accounting and
-# acquisition/retirement deadlines. Pin core, pool and the FrankenSQLite
-# driver together for one Connection trait and consuming synchronous driver
-# retirement, avoiding a temporary runtime for each SQLite close.
-sqlmodel-pool = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
-sqlmodel-core = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
-sqlmodel-frankensqlite = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
+# The published 0.14.0 family pins url 2.5.8 (RUSTSEC-2026-0592).
+# This official fix keeps Asupersync 0.6.2 and rustix 1.1.6; pin the complete
+# family so its path dependencies never split shared protocol/context types.
+fastmcp-rust = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+fastmcp-core = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+fastmcp-server = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+fastmcp-transport = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+fastmcp-protocol = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+fastmcp-client = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+fastmcp-derive = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+fastmcp-console = { git = "https://github.com/Dicklesworthstone/fastmcp_rust", rev = "7f6c8302bd90cdc4f7610726c6ae49017d5b02f0" }
+
+# The published security family includes the previously Git-patched repairs:
+# Asupersync 0.6.2 (a5d23e8d) descends from the HTTP-head/Send repair;
+# SQLModel 0.6.0 (0afa5707) descends from the cancellation/retirement repair;
+# FrankenSQLite 0.5.1 (545c4ebf) descends from the archive-header/WAL repair.
+# Cargo.lock binds their registry archives to immutable checksums.
 # Beads directory discovery and queries use the installed br CLI. Do not embed
 # a separate storage engine for filesystem discovery: its old Git source
 # carried a submodule that prevented strict clean-source releases (br-kp1in.45).
-# The mailbox runtime uses pinned Asupersync 0.5.0, SQLModel 0.5.1
-# (core/pool/FrankenSQLite driver pinned above for lifecycle cleanup),
-# registry FrankenSQLite 0.4.13 and registry FastMCP 0.13.0.
+# The mailbox runtime uses pinned Asupersync 0.6.2, SQLModel 0.6.0
+# registry FrankenSQLite 0.5.1 and registry FastMCP 0.14.0.
 # 0.4.9 carries the AM SQL-compatibility, NOCASE, INSERT SELECT UPSERT and
 # Linux descriptor repairs the former db458bfb patch backported to 0.4.4, plus
 # the short-record decoder fix for rows made short by ADD COLUMN (br-2hpuk).
