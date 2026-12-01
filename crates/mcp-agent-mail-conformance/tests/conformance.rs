@@ -15,7 +15,7 @@ use fastmcp::{Budget, CallToolParams, Cx, ListToolsParams, McpContext, ReadResou
 use fastmcp_core::SessionState;
 use mcp_agent_mail_conformance::{Case, ExpectedError, Fixtures, Normalize};
 use proptest::prelude::*;
-use proptest::test_runner::{Config as ProptestConfig, TestCaseError, TestRunner};
+use proptest::test_runner::{Config as ProptestConfig, TestRunner};
 use serde::Deserialize;
 use serde_json::Value;
 use std::cell::Cell;
@@ -807,7 +807,9 @@ fn handwritten_tool_failure_cases() -> Vec<HandwrittenToolFailureCase> {
             tool_name: "health_check",
             case_name: "malformed_non_object_arguments",
             input: serde_json::json!([]),
-            expected_err: expected_error_containing("expected type object"),
+            expected_err: expected_error_containing(
+                "Input validation failed: root: array does not match the expected type",
+            ),
         },
         HandwrittenToolFailureCase {
             tool_name: "register_agent",
@@ -934,13 +936,17 @@ fn handwritten_tool_failure_cases() -> Vec<HandwrittenToolFailureCase> {
             tool_name: "install_precommit_guard",
             case_name: "malformed_non_object_arguments",
             input: serde_json::json!([]),
-            expected_err: expected_error_containing("expected type object"),
+            expected_err: expected_error_containing(
+                "Input validation failed: root: array does not match the expected type",
+            ),
         },
         HandwrittenToolFailureCase {
             tool_name: "uninstall_precommit_guard",
             case_name: "malformed_non_object_arguments",
             input: serde_json::json!([]),
-            expected_err: expected_error_containing("expected type object"),
+            expected_err: expected_error_containing(
+                "Input validation failed: root: array does not match the expected type",
+            ),
         },
         HandwrittenToolFailureCase {
             tool_name: "list_agents",
@@ -952,7 +958,9 @@ fn handwritten_tool_failure_cases() -> Vec<HandwrittenToolFailureCase> {
             tool_name: "cleanup_pane_identities",
             case_name: "malformed_non_object_arguments",
             input: serde_json::json!([]),
-            expected_err: expected_error_containing("expected type object"),
+            expected_err: expected_error_containing(
+                "Input validation failed: root: array does not match the expected type",
+            ),
         },
         HandwrittenToolFailureCase {
             tool_name: "macro_start_session",
@@ -1102,12 +1110,48 @@ fn generated_malformed_argument_strategy() -> impl Strategy<Value = Value> {
     ]
 }
 
-fn looks_like_argument_deserialization_error(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("invalid type")
-        || lower.contains("tool arguments must be a json object")
-        || (lower.contains("expected") && lower.contains("object"))
-        || (lower.contains("expected") && lower.contains("struct"))
+fn require_root_type_rejection(
+    router: &fastmcp::Router,
+    cx: &Cx,
+    session: &SessionState,
+    req_id: u64,
+    tool_name: &str,
+    input: &Value,
+) -> Result<(), String> {
+    let kind = match input {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.is_i64() || number.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => return Err("root type rejection requires non-object input".into()),
+    };
+    let result = fastmcp_core::block_on(router.handle_tools_call(
+        &McpContext::with_state(cx.clone(), req_id, session.clone()),
+        CallToolParams {
+            name: tool_name.to_string(),
+            arguments: Some(input.clone()),
+            meta: None,
+        },
+        session.clone(),
+        None,
+        None,
+    ));
+    let error = match result {
+        Err(error) => error,
+        Ok(value) => return Err(format!("accepted invalid root: {value:?}")),
+    };
+    let expected =
+        format!("Input validation failed: root: {kind} does not match the expected type");
+    if error.code != fastmcp::prelude::McpError::invalid_params("").code
+        || error.message != expected
+    {
+        return Err(format!(
+            "expected InvalidParams/{expected:?}, got {error:?}"
+        ));
+    }
+    Ok(())
 }
 
 fn extract_tool_names_from_directory(value: &Value) -> Vec<String> {
@@ -2622,6 +2666,9 @@ fn run_rust_native_fixtures_against_rust_server_router() {
                 .unwrap_or_else(|e| panic!("create {}: {e}", home_dir.display()));
             std::fs::create_dir_all(&tmux_bin_dir)
                 .unwrap_or_else(|e| panic!("create {}: {e}", tmux_bin_dir.display()));
+            let case_root = case_root
+                .canonicalize()
+                .expect("canonical native fixture root");
             write_fake_tmux_script(
                 &tmux_bin_dir.join("tmux"),
                 &case.setup.tmux_list_panes_lines,
@@ -4135,6 +4182,19 @@ fn handwritten_tool_failure_cases_match_rust_router() {
     let mut req_id: u64 = 1;
 
     for case in handwritten_tool_failure_cases() {
+        if !case.input.is_object() {
+            require_root_type_rejection(
+                &env.router,
+                &cx,
+                &env.session,
+                req_id,
+                case.tool_name,
+                &case.input,
+            )
+            .unwrap_or_else(|error| panic!("{}: {error}", case.case_name));
+            req_id += 1;
+            continue;
+        }
         match execute_tool(
             &env.router,
             &cx,
@@ -4319,7 +4379,6 @@ fn generated_non_object_arguments_are_rejected_for_every_tool() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let env = setup_fixture_env();
     let cx = Cx::for_testing();
-    let budget = Budget::INFINITE;
     let req_id = Cell::new(1_u64);
     let tool_names: Vec<&'static str> = mcp_agent_mail_tools::TOOL_CLUSTER_MAP
         .iter()
@@ -4333,32 +4392,22 @@ fn generated_non_object_arguments_are_rejected_for_every_tool() {
     runner
         .run(&generated_malformed_argument_strategy(), |input| {
             for tool_name in &tool_names {
-                let mut next_req_id = req_id.get();
-                let result = execute_tool(
+                let next_req_id = req_id.get();
+                let result = require_root_type_rejection(
                     &env.router,
                     &cx,
                     &env.session,
-                    &budget,
-                    &mut next_req_id,
+                    next_req_id,
                     tool_name,
-                    Some(input.clone()),
+                    &input,
                 );
-                req_id.set(next_req_id);
-
-                let err_text = match result {
-                    Ok(Ok(value)) => {
-                        return Err(TestCaseError::fail(format!(
-                            "tool {tool_name} accepted malformed non-object arguments {input}: {value}"
-                        )));
-                    }
-                    Ok(Err(err_text)) | Err(err_text) => err_text,
-                };
+                req_id.set(next_req_id + 1);
                 prop_assert!(
-                    looks_like_argument_deserialization_error(&err_text),
-                    "tool {} returned non-parser error for malformed non-object arguments {}: {}",
+                    result.is_ok(),
+                    "tool {} violated the root validation contract for {}: {:?}",
                     tool_name,
                     input,
-                    err_text
+                    result
                 );
             }
             Ok(())
