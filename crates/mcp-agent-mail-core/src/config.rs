@@ -457,6 +457,10 @@ pub struct Config {
     pub http_port: u16,
     pub http_path: String,
     pub http_bearer_token: Option<String>,
+    /// Separate operator credential; never inherited from project `.env` or
+    /// copied into agent client configuration. Absence disables bearer-based
+    /// operator access. The server validates configured values before use.
+    pub http_operator_bearer_token: Option<String>,
     pub http_allow_localhost_unauthenticated: bool,
     pub http_request_log_enabled: bool,
 
@@ -1719,6 +1723,7 @@ impl Default for Config {
             http_port: 8765,
             http_path: "/mcp/".to_string(),
             http_bearer_token: None,
+            http_operator_bearer_token: None,
             http_allow_localhost_unauthenticated: false,
             http_request_log_enabled: false,
 
@@ -2096,6 +2101,13 @@ impl std::fmt::Debug for Config {
                 &self.http_bearer_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
+                "http_operator_bearer_token",
+                &self
+                    .http_operator_bearer_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field(
                 "http_jwt_secret",
                 &self.http_jwt_secret.as_ref().map(|_| "[REDACTED]"),
             )
@@ -2426,6 +2438,7 @@ impl Config {
             }
             Err(error) => config.user_env_authority_error = Some(error.to_string()),
         }
+        config.http_operator_bearer_token = infra_env_value("HTTP_OPERATOR_BEARER_TOKEN");
         config.http_allow_localhost_unauthenticated = env_bool(
             "HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED",
             config.http_allow_localhost_unauthenticated,
@@ -4911,6 +4924,7 @@ mod tests {
     fn test_default_config() {
         let config = Config::default();
         assert_eq!(config.http_port, 8765);
+        assert!(config.http_operator_bearer_token.is_none());
         assert!(config.database_pool_size.is_none());
         assert!(config.database_max_overflow.is_none());
         assert!(config.database_pool_timeout.is_none());
@@ -6661,6 +6675,7 @@ fn after() { var("KEEP_AFTER"); }
     fn bootstrap_summary_masks_bearer_token() {
         let config = Config {
             http_bearer_token: Some("my-super-secret-token".to_string()),
+            http_operator_bearer_token: Some("private-operator-token-never-exported".to_string()),
             ..Config::default()
         };
         let summary = config.bootstrap_summary();
@@ -6668,6 +6683,10 @@ fn after() { var("KEEP_AFTER"); }
         assert!(auth_line.value.contains("****"));
         assert!(!auth_line.value.contains("my-super-secret-token"));
         assert!(auth_line.value.contains("oken")); // last 4 chars
+        let diagnostics = format!("{config:?} {summary:?}");
+        assert!(!diagnostics.contains("my-super-secret-token"));
+        assert!(!diagnostics.contains("private-operator-token-never-exported"));
+        assert!(diagnostics.contains("http_operator_bearer_token: Some(\"[REDACTED]\")"));
     }
 
     #[test]
@@ -6770,6 +6789,12 @@ fn after() { var("KEEP_AFTER"); }
             assert_eq!(dotenv_value("HTTP_JWT_ENABLED").as_deref(), Some("true"));
             assert!(env_value("HTTP_JWT_ENABLED").is_none());
             assert!(env_value("HTTP_JWT_SECRET").is_none());
+            assert_eq!(
+                dotenv_value("HTTP_OPERATOR_BEARER_TOKEN").as_deref(),
+                Some("project-controlled-operator-token")
+            );
+            assert!(infra_env_value("HTTP_OPERATOR_BEARER_TOKEN").is_none());
+            assert!(Config::from_env().http_operator_bearer_token.is_none());
             assert!(env_value("HTTP_CORS_ORIGINS").is_none());
             assert!(env_value("APP_ENVIRONMENT").is_none());
             assert!(infra_env_value("PROJECT_ALLOWED_ROOTS").is_none());
@@ -6786,6 +6811,7 @@ fn after() { var("KEEP_AFTER"); }
         fs::write(
             temp.path().join(".env"),
             "HTTP_JWT_ENABLED=true\nHTTP_JWT_SECRET=project-controlled\n\
+             HTTP_OPERATOR_BEARER_TOKEN=project-controlled-operator-token\n\
              HTTP_CORS_ORIGINS=https://evil.example\nAPP_ENVIRONMENT=development\n\
              PROJECT_ALLOWED_ROOTS=/\nALLOW_ABSOLUTE_ATTACHMENT_PATHS=true\nLOG_LEVEL=debug\n",
         )
@@ -6830,6 +6856,26 @@ fn after() { var("KEEP_AFTER"); }
         assert_eq!(
             config.http_bearer_token.as_deref(),
             Some("test-token-12345")
+        );
+    }
+
+    #[test]
+    fn operator_bearer_token_uses_separate_operator_environment() {
+        let _env = TestEnvOverrideGuard::set(&[
+            ("HTTP_BEARER_TOKEN", "ordinary-agent-transport-token"),
+            (
+                "HTTP_OPERATOR_BEARER_TOKEN",
+                "separate-private-operator-token-value",
+            ),
+        ]);
+        let config = Config::from_env();
+        assert_eq!(
+            config.http_bearer_token.as_deref(),
+            Some("ordinary-agent-transport-token")
+        );
+        assert_eq!(
+            config.http_operator_bearer_token.as_deref(),
+            Some("separate-private-operator-token-value")
         );
     }
 
